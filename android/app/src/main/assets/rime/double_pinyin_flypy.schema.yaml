@@ -88,6 +88,7 @@ speller:
 
 translator:
   dictionary: luna_pinyin
+  enable_correction: true
   prism: double_pinyin_flypy
   preedit_format:
     - xform/([bpmfdtnljqx])n/$1iao/

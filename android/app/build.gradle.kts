@@ -67,14 +67,15 @@ android {
         targetSdk = 36
         // v1.3.0：语音输入交互重构 + 按键音效系统（开关 / 音量 / 双音效风格），移除斗图。
         // versionCode 保持单调递增（1 → 2 → … → 10 → 11），不破坏已有升级链。
-        versionCode = 11
-        versionName = "1.3.0"
+        versionCode = 28
+        versionName = "1.8.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // 真机主流（arm64 / armv7）、本机模拟器（x86_64）
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            // v1.4 本次交付只带 arm64-v8a（用户设备 OnePlus 为 arm64；
+            // librime 预编译库也只拉了 arm64 一份）。恢复多 ABI 时把另外两个加回来并补拉预编译库。
+            abiFilters += listOf("arm64-v8a")
         }
 
         externalNativeBuild {

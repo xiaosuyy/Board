@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
@@ -44,6 +45,8 @@ class MorePanel @JvmOverloads constructor(
         CLIPBOARD,
         EMOJI,
         SWITCH_KEYBOARD,
+        TOGGLE_SCRIPT,
+        TOGGLE_MINIMAL,
     }
 
     var onAction: ((Action) -> Unit)? = null
@@ -98,6 +101,13 @@ class MorePanel @JvmOverloads constructor(
         applyTheme(theme)
     }
 
+    /** 开关型工具（简繁 / 简洁）的开启态，透传给对应条目 */
+    fun setActiveTools(active: Set<ToolId>) {
+        tools.forEachIndexed { index, tool ->
+            itemViews.getOrNull(index)?.active = tool in active
+        }
+    }
+
     private fun rebuildItems() {
         row.removeAllViews()
         itemViews.clear()
@@ -114,7 +124,7 @@ class MorePanel @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         closeSlot.applyTheme(theme)
         itemViews.forEach { it.applyTheme(theme) }
         (closeSlot.layoutParams as? LayoutParams)?.let {

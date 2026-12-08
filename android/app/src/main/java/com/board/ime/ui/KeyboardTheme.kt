@@ -43,8 +43,6 @@ data class KeyboardTheme(
     @param:ColorInt val candidateSelectedText: Int,
     @param:ColorInt val panelSurface: Int,
     @param:ColorInt val panelSurfacePressed: Int,
-    /** 组词（拼音）pill 的背景：要比面板底色明显，才看得出「只包住输入的拼音」 */
-    @param:ColorInt val pinyinBackground: Int,
     @param:ColorInt val iconColor: Int,
 
     // ---- 键盘尺寸（竖屏默认值；横屏悬浮尺寸由 KeyboardLayoutCalculator 计算）----
@@ -255,11 +253,6 @@ data class KeyboardTheme(
                     paletteColors?.panelSurfacePressed,
                     R.color.kb_light_panel_surface_pressed,
                     R.color.kb_dark_panel_surface_pressed,
-                ),
-                pinyinBackground = color(
-                    paletteColors?.pinyinBackground,
-                    R.color.kb_light_pinyin_bg,
-                    R.color.kb_dark_pinyin_bg,
                 ),
                 iconColor = color(paletteColors?.iconColor, R.color.kb_light_icon, R.color.kb_dark_icon),
 

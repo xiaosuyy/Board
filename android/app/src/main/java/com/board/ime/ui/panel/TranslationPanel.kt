@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.util.AttributeSet
@@ -159,7 +160,7 @@ class TranslationPanel @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.keyboardBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         arrowView.setTextColor(theme.candidateMutedText)
         sourceHeading.setTextColor(theme.candidateMutedText)
         resultHeading.setTextColor(theme.candidateMutedText)

@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
@@ -64,7 +65,7 @@ class ClipboardHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         textPaint.textSize = theme.clipboardTitleSize
         caretPaint.strokeWidth = theme.clipboardCaretWidth
         requestLayout()

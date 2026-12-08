@@ -76,7 +76,9 @@ object SettingsUi {
             )
             radius = dimen(context, R.dimen.app_card_corner_radius).toFloat()
             cardElevation = 0f
-            strokeWidth = 0
+            // iOS 分组列表：卡片带 1px 发丝描边（玻璃面边缘），无阴影
+            strokeWidth = 1
+            strokeColor = androidx.core.content.ContextCompat.getColor(context, R.color.app_outline_variant)
             setCardBackgroundColor(attrColor(context, com.google.android.material.R.attr.colorSurface))
             val pad = dimen(context, R.dimen.app_card_padding)
             setContentPadding(pad, dp(context, 12f), pad, dp(context, 14f))
@@ -311,14 +313,14 @@ object SettingsUi {
         val trackColors = ColorStateList(
             checkedStates,
             intArrayOf(
-                androidx.core.content.ContextCompat.getColor(context, R.color.app_accent_container),
+                androidx.core.content.ContextCompat.getColor(context, R.color.app_surface),
                 Color.TRANSPARENT,
             ),
         )
         val textColors = ColorStateList(
             checkedStates,
             intArrayOf(
-                androidx.core.content.ContextCompat.getColor(context, R.color.app_accent),
+                primaryTextColor(context),
                 primaryTextColor(context),
             ),
         )
@@ -470,19 +472,33 @@ object SettingsUi {
             TextView(context).apply {
                 text = "›"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                setTextColor(attrColor(context, androidx.appcompat.R.attr.colorPrimary))
+                setTextColor(secondaryColor(context))
             },
         )
     }
 
-    /** 入口行左侧：22dp 的强调色图标本体（Lyra 那种不带色块底的写法）。 */
+    /** 入口行左侧：iOS 式 squircle 色块（30dp、8dp 圆角、强调色容器底）+ 居中 18dp 图标。 */
     fun iconTile(context: Context, @DrawableRes iconRes: Int): View {
-        val size = dimen(context, R.dimen.app_icon_in_tile)
-        return ImageView(context).apply {
-            setImageResource(iconRes)
-            setColorFilter(attrColor(context, androidx.appcompat.R.attr.colorPrimary))
-            layoutParams = LinearLayout.LayoutParams(size, size)
+        val tileSize = dp(context, 30f)
+        val frame = android.widget.FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 8f).toFloat()
+                setColor(androidx.core.content.ContextCompat.getColor(context, R.color.app_accent_container))
+            }
+            layoutParams = LinearLayout.LayoutParams(tileSize, tileSize)
         }
+        val iconSize = dp(context, 18f)
+        frame.addView(
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                setColorFilter(androidx.core.content.ContextCompat.getColor(context, R.color.app_accent))
+                layoutParams = android.widget.FrameLayout.LayoutParams(iconSize, iconSize).apply {
+                    gravity = Gravity.CENTER
+                }
+            },
+        )
+        return frame
     }
 
     /** 一条状态：`● 名称：值`，只显示最重要的状态，不带日志/HTTP 码 */

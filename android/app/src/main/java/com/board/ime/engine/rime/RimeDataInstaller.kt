@@ -79,6 +79,6 @@ class RimeDataInstaller(private val context: Context) {
          *      常用中文标点提到第一页
          * v13：新增九键（board_t9）与日语（board_jp）方案 + 词库，支持工具栏切换键盘
          */
-        const val ASSET_VERSION = "13"
+        const val ASSET_VERSION = "14"
     }
 }

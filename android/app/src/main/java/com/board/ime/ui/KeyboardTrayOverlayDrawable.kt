@@ -66,19 +66,18 @@ class KeyboardTrayOverlayDrawable(
         val h = b.height().toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val r = radiusPx.coerceAtMost(min(w, h) / 2f)
-        val bottomRadius = if (docked) 0f else r
+        val r = radiusPx
 
         // 1. 顶部软高光带（裁剪到托盘形状，跟随顶部圆角）
         if (glowBand > 0f) {
             path.reset()
-            addRounded(path, 0f, 0f, w, h, r, r, bottomRadius, bottomRadius)
+            TrayOutline.addTrayPath(path, 0f, 0f, w, h, r, docked)
             val save = canvas.save()
             canvas.clipPath(path)
             glowPaint.shader = LinearGradient(
                 0f, 0f, 0f, glowBand,
                 intArrayOf(
-                    ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x55 else 0x78)),
+                    ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x2A else 0x30)),
                     ColorUtils.setAlphaComponent(highlightRgb, 0x00),
                 ),
                 floatArrayOf(0f, 1f),
@@ -92,14 +91,9 @@ class KeyboardTrayOverlayDrawable(
         // 2. 顶部清晰高光描边（内缩半个线宽，保证整条线都在托盘内）
         val half = strokeWidth / 2f
         val insetR = (r - half).coerceAtLeast(0f)
-        val insetBottomR = (bottomRadius - half).coerceAtLeast(0f)
         path.reset()
-        addRounded(
-            path,
-            half, half, w - half, h - half,
-            insetR, insetR, insetBottomR, insetBottomR,
-        )
-        strokePaint.color = ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x4A else 0x8C))
+        TrayOutline.addTrayPath(path, half, half, w - half, h - half, insetR, docked)
+        strokePaint.color = ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x30 else 0x50))
         strokePaint.strokeWidth = strokeWidth
         canvas.drawPath(path, strokePaint)
     }
@@ -117,23 +111,6 @@ class KeyboardTrayOverlayDrawable(
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 
-    private fun addRounded(
-        p: Path,
-        left: Float,
-        top: Float,
-        right: Float,
-        bottom: Float,
-        topLeft: Float,
-        topRight: Float,
-        bottomRight: Float,
-        bottomLeft: Float,
-    ) {
-        p.addRoundRect(
-            left, top, right, bottom,
-            floatArrayOf(topLeft, topLeft, topRight, topRight, bottomRight, bottomRight, bottomLeft, bottomLeft),
-            Path.Direction.CW,
-        )
-    }
 
     private fun shade(color: Int, factor: Float): Int = Color.rgb(
         (Color.red(color) * factor).toInt().coerceIn(0, 255),

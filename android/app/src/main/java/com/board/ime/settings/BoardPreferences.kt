@@ -143,6 +143,26 @@ class BoardPreferences(context: Context) : SyncContentGate {
         get() = prefs.getBoolean(KEY_AUTO_SPACE_DIGITS, false)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SPACE_DIGITS, value).apply()
 
+    /** 联想词（上屏后预测下一个词）：设置 → 输入 可关，默认开 */
+    var associationEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ASSOCIATION_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_ASSOCIATION_ENABLED, value).apply()
+
+    /** 双击空格 = 句号（iOS 标志性行为；默认开。英文出「. 」，中文出全角「。」） */
+    var doubleSpacePeriod: Boolean
+        get() = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
+        set(value) = prefs.edit().putBoolean(KEY_DOUBLE_SPACE_PERIOD, value).apply()
+
+    /** 英文句首自动大写（默认开；密码 / 邮箱 / 网址框不生效） */
+    var autoCapitalizeSentences: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CAPITALIZE, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_CAPITALIZE, value).apply()
+
+    /** 符号层输完一个符号后自动回字母层（iOS 行为；默认关，保持大厂安卓的停留习惯） */
+    var symbolAutoReturn: Boolean
+        get() = prefs.getBoolean(KEY_SYMBOL_AUTO_RETURN, false)
+        set(value) = prefs.edit().putBoolean(KEY_SYMBOL_AUTO_RETURN, value).apply()
+
     /**
      * 繁体输出（默认关闭 = 简体）。
      *
@@ -340,6 +360,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
         /** 中英文自动空格（字母 / 数字分别开关，默认都关） */
         const val KEY_AUTO_SPACE_LETTERS = "auto_space_letters"
         const val KEY_AUTO_SPACE_DIGITS = "auto_space_digits"
+        const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
+        const val KEY_ASSOCIATION_ENABLED = "association_enabled"
+        const val KEY_AUTO_CAPITALIZE = "auto_capitalize_sentences"
+        const val KEY_SYMBOL_AUTO_RETURN = "symbol_auto_return"
         /** 繁体输出 / 双拼方案 / 模糊音分组 */
         const val KEY_TRADITIONAL_OUTPUT = "traditional_output"
         const val KEY_SHUANGPIN = "shuangpin_scheme"

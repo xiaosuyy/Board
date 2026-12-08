@@ -18,6 +18,12 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
 
     private val buffer = StringBuilder()
 
+    /**
+     * 联想候选开关。密码 / 邮箱 / 网址 / 声明了 NO_SUGGESTIONS 的输入框里关闭
+     * （大厂共识：这些场景不联想、不学习），只保留组词本身，空格 / 回车照常上屏原样输入。
+     */
+    var suggestionsEnabled: Boolean = true
+
     private var currentMode: InputMode = initialMode
 
     override var mode: InputMode
@@ -36,11 +42,11 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
     }
 
     override fun candidates(): List<Candidate> {
-        if (buffer.isEmpty()) return emptyList()
+        if (buffer.isEmpty() || !suggestionsEnabled) return emptyList()
         return when (currentMode) {
             // 中文 / 日语由 Rime 引擎负责；BasicEngine 下这两层不产出候选
             InputMode.CHINESE, InputMode.JAPANESE -> emptyList()
-            InputMode.ENGLISH, InputMode.NUMBER, InputMode.SYMBOL ->
+            InputMode.ENGLISH, InputMode.NUMBER, InputMode.NUMBER_PAD, InputMode.SYMBOL ->
                 englishCandidates(buffer.toString())
         }
     }

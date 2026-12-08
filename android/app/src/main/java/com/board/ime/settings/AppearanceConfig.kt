@@ -69,6 +69,13 @@ data class AppearanceConfig(
     @ColorInt
     fun colorOr(target: AppearanceColor, fallback: Int): Int = colors[target] ?: fallback
 
+    /**
+     * 实际生效的毛玻璃强度：显式设置优先；没设过时由不透明度推出
+     * （越透明越模糊），保证外观页「半透明自动毛玻璃」的说明真实成立。
+     */
+    val effectiveBlurStrength: Float
+        get() = maxOf(keyboardBlurStrength, 1f - keyboardBackgroundAlpha)
+
     fun color(target: AppearanceColor): Int? = colors[target]
 
     /** 取圆角（dp）；没有设置时返回 [fallbackDp]，并夹在允许范围内 */
@@ -86,8 +93,13 @@ data class AppearanceConfig(
         val DEFAULT = AppearanceConfig()
         const val UNSET_RADIUS = -1f
 
-        /** 键盘背景不透明度：默认完全不透明 */
-        const val DEFAULT_KEYBOARD_BACKGROUND_ALPHA = 1f
+        /**
+         * 键盘背景不透明度：默认 0.85（Liquid Glass）。
+         * 底板半透明 + 窗口级 FLAG_BLUR_BEHIND（强度由 1-alpha 推出 ≈ 0.15）
+         * 形成 iOS 式毛玻璃；用户在外观页拖到 1 即恢复完全不透明。
+         * 只影响「从未存过该值」的默认读取，已保存过不透明度的用户不受影响。
+         */
+        const val DEFAULT_KEYBOARD_BACKGROUND_ALPHA = 0.97f
 
         /** 下限不能太低，否则键位看不清、误触增加 */
         const val MIN_KEYBOARD_BACKGROUND_ALPHA = 0.2f

@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
@@ -159,7 +160,7 @@ class ClipboardPanel @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         // 与键盘同色：内容区取代键盘位置，看起来仍像同一个输入法
-        setBackgroundColor(theme.keyboardBackground)
+        setBackgroundColor(Color.TRANSPARENT)
 
         val padding = theme.clipboardPadding
         setPadding(padding, padding / 2, padding, padding)

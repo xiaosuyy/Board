@@ -69,6 +69,7 @@ internal class PanelIconSlot @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        // Liquid Glass：静止时一层极淡的圆形玻璃底，按下 / 高亮时换按下色圆角底
         if (pressed || highlighted) {
             pillPaint.color = pressedColor
             canvas.drawRoundRect(
@@ -81,6 +82,7 @@ internal class PanelIconSlot @JvmOverloads constructor(
                 pillPaint,
             )
         }
+        // iOS 预测栏的图标静止时没有底圈：只在按下 / 高亮时才出现底色
         painter.draw(canvas, width / 2f, height / 2f, iconSizePx, icon, iconColor)
     }
 

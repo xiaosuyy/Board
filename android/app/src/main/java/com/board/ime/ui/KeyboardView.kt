@@ -127,6 +127,17 @@ class KeyboardView @JvmOverloads constructor(
             invalidate()
         }
 
+    /**
+     * 回车键的动作标签（发送 / 搜索 / 前往 / 完成…），由宿主按 EditorInfo 注入。
+     * 非 null 时回车键画成强调色胶囊 + 文字（iOS 行为）；null 时画普通回车字形。
+     */
+    var enterLabel: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private var theme: KeyboardTheme = KeyboardTheme.from(context, com.board.ime.settings.ThemeMode.SYSTEM)
 
     /**
@@ -182,6 +193,12 @@ class KeyboardView @JvmOverloads constructor(
      * 判定成立后锁定当前键，不再换键、不再长按，抬手也不输入字母。
      */
     private val letterSwipeDown = SwipeDownGesture(triggerPx = dp(SWIPE_DOWN_TRIGGER_DP))
+
+    /** 第一行字母键「按住上滑」：输入右上角数字副标签（q→1 … p→0） */
+    private val letterSwipeUp = SwipeDownGesture(
+        triggerPx = dp(SWIPE_UP_TRIGGER_DP),
+        upward = true,
+    )
 
     /** 标点键「按住上滑」：输入句号 */
     private val punctuationSwipeUp = SwipeDownGesture(
@@ -255,6 +272,21 @@ class KeyboardView @JvmOverloads constructor(
     // 绘制阶段复用这些对象：onDraw 里不再 new Path / new RectF（避免每帧分配 → GC 抖动）
     private val glyphPath = Path()
     private val glyphRect = RectF()
+
+    /** 玻璃键帽的边缘高光描边（Liquid Glass 的 rim）：只描边、不填充 */
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f
+    }
+
+    /** 键帽底部轻微投影：让键帽与底板分离（iOS 键帽层次），复用字段、绘制零分配 */
+    private val keyShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val keyShadowRect = android.graphics.RectF()
+
+    /** 按键放大预览气泡（iOS 标志性 pop-up）复用的矩形 */
+    private val popupRect = RectF()
 
     /** 缓存解析后的尺寸，避免 onDraw / onMeasure 每次都构造一个 KeyboardLayoutMetrics */
     private var cachedMetrics: KeyboardLayoutMetrics? = null
@@ -415,12 +447,74 @@ class KeyboardView @JvmOverloads constructor(
             val rect = bounds[index]
             if (rect.width() <= 0f) continue
 
+            // 按下反馈（iOS 式）：键帽以中心轻微放大弹起，松手即恢复（只跑 transform，无动画器）
+            val pressed = index == pressedIndex
+            if (pressed) {
+                canvas.save()
+                canvas.scale(PRESSED_SCALE, PRESSED_SCALE, rect.centerX(), rect.centerY())
+            }
             if (key.stackId == 0) {
-                keyPaint.color = backgroundColorFor(key, pressed = index == pressedIndex)
+                // 先画一层向下偏移的柔和投影，再画键面（按下时不画投影，模拟键被压下去）
+                if (!pressed) {
+                    keyShadowPaint.color = if (theme.isDark) {
+                        Color.argb(70, 0, 0, 0)
+                    } else {
+                        Color.argb(36, 30, 40, 60)
+                    }
+                    keyShadowRect.set(rect.left, rect.top + radius * 0.10f, rect.right, rect.bottom + radius * 0.10f)
+                    canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
+                }
+                keyPaint.color = backgroundColorFor(key, pressed = pressed)
                 canvas.drawRoundRect(rect, radius, radius, keyPaint)
+                // Liquid Glass 边缘高光：键帽描一圈极淡的高光边，模拟玻璃 rim
+                rimPaint.color = if (theme.isDark) {
+                    Color.argb(46, 255, 255, 255)
+                } else {
+                    Color.argb(120, 255, 255, 255)
+                }
+                canvas.drawRoundRect(rect, radius, radius, rimPaint)
             }
             drawKeyContent(canvas, key, rect)
+            if (pressed) canvas.restore()
         }
+
+        drawKeyPreviewPopup(canvas, radius)
+    }
+
+    /**
+     * iOS 式按键放大预览：按住字母键时，在键帽上方浮出一个放大字符的玻璃气泡。
+     *
+     * 只对普通字符键生效；气泡用键面色 + 高光描边，字符居中放大。
+     * 第一行按键的气泡会与键帽重叠一部分（View 顶部没有额外空间），与 iOS 的
+     * 实际观感接近，且不改变任何布局高度。
+     */
+    private fun drawKeyPreviewPopup(canvas: Canvas, radius: Float) {
+        val index = pressedIndex
+        if (index < 0 || longPressFired) return
+        val key = keys.getOrNull(index) ?: return
+        if (key.type != KeyType.CHARACTER) return
+        val rect = bounds.getOrNull(index) ?: return
+        val label = characterLabel(key)
+        if (label.isEmpty()) return
+
+        val popupW = maxOf(rect.width() * 1.55f, rect.height() * 1.1f)
+        val popupH = rect.height() * 1.5f
+        var left = rect.centerX() - popupW / 2f
+        var top = rect.top - popupH * 0.82f
+        if (left < 0f) left = 0f
+        if (left + popupW > width) left = width - popupW
+        if (top < 0f) top = 0f
+        popupRect.set(left, top, left + popupW, top + popupH)
+
+        keyPaint.color = theme.keyBackground
+        canvas.drawRoundRect(popupRect, radius * 1.4f, radius * 1.4f, keyPaint)
+        rimPaint.color = if (theme.isDark) {
+            Color.argb(90, 255, 255, 255)
+        } else {
+            Color.argb(170, 255, 255, 255)
+        }
+        canvas.drawRoundRect(popupRect, radius * 1.4f, radius * 1.4f, rimPaint)
+        drawLabel(canvas, popupRect, label, theme.keyText, theme.keyTextSize * 1.7f)
     }
 
     /**
@@ -467,11 +561,23 @@ class KeyboardView @JvmOverloads constructor(
         }
     }
 
+    /** iOS 式功能键集合：比字母键深一档的玻璃灰（空格与字母 / 数字 / 符号键同色） */
+    private fun isFunctionalKey(key: KeySpec): Boolean = when (key.type) {
+        KeyType.SHIFT, KeyType.BACKSPACE, KeyType.ENTER, KeyType.ENTER_NEWLINE,
+        KeyType.LANGUAGE, KeyType.TO_NUMBERS, KeyType.TO_LETTERS, KeyType.TO_SYMBOLS,
+        KeyType.TO_MORE_SYMBOLS, KeyType.TO_EXTRA_SYMBOLS, KeyType.TO_MAIN_SYMBOLS,
+        KeyType.RESET, KeyType.NOT_IMPLEMENTED -> true
+
+        else -> false
+    }
+
     private fun backgroundColorFor(key: KeySpec, pressed: Boolean): Int = when {
         // 强调色只出现在“Shift 激活 / 大写锁定”这种状态
         key.type == KeyType.SHIFT && (shiftActive || capsLock) -> theme.accent
-        // 功能键与普通键共用同一套底色：大写 / 123 / 符号 / 中英 / 回车 / 删除
-        // 都不再单独用深灰功能键底色，视觉上整块键盘保持一致。
+        // 回车在可发送 / 搜索等场景用强调色胶囊（iOS 行为），文案由 [enterLabel] 决定
+        key.type == KeyType.ENTER && enterLabel != null -> theme.accent
+        // 功能键（shift / 退格 / 123 / 符号 / 中EN / 回车）用更深一档的玻璃灰，对齐 iOS
+        isFunctionalKey(key) -> if (pressed) theme.functionKeyPressedBackground else theme.functionKeyBackground
         pressed -> theme.keyPressedBackground
         else -> theme.keyBackground
     }
@@ -481,12 +587,34 @@ class KeyboardView @JvmOverloads constructor(
         val onAccentColor = if (shiftOn) theme.accentText else theme.functionKeyText
 
         when (key.type) {
-            KeyType.CHARACTER -> drawAdaptiveLabel(
-                canvas = canvas,
-                rect = rect,
-                text = characterLabel(key),
-                color = theme.keyText,
-            )
+            KeyType.CHARACTER -> {
+                drawAdaptiveLabel(
+                    canvas = canvas,
+                    rect = rect,
+                    text = characterLabel(key),
+                    color = theme.keyText,
+                )
+                // 键面副标签（第一行数字 / 第二行标点）：右上角小字、主文字色降透明度；
+                // 英文模式下标点副标签换半角显示
+                key.subLabel?.let { rawSub ->
+                    val sub = if (keyboardMode == InputMode.ENGLISH) {
+                        rawSub.map { ch ->
+                            com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT[ch] ?: ch
+                        }.joinToString("")
+                    } else {
+                        rawSub
+                    }
+                    textPaint.color = dimmedColor(theme.keyText, SUB_LABEL_ALPHA)
+                    textPaint.textSize = theme.keyTextSize * 0.45f
+                    val m = textPaint.fontMetrics
+                    canvas.drawText(
+                        sub,
+                        rect.right - rect.width() * 0.20f,
+                        rect.top + rect.height() * 0.16f - (m.ascent + m.descent) / 2f,
+                        textPaint,
+                    )
+                }
+            }
 
             // 九键数字键：大数字在上，小字母组在下（对齐搜狗 / 讯飞九键）
             KeyType.T9_DIGIT -> drawT9Digit(canvas, key, rect)
@@ -558,8 +686,11 @@ class KeyboardView @JvmOverloads constructor(
                         canvas = canvas,
                         rect = rect,
                         text = when (keyboardMode) {
-                            InputMode.NUMBER, InputMode.SYMBOL -> "空格"
-                            else -> keyboardMode.displayName
+                            // 中文显示「空格」、英文显示「Space」、日文显示「空白」，数字/符号层留空
+                            InputMode.CHINESE -> "空格"
+                            InputMode.ENGLISH -> "Space"
+                            InputMode.JAPANESE -> "空白"
+                            else -> ""
                         },
                         color = theme.functionKeyText,
                         size = theme.functionKeyTextSize,
@@ -569,7 +700,14 @@ class KeyboardView @JvmOverloads constructor(
 
             KeyType.SHIFT -> drawShiftGlyph(canvas, rect, onAccentColor)
             KeyType.BACKSPACE -> drawBackspaceGlyph(canvas, rect, theme.functionKeyText)
-            KeyType.ENTER -> drawEnterGlyph(canvas, rect, theme.functionKeyText)
+            KeyType.ENTER -> {
+                val label = enterLabel
+                if (label != null) {
+                    drawLabel(canvas, rect, label, theme.accentText, theme.functionKeyTextSize)
+                } else {
+                    drawEnterGlyph(canvas, rect, theme.functionKeyText)
+                }
+            }
             KeyType.ENTER_NEWLINE -> drawFunctionLabel(
                 canvas,
                 rect,
@@ -582,7 +720,7 @@ class KeyboardView @JvmOverloads constructor(
             KeyType.TO_NUMBERS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "123" })
             KeyType.TO_LETTERS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "ABC" })
             KeyType.TO_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "符号" })
-            KeyType.TO_MORE_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
+            KeyType.TO_MORE_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "符号" })
             KeyType.TO_EXTRA_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
             KeyType.TO_MAIN_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
 
@@ -913,6 +1051,7 @@ class KeyboardView @JvmOverloads constructor(
                 downY = event.y
                 spaceCursorDrag.reset()
                 letterSwipeDown.reset()
+                letterSwipeUp.reset()
                 punctuationSwipeUp.reset()
                 spaceVoiceActive = false
                 val index = findKeyIndex(event.x, event.y)
@@ -952,6 +1091,22 @@ class KeyboardView @JvmOverloads constructor(
                     if (punctuationSwipeUp.onMove(event.x - downX, event.y - downY)) {
                         cancelPendingTouch()
                         listener?.onKeySwipeUp(punctuationKey)
+                        return true
+                    }
+                }
+
+                // 第一行字母键按住上滑：输入右上角数字（q→1 … p→0）
+                if (letterSwipeUp.isActive) return true
+                val upKey = keys.getOrNull(pressedIndex)
+                if (upKey != null && upKey.type == KeyType.CHARACTER &&
+                    upKey.subLabel?.singleOrNull()?.let { ch ->
+                        ch.isDigit() ||
+                            com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT.containsKey(ch)
+                    } == true
+                ) {
+                    if (letterSwipeUp.onMove(event.x - downX, event.y - downY)) {
+                        cancelPendingTouch()
+                        listener?.onKeySwipeUp(upKey)
                         return true
                     }
                 }
@@ -1007,6 +1162,8 @@ class KeyboardView @JvmOverloads constructor(
                 val wasSwipeDown = letterSwipeDown.isActive
                 // 上滑句号触发后抬手：不能再输入逗号
                 val wasSwipeUp = punctuationSwipeUp.isActive
+                // 上滑数字触发后抬手：不能再输入字母
+                val wasLetterSwipeUp = letterSwipeUp.isActive
                 // 抬手位置也算进去：最后一个 MOVE 与终点差几像素时不会少走一格
                 if (wasCursorDrag) {
                     emitCursorMove(spaceCursorDrag.onMove(event.x - downX, event.y - downY))
@@ -1015,8 +1172,9 @@ class KeyboardView @JvmOverloads constructor(
                 setPressedIndex(-1)
                 spaceCursorDrag.reset()
                 letterSwipeDown.reset()
+                letterSwipeUp.reset()
                 punctuationSwipeUp.reset()
-                if (index >= 0 && !wasLongPress && !wasCursorDrag && !wasSwipeDown && !wasSwipeUp) {
+                if (index >= 0 && !wasLongPress && !wasCursorDrag && !wasSwipeDown && !wasSwipeUp && !wasLetterSwipeUp) {
                     listener?.onKey(keys[index])
                 }
                 performClick()
@@ -1031,6 +1189,7 @@ class KeyboardView @JvmOverloads constructor(
                 setPressedIndex(-1)
                 spaceCursorDrag.reset()
                 letterSwipeDown.reset()
+                letterSwipeUp.reset()
                 punctuationSwipeUp.reset()
             }
         }
@@ -1167,5 +1326,11 @@ class KeyboardView @JvmOverloads constructor(
 
         /** 支持下滑快捷操作的字母键：z 全选 / x 剪切 / c 复制 / v 粘贴 */
         val SWIPE_DOWN_LETTERS = setOf("z", "x", "c", "v")
+
+        /** 按下时键帽的放大比例（iOS 式弹跳反馈，只跑 transform） */
+        const val PRESSED_SCALE = 1.05f
+
+        /** 键面副标签（数字提示）的透明度 */
+        const val SUB_LABEL_ALPHA = 0.45f
     }
 }

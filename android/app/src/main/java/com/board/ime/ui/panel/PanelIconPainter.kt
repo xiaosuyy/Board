@@ -35,6 +35,8 @@ enum class PanelIcon(@DrawableRes val res: Int) {
     TRASH(R.drawable.ic_board_trash),
     KEYBOARD_HIDE(R.drawable.ic_board_keyboard_hide),
     SWITCH_KEYBOARD(R.drawable.ic_board_switch_keyboard),
+    SCRIPT(R.drawable.ic_board_script),
+    MINIMAL(R.drawable.ic_board_minimal),
     CLOUD(R.drawable.ic_board_cloud),
     DEVICE(R.drawable.ic_board_device),
     DOWNLOAD(R.drawable.ic_board_download),

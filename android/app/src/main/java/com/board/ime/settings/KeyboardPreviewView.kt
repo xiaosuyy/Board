@@ -49,6 +49,28 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
     /** true = 显示输入中的候选栏；false = 显示待机工具栏（真实键盘的默认状态） */
     private var showCandidates = false
 
+    /** 预览层下标：字母 / 123 横排 / #+= / 九键 / 数字盘，点按预览键盘区域循环切换（真实布局，非静态图） */
+    private var previewLayerIndex = 0
+
+    private val previewLayers: List<Pair<com.board.ime.keyboard.KeyboardLayout, InputMode>>
+        get() = listOf(
+            com.board.ime.keyboard.KeyboardLayouts.letters to InputMode.CHINESE,
+            com.board.ime.keyboard.KeyboardLayouts.numbersRow(chinese = false) to InputMode.NUMBER,
+            com.board.ime.keyboard.KeyboardLayouts.symbolsMore to InputMode.SYMBOL,
+            com.board.ime.keyboard.KeyboardLayouts.t9 to InputMode.CHINESE,
+            com.board.ime.keyboard.KeyboardLayouts.numericPad to InputMode.NUMBER_PAD,
+        )
+
+    /** 切换到下一层预览（设置页点按预览时调用） */
+    fun cyclePreviewLayer() {
+        previewLayerIndex = (previewLayerIndex + 1) % previewLayers.size
+        val (layout, mode) = previewLayers[previewLayerIndex]
+        keyboard.keyboardLayout = layout
+        keyboard.keyboardMode = mode
+        keyboard.requestLayout()
+        keyboard.invalidate()
+    }
+
     /** 预览候选是否带英文释义（跟随设置页开关） */
     private var sampleGloss = false
 
@@ -65,6 +87,9 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         keyboard.setShiftState(false, false)
         // 预览不参与输入，也不拦截触摸：让手势交给外层设置页 ScrollView 滚动
         keyboard.touchEnabled = false
+        // 点按预览（键盘区域）循环切换层：字母 / 123 / #+= / 九键 / 数字盘
+        isClickable = true
+        setOnClickListener { cyclePreviewLayer() }
 
         content.orientation = LinearLayout.VERTICAL
         // 子 View 的背景是不透明矩形，不裁剪的话外层圆角会被完全盖住，「键盘圆角」拖了没反应
@@ -211,7 +236,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
 
         // 毛玻璃：背后示例图跟随主题深浅，模糊强度跟着「键盘背景不透明度」走
         backdrop.setDark(theme.isDark)
-        applyBackdropBlur(appearance.keyboardBlurStrength)
+        applyBackdropBlur(appearance.effectiveBlurStrength)
 
         themed = true
         applyPanelState()

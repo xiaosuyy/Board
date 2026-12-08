@@ -1,7 +1,7 @@
 ---
 version: alpha
 name: Board
-description: A quiet, flat, high-contrast Android IME + settings app. Black / white / grey only, one blue accent, no shadows.
+description: v1.4 — Apple / Liquid Glass revision: translucent glass tray with specular rim and window blur-behind, iOS key proportions and functional-key greys, solid capsule candidate selection, iOS grouped settings. Still one blue accent; shadows only on the floating keyboard card.
 source_of_truth:
   - android/app/src/main/res/values/colors.xml
   - android/app/src/main/res/values-night/colors.xml
@@ -31,11 +31,11 @@ colors:
   accent-dark-container: "#1D2735"
 
   # ---- keyboard · light ----
-  kb-light-background: "#E9EBEE"
+  kb-light-background: "#F2F3F7"
   kb-light-key: "#FFFFFF"
-  kb-light-key-pressed: "#D8DBDF"
-  kb-light-key-functional: "#D3D7DC"
-  kb-light-key-functional-pressed: "#BFC4CA"
+  kb-light-key-pressed: "#D9DCE1"
+  kb-light-key-functional: "#B7BCC4"
+  kb-light-key-functional-pressed: "#A4AAB3"
   kb-light-key-text: "#111418"
   kb-light-key-text-functional: "#3C4248"
   kb-light-accent: "#2F6BFF"
@@ -44,15 +44,15 @@ colors:
   kb-light-candidate-bar: "#F7F8F9"
   kb-light-candidate-text: "#111418"
   kb-light-candidate-muted: "#9AA0A6"
-  kb-light-candidate-selected-bg: "#E8EFFF"
-  kb-light-candidate-selected-text: "#2F6BFF"
-  kb-light-pinyin-bg: "#E7EAEE"
+  kb-light-candidate-selected-bg: "#2F6BFF"
+  kb-light-candidate-selected-text: "#FFFFFF"
+  kb-light-pinyin-bg: "#E3E6EB"
   kb-light-icon: "#3C4248"
 
   # ---- keyboard · dark ----
-  kb-dark-background: "#0E1012"
-  kb-dark-key: "#2A2D31"
-  kb-dark-key-pressed: "#3C4046"
+  kb-dark-background: "#1C1C1E"
+  kb-dark-key: "#34383E"
+  kb-dark-key-pressed: "#454B52"
   kb-dark-key-functional: "#1E2124"
   kb-dark-key-functional-pressed: "#34383D"
   kb-dark-key-text: "#F2F4F6"
@@ -63,9 +63,9 @@ colors:
   kb-dark-candidate-bar: "#16181A"
   kb-dark-candidate-text: "#F2F4F6"
   kb-dark-candidate-muted: "#7C838A"
-  kb-dark-candidate-selected-bg: "#1D2735"
-  kb-dark-candidate-selected-text: "#7FA6FF"
-  kb-dark-pinyin-bg: "#2F3338"
+  kb-dark-candidate-selected-bg: "#5B8CFF"
+  kb-dark-candidate-selected-text: "#FFFFFF"
+  kb-dark-pinyin-bg: "#3A3F45"
   kb-dark-icon: "#D7DCE1"
 
   # ---- app (settings) · light ----
@@ -151,15 +151,15 @@ rounded:
   kb-lg: 14px
   app-sm: 8px
   app-md: 12px
-  app-lg: 16px
+  app-lg: 24px
   full: 9999px
 
 sizing:
-  key-height: 50px
+  key-height: 52px
   key-gap-h: 6px
-  key-gap-v: 8px
+  key-gap-v: 10px
   top-panel-height: 56px
-  candidate-chip-height: 32px
+  candidate-chip-height: 36px
   candidate-min-width: 40px
   tool-row-height: 44px
   tool-hit-size: 44px
@@ -229,7 +229,13 @@ and `Theme.Board`). Light and dark are two sides of the same semantic roles and 
 
 Board is **quiet, flat and high-contrast**. It follows the common conventions of mainstream keyboards (layered keyboard, a
 one-line candidate strip, language on the spacebar, long-press Backspace to delete) but removes the
-visual noise: no gradients, no glows, no large fields of color, no drop shadows anywhere.
+visual noise: no glows, no large fields of color, no drop shadows anywhere except the floating card.
+
+**v1.4 Liquid Glass revision.** The tray is now a translucent glass surface (default background
+alpha 0.85 + window blur-behind on API 31+, specular top rim and a very light vertical gradient),
+keys follow iOS proportions (48dp height, 10dp vertical gap, 10dp radius, darker functional-key
+grey, press pop-up preview bubble), the selected candidate is a solid accent capsule, and settings
+use iOS grouped inset cards with squircle icon tiles and a white-pill segmented control.
 
 The atmosphere is **calm precision** — a tool you read at a glance. The app behind the keyboard is
 the loud part; Board stays out of the way.

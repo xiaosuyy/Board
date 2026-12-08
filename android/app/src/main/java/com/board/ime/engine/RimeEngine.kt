@@ -31,6 +31,13 @@ class RimeEngine(
      */
     var blockedWords: Set<String> = emptySet()
 
+    /** 英文联想开关（透传给拉丁引擎）：密码 / 邮箱 / 网址框关闭，中文路径不受影响 */
+    var suggestionsEnabled: Boolean
+        get() = latin.suggestionsEnabled
+        set(value) {
+            latin.suggestionsEnabled = value
+        }
+
     /**
      * 纯数字自定义编码（`code -> 词条列表`）。
      *
@@ -110,7 +117,7 @@ class RimeEngine(
         // 因此这里**只**把 NUMBER / SYMBOL 模式下的 `Punctuation("@")` 放行到 Rime 中文路径，
         // 复用既有的 handleChineseKey / nativeProcessKey（不新增第二套 @ 处理）；
         // 其余 NUMBER / SYMBOL 输入（数字、普通标点等）与 ENGLISH 模式仍走原来的 BasicEngine。
-        val specialAt = (currentMode == InputMode.NUMBER || currentMode == InputMode.SYMBOL) &&
+        val specialAt = (currentMode == InputMode.NUMBER || currentMode == InputMode.NUMBER_PAD || currentMode == InputMode.SYMBOL) &&
             key is EngineKey.Punctuation && key.text == "@"
         if (!isRimeMode && !specialAt) {
             // 之前 `@` 可能在 Rime 里留下 composing；回到 BasicEngine 前先清掉，
@@ -168,7 +175,7 @@ class RimeEngine(
      * 其它模式（CHINESE / ENGLISH / SYMBOL）一律返回空，避免影响既有行为。
      */
     private fun numericCustomCandidates(composing: String): List<Candidate> {
-        if (currentMode != InputMode.NUMBER || composing.isEmpty()) return emptyList()
+        if ((currentMode != InputMode.NUMBER && currentMode != InputMode.NUMBER_PAD) || composing.isEmpty()) return emptyList()
         val words = numericCustomPhrases[composing] ?: return emptyList()
         return words.map { Candidate(text = it) }
     }
@@ -202,10 +209,12 @@ class RimeEngine(
             }
         }
 
-        // 空格选词；没有候选时按原样上屏。中文补一个空格；日语（日本 IME 空格 = 转换）不补。
+        // 空格选词；没有候选时按原样上屏。
+        // 中文 / 日语都不补空格：空格选词后紧跟的往往是下一个词或标点，
+        // 多一个空格是微信 / iOS 中文输入都没有的违和行为（v1.4 修正，原实现会补一个半角空格）。
         EngineKey.Space -> commitWithSuffix(
             session,
-            suffix = if (currentMode == InputMode.JAPANESE) "" else " ",
+            suffix = "",
             preferCandidate = true,
         )
 

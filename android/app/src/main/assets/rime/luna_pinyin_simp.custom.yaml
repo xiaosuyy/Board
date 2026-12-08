@@ -15,6 +15,9 @@ patch:
   menu/page_size: 200
   # 开启用户词典学习：选过的候选会被记录并加权，越用越靠前。
   translator/enable_user_dict: true
+  # 拼写纠错（librime 原生 corrector，编辑距离近似搜索）：打错个别字母
+  # （如 zhogn→中、shuoji→手机）也能给出正确候选，纠错候选权重低于精确匹配。
+  translator/enable_correction: true
   # 整句候选：xiangquzijieshangban → 想去字节上班。
   # 整句权重低于精确词，通常排在常用词之后；候选栏只展示前几个。
   translator/enable_sentence: true
@@ -44,6 +47,7 @@ patch:
     - script_translator@board_modern
   board_common:
     dictionary: board_common
+    enable_correction: true
     enable_completion: false
     enable_sentence: false
     enable_user_dict: false
@@ -56,6 +60,7 @@ patch:
   # 日常词。initial_quality 取 0（与基础词库同权），按词频自然竞争排序。
   board_modern:
     dictionary: board_modern
+    enable_correction: true
     enable_completion: false
     enable_sentence: false
     enable_user_dict: false

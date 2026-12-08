@@ -22,6 +22,14 @@ internal class ToolItemView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     var onItemClick: (() -> Unit)? = null
+
+    /** 开关型工具的开启态：图标与文字用强调色 */
+    var active: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
     var onDragStart: ((Int) -> Unit)? = null
     var onDragMove: ((Int, Float, Float) -> Unit)? = null
     var onDragEnd: ((Int, Float, Float) -> Unit)? = null
@@ -79,7 +87,7 @@ internal class ToolItemView @JvmOverloads constructor(
             )
         }
 
-        val color = theme.iconColor
+        val color = if (active) theme.accent else theme.iconColor
         textPaint.color = color
         val alpha = if (dragging) 120 else 255
 

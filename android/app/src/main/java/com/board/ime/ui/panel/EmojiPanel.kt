@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.util.AttributeSet
@@ -59,8 +60,8 @@ class EmojiPanel @JvmOverloads constructor(
     }
 
     fun applyTheme(theme: KeyboardTheme) {
-        setBackgroundColor(theme.keyboardBackground)
-        scroll.setBackgroundColor(theme.keyboardBackground)
+        setBackgroundColor(Color.TRANSPARENT)
+        scroll.setBackgroundColor(Color.TRANSPARENT)
         emptyView.setTextColor(theme.candidateMutedText)
         emptyView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
         grid.applyTheme(theme)

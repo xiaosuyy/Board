@@ -5,7 +5,8 @@ package com.board.ime.keyboard
  *
  * 分层：
  * - [letters]       字母层（英文 / 中文共用）
- * - [numbers]       数字层（九宫格小键盘）
+ * - [numbersRow]    手动 123 进入的 iOS 横排数字层（中英两套行2/行3标点）
+ * - [numericPad]    九宫格数字盘：仅数字 / 电话输入框自动弹出
  * - [symbolsAscii] / [symbolsCjk]  符号层（微信「符号」第一页）
  * - [symbolsMore]   符号层第二页（中文标点 / 箭头 / 常用图形）
  * - [symbolsExtra]  符号层第三页（货币 / 数学 / 其它）
@@ -29,6 +30,15 @@ object KeyboardLayouts {
     /** 数字层左侧 @ % ？ 三键合并块编号 */
     private const val NUM_PAD_STACK = 1
 
+    /** 第二行字母键的标点副标签（a→， s→。 … l→）），中文全角，按住上滑输入 */
+    private val SECOND_ROW_PUNCT = listOf("，", "。", "？", "！", "、", "；", "：", "（", "）")
+
+    /** 全角标点 → 半角（英文模式下副标签的显示与上屏用；、 对应 /） */
+    val HALF_WIDTH_PUNCT: Map<Char, Char> = mapOf(
+        '，' to ',', '。' to '.', '？' to '?', '！' to '!', '、' to '/',
+        '；' to ';', '：' to ':', '（' to '(', '）' to ')',
+    )
+
     /** 符号键（普通 1 单位） */
     private fun s(text: String): KeySpec = KeySpec(KeyType.SYMBOL, text = text)
 
@@ -36,9 +46,27 @@ object KeyboardLayouts {
 
     val letters: KeyboardLayout = KeyboardLayout(
         listOf(
-            KeyRow(keys = "qwertyuiop".map { KeySpec(KeyType.CHARACTER, text = it.toString()) }),
+            // 第一行带数字副标签：q→1 … p→0，画在键面右上角小字；
+            // 按住上滑即输入该数字（点按 / 长按行为不变）。
             KeyRow(
-                keys = "asdfghjkl".map { KeySpec(KeyType.CHARACTER, text = it.toString()) },
+                keys = "qwertyuiop".mapIndexed { index, ch ->
+                    KeySpec(
+                        KeyType.CHARACTER,
+                        text = ch.toString(),
+                        subLabel = ((index + 1) % 10).toString(),
+                    )
+                },
+            ),
+            // 第二行带标点副标签：a→， … l→），画在键面右上角小字，按住上滑输入；
+            // 英文模式下显示与上屏自动换半角（, . ? ! / ; : ( )）
+            KeyRow(
+                keys = "asdfghjkl".mapIndexed { index, ch ->
+                    KeySpec(
+                        KeyType.CHARACTER,
+                        text = ch.toString(),
+                        subLabel = SECOND_ROW_PUNCT[index],
+                    )
+                },
                 leadingPadUnits = 0.5f,
                 trailingPadUnits = 0.5f,
             ),
@@ -83,7 +111,7 @@ object KeyboardLayouts {
      * 参考图左列是 @ % - + 四个小格；按需求这里左列只保留
      * @ % ？三个键（+ 仍在右列第三行，不放进左列）。
      */
-    val numbers: KeyboardLayout = KeyboardLayout(
+    val numericPad: KeyboardLayout = KeyboardLayout(
         listOf(
             KeyRow(
                 keys = listOf(
@@ -121,6 +149,58 @@ object KeyboardLayouts {
             ),
         ),
         ignoresFunctionKeyRatio = true,
+    )
+
+    /** 旧名兼容：[numbers] 即 [numericPad]（九宫格数字盘） */
+    val numbers: KeyboardLayout get() = numericPad
+
+    /**
+     * 手动点「123」进入的 iOS 横排数字层。
+     *
+     * 骨架（对齐 iOS 123 层）：行1 数字横排 1–0；行2 标点；行3 #+= 切符号二层 + 标点 + 退格；
+     * 行4 与符号层共用骨架（ABC / 中EN / #+= / 空格 / 回车）。
+     * 中文模式行2/行3 用 iOS 中文键盘的全角标点，英文模式用半角，共用同一骨架。
+     */
+    fun numbersRow(chinese: Boolean): KeyboardLayout = KeyboardLayout(
+        listOf(
+            KeyRow(keys = "1234567890".map { KeySpec(KeyType.CHARACTER, text = it.toString()) }),
+            if (chinese) {
+                KeyRow(keys = listOf("、", "，", "。", "：", "；", "（", "）", "￥", "＆", "＠").map { s(it) })
+            } else {
+                KeyRow(keys = listOf("-", "/", ":", ";", "(", ")", "$", "&", "@", "\"").map { s(it) })
+            },
+            if (chinese) {
+                KeyRow(
+                    keys = buildList {
+                        add(KeySpec(KeyType.TO_MORE_SYMBOLS, label = "#+=", units = 1.5f))
+                        listOf("？", "！", "＂", "＇", "～", "·").forEach {
+                            add(KeySpec(KeyType.SYMBOL, text = it, units = 7f / 6f))
+                        }
+                        add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
+                    },
+                )
+            } else {
+                KeyRow(
+                    keys = buildList {
+                        add(KeySpec(KeyType.TO_MORE_SYMBOLS, label = "#+=", units = 1.5f))
+                        listOf(".", ",", "?", "!", "'").forEach {
+                            add(KeySpec(KeyType.SYMBOL, text = it, units = 7f / 5f))
+                        }
+                        add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
+                    },
+                )
+            },
+            // 底行对齐 iOS：ABC 回字母层 / 中EN / #+= 进符号二层 / 空格 / 回车
+            KeyRow(
+                keys = listOf(
+                    KeySpec(KeyType.TO_LETTERS, label = "ABC", units = 1.3f),
+                    KeySpec(KeyType.LANGUAGE, units = 1.4f),
+                    KeySpec(KeyType.TO_MORE_SYMBOLS, label = "#+=", units = 1.5f),
+                    KeySpec(KeyType.SPACE, units = 3.4f),
+                    KeySpec(KeyType.ENTER, units = 2.4f),
+                ),
+            ),
+        ),
     )
 
     // ------------------------------------------------------------ 九键层（T9）
@@ -228,20 +308,22 @@ object KeyboardLayouts {
     /** 最近使用符号最多置顶几个 */
     private const val RECENT_SYMBOL_COUNT = 5
 
-    // ------------------------------------------------------------ 符号第二页（中文标点）
+    // ------------------------------------------------------------ 符号第二页（iOS #+= 层）
 
     /**
-     * 第二页：中文标点 + 箭头 / 常用图形。
-     * 原先这一页的 % & < > × ÷ ^ 与第一页重复，按需求换成日常中文标点。
+     * 第二页 = iOS 的 #+= 层：行1 [ ] { } # % ^ * + =，行2 _ \ | ~ < > € £ ¥ •，
+     * 行3 123 返回键 + . , ? ! ' + 退格，行4 骨架与其他层一致（末键进第三页更多符号）。
      */
     val symbolsMore: KeyboardLayout = KeyboardLayout(
         listOf(
-            KeyRow(keys = listOf("→", "←", "↑", "↓", "★", "☆", "✓", "℃", "℉", "§").map { s(it) }),
-            KeyRow(keys = listOf("＋", "－", "×", "÷", "＝", "≈", "≠", "≤", "≥", "∞").map { s(it) }),
+            KeyRow(keys = listOf("[", "]", "{", "}", "#", "%", "^", "*", "+", "=").map { s(it) }),
+            KeyRow(keys = listOf("_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•").map { s(it) }),
             KeyRow(
                 keys = buildList {
                     add(KeySpec(KeyType.TO_NUMBERS, label = "123", units = 1.5f))
-                    listOf("€", "£", "¥", "$", "¢", "©", "®").forEach { add(s(it)) }
+                    listOf(".", ",", "?", "!", "'").forEach {
+                        add(KeySpec(KeyType.SYMBOL, text = it, units = 7f / 5f))
+                    }
                     add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
                 },
             ),
@@ -251,15 +333,17 @@ object KeyboardLayouts {
 
     // ------------------------------------------------------------ 符号第三页（更多符号）
 
-    /** 第三页：货币 / 数学 / 西文杂项。 */
+    /** 第三页：箭头 / 图形 / 数学 / 生僻符号（iOS 两层之外的补充，一个符号都不丢）。 */
     val symbolsExtra: KeyboardLayout = KeyboardLayout(
         listOf(
-            KeyRow(keys = listOf("_", "-", "+", "=", "%", "&", "#", "$", "@", "^").map { s(it) }),
-            KeyRow(keys = listOf("{", "}", "<", ">", "|", "\\", "/", "~", "`", "\"").map { s(it) }),
+            KeyRow(keys = listOf("→", "←", "↑", "↓", "★", "☆", "✓", "℃", "℉", "§").map { s(it) }),
+            KeyRow(keys = listOf("＋", "－", "×", "÷", "＝", "≈", "≠", "≤", "≥", "∞").map { s(it) }),
             KeyRow(
                 keys = buildList {
                     add(KeySpec(KeyType.TO_NUMBERS, label = "123", units = 1.5f))
-                    listOf("§", "¶", "•", "†", "¿", "¡", "½").forEach { add(s(it)) }
+                    listOf("¶", "†", "¿", "¡", "½", "`", "¢", "©", "®").forEach {
+                        add(KeySpec(KeyType.SYMBOL, text = it, units = 7f / 9f))
+                    }
                     add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
                 },
             ),
@@ -280,7 +364,7 @@ object KeyboardLayouts {
 
     init {
         // 布局是手工维护的常量表，这里在类加载时做一次断言，避免以后改错单位。
-        val all = listOf(letters, t9, numbers, symbolsAscii, symbolsCjk, symbolsMore, symbolsExtra)
+        val all = listOf(letters, t9, numericPad, numbersRow(chinese = false), numbersRow(chinese = true), symbolsAscii, symbolsCjk, symbolsMore, symbolsExtra)
         all.forEach { layout ->
             layout.rows.forEachIndexed { index, row ->
                 check(kotlin.math.abs(row.totalUnits - ROW_UNITS) < 0.001f) {

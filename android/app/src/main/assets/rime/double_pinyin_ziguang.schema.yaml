@@ -87,6 +87,7 @@ speller:
 
 translator:
   dictionary: luna_pinyin
+  enable_correction: true
   prism: double_pinyin_ziguang
   preedit_format:
     - xform/o(\w)/0$1/

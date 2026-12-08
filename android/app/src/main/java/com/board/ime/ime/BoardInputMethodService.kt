@@ -1136,11 +1136,33 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         controller.onLetterSwipeDown(key.text.orEmpty())
     }
 
-    /** 逗号键按住上滑：句号（中文「。」/ 英文「.」） */
+    /** 按住上滑：逗号键→句号；第一行字母键→右上角数字（q→1 … p→0） */
     override fun onKeySwipeUp(key: KeySpec) {
-        if (key.type != KeyType.PUNCTUATION) return
-        playKeyFeedback(key)
-        controller.onPunctuationPeriod()
+        when (key.type) {
+            KeyType.PUNCTUATION -> {
+                playKeyFeedback(key)
+                controller.onPunctuationPeriod()
+            }
+
+            KeyType.CHARACTER -> {
+                val sub = key.subLabel?.singleOrNull() ?: return
+                when {
+                    sub.isDigit() -> {
+                        playKeyFeedback(key)
+                        controller.onLetterSwipeUpDigit(sub.toString())
+                    }
+
+                    com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT.containsKey(sub) -> {
+                        playKeyFeedback(key)
+                        controller.onLetterSwipeUpPunctuation(sub.toString())
+                    }
+
+                    else -> return
+                }
+            }
+
+            else -> return
+        }
     }
 
     /**
@@ -1173,16 +1195,49 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private fun onMoreAction(action: MorePanel.Action) {
         when (action) {
-            // 「主题」与「设置」都指向设置页（外观 / 主题在同一处）
-            MorePanel.Action.THEME, MorePanel.Action.SETTINGS -> openSettings()
+            // 「主题」直接在浅色 / 深色之间切换，不再跳设置页；
+            // 当前是「跟随系统」时按当前实际明暗反向切，并固定为手动模式
+            MorePanel.Action.THEME -> {
+                val darkNow = when (preferences.themeMode) {
+                    com.board.ime.settings.ThemeMode.DARK -> true
+                    com.board.ime.settings.ThemeMode.LIGHT -> false
+                    com.board.ime.settings.ThemeMode.SYSTEM ->
+                        com.board.ime.ui.KeyboardTheme.isSystemNight(this)
+                }
+                preferences.themeMode = if (darkNow) {
+                    com.board.ime.settings.ThemeMode.LIGHT
+                } else {
+                    com.board.ime.settings.ThemeMode.DARK
+                }
+                showHint(if (darkNow) "已切换到浅色模式" else "已切换到深色模式")
+            }
+            MorePanel.Action.SETTINGS -> openSettings()
             // 尚未开发的功能：明确告知，不伪装成可用
             MorePanel.Action.TRANSLATE -> openTranslation()
             MorePanel.Action.VOICE -> onVoiceTool()
             MorePanel.Action.PHRASES -> openPhrases()
             MorePanel.Action.EMOJI -> panelController?.showEmoji()
+            MorePanel.Action.TOGGLE_SCRIPT -> {
+                preferences.traditionalOutput = !preferences.traditionalOutput
+                showHint(if (preferences.traditionalOutput) "已切换到繁体字" else "已切换到简体字")
+                refreshToolActiveStates()
+            }
+            MorePanel.Action.TOGGLE_MINIMAL -> {
+                preferences.minimalMode = !preferences.minimalMode
+                showHint(if (preferences.minimalMode) "简洁模式已开启" else "简洁模式已关闭")
+                refreshToolActiveStates()
+            }
             // CLOSE / CLIPBOARD / SWITCH_KEYBOARD 由 TopPanelController 内部处理
             MorePanel.Action.CLOSE, MorePanel.Action.CLIPBOARD, MorePanel.Action.SWITCH_KEYBOARD -> Unit
         }
+    }
+
+    /** 工具栏 / 更多里开关型工具（简繁、简洁）的开启态高亮 */
+    private fun refreshToolActiveStates() {
+        panelController?.toolActiveStates = mapOf(
+            com.board.ime.ui.panel.ToolId.SCRIPT to preferences.traditionalOutput,
+            com.board.ime.ui.panel.ToolId.MINIMAL to preferences.minimalMode,
+        )
     }
 
     private fun notifyNotImplemented(name: String) {
@@ -1806,6 +1861,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                     digits = preferences.autoSpaceDigits,
                 )
             }
+            // iOS 式英文习惯：双击空格 = 句号（默认开）/ 句首自动大写（默认开）/ 符号输完回字母层（默认关）
+            it.doubleSpacePeriod = { preferences.doubleSpacePeriod }
+            it.autoCapitalize = { preferences.autoCapitalizeSentences }
+            it.symbolAutoReturn = { preferences.symbolAutoReturn }
             // 日期 / 时间 / 星期 + v 表达式（计算器 / 大写金额），纯本地计算
             it.smartSuggest = { raw ->
                 (SmartInput.suggestions(raw) + SmartInput.expression(raw)).map { suggestion ->
@@ -1824,6 +1883,16 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             // 学习词淡出：30 天没选的候选靠后；每次上屏记一次使用时间
             it.staleWord = { word -> learnedDecay.isDemoted(word) }
             it.onWordCommitted = { text -> if (isLearnedWordText(text)) learnedDecay.record(text) }
+            // 联想词：内置搭配种子（assets）+ 本地个人词频（filesDir 的 TSV），全程离线
+            it.associationEnabled = { preferences.associationEnabled }
+            it.associationStore = AssociationStore(
+                java.io.File(filesDir, "association_personal.tsv"),
+                AssociationStore.parseSeeds(
+                    runCatching {
+                        assets.open("association_seeds.tsv").bufferedReader().readText()
+                    }.getOrDefault(""),
+                ),
+            )
             // 符号键盘「最近使用」：点过的符号置顶到符号页第一行
             it.onSymbolCommitted = { symbol -> preferences.recordRecentSymbol(symbol) }
             it.recentSymbolsProvider = { preferences.recentSymbols }
@@ -1943,6 +2012,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         binding.keyboardView.letterLanguage = controller.letterMode
         binding.keyboardView.languageIsJapanese = controller.keyboardKind == KeyboardKind.JAPANESE
         binding.keyboardView.setShiftState(active = controller.shiftActive, locked = controller.capsLock)
+        // 回车键按 EditorInfo 显示动作标签（发送 / 搜索 / 前往…），有标签时画强调色胶囊（iOS 行为）
+        binding.keyboardView.enterLabel = controller.editorInfo?.let { info ->
+            InputController.enterActionLabel(info.imeOptions, info.actionLabel)
+        }
 
         // P3 Stage 1：候选进入 UI 前按开关附加本地英文释义。
         // 纯内存 Map 查询、不联网、不访问数据库；不改顺序 / 下标 / 上屏。
@@ -1967,6 +2040,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     private fun applyTheme() {
+        refreshToolActiveStates()
         val scope = currentKeyboardScope()
         // 关键防线：外观 / 尺寸出任何问题都只能影响「好不好看」，
         // **绝不允许影响「键盘能不能出来」**。所以这里整体兜底并回退默认外观。
@@ -2028,7 +2102,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
         val density = resources.displayMetrics.density
         val maxRadius = (MAX_BLUR_RADIUS_DP * density).toInt()
-        val radius = (appearance.keyboardBlurStrength * maxRadius).toInt()
+        val radius = (appearance.effectiveBlurStrength * maxRadius).toInt()
         runCatching {
             targetWindow.setBackgroundBlurRadius(radius)
             if (radius > 0) {
@@ -2092,6 +2166,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             floatParams.setMargins(margin, margin, margin, margin)
             binding.keyboardFloat.background = floatingCard(theme, theme.radiusLarge)
             binding.keyboardFloat.foreground = trayOverlay(theme, theme.radiusLarge, docked = false)
+            // 悬浮键盘是独立玻璃卡片：给一层真实阴影与底板区分（停靠模式保持无阴影）
+            binding.keyboardFloat.elevation = 24f * resources.displayMetrics.density
             binding.keyboardRoot.setBackgroundColor(Color.TRANSPARENT)
             window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         } else {
@@ -2099,6 +2175,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             floatParams.height = FrameLayout.LayoutParams.WRAP_CONTENT
             floatParams.gravity = Gravity.NO_GRAVITY
             floatParams.setMargins(0, 0, 0, 0)
+            binding.keyboardFloat.elevation = 0f
             // 铺满屏底：只圆上面两个角（「键盘圆角」），下面贴边保持直角
             applyDockedCard(binding.keyboardFloat, theme)
             binding.keyboardRoot.setBackgroundColor(Color.TRANSPARENT)
@@ -2116,6 +2193,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 所以这里用凸路径 outline 只圆上面两角。
      */
     private fun applyDockedCard(view: View, theme: KeyboardTheme) {
+        // 停靠顶角用苹果连续圆角（TrayOutline）：名义半径沿用 radiusLarge，
+        // 曲线从距角点 1.6r 处离开直边、曲率渐变，不再是普通圆弧的突跳拐点
         val radius = theme.radiusLarge
         view.background = KeyboardTrayDrawable(
             surfaceColor = theme.keyboardBackground,
@@ -2129,15 +2208,9 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         view.outlineProvider = object : android.view.ViewOutlineProvider() {
             private val path = android.graphics.Path()
             override fun getOutline(v: View, outline: android.graphics.Outline) {
-                val r = radius.coerceAtMost(minOf(v.width, v.height) / 2f)
                 path.reset()
-                path.addRoundRect(
-                    0f,
-                    0f,
-                    v.width.toFloat(),
-                    v.height.toFloat(),
-                    floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f),
-                    android.graphics.Path.Direction.CW,
+                com.board.ime.ui.TrayOutline.addTrayPath(
+                    path, 0f, 0f, v.width.toFloat(), v.height.toFloat(), radius, docked = true,
                 )
                 outline.setConvexPath(path)
             }

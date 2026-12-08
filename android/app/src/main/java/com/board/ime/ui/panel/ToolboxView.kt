@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.util.AttributeSet
 import android.view.Gravity
@@ -59,7 +60,7 @@ class ToolboxView @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         closeSlot.applyTheme(theme)
         itemViews.forEach { it.applyTheme(theme) }
         (closeSlot.layoutParams as? LayoutParams)?.let {

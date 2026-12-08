@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -81,7 +82,7 @@ class EmojiHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         setPadding(theme.panelHorizontalPadding, 0, theme.panelHorizontalPadding, 0)
         titleView.setTextColor(theme.accent)
         queryView.setTextColor(theme.candidateText)

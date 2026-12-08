@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
@@ -78,7 +79,7 @@ class PhrasesPanel @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.keyboardBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         emptyView.setTextColor(theme.candidateMutedText)
         render(items)
     }

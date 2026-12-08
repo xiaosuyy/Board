@@ -35,49 +35,47 @@
     <color name="board_blue_soft_dark">#FF1D2735</color>
 
     <!-- ==================== 键盘调色板 · 浅色 ==================== -->
-    <color name="kb_light_background">#FFDCE0E3</color>
+    <color name="kb_light_background">#FFF2F3F7</color>
     <color name="kb_light_key">@color/board_white</color>
-    <color name="kb_light_key_pressed">#FFD8DBDF</color>
-    <color name="kb_light_key_functional">#FFD3D7DC</color>
-    <color name="kb_light_key_functional_pressed">#FFBFC4CA</color>
+    <color name="kb_light_key_pressed">#FFD9DCE1</color>
+    <color name="kb_light_key_functional">@color/board_white</color>
+    <color name="kb_light_key_functional_pressed">#FFD9DCE1</color>
     <color name="kb_light_key_text">#FF111418</color>
     <color name="kb_light_key_text_functional">#FF3C4248</color>
     <color name="kb_light_accent">@color/board_blue</color>
     <color name="kb_light_accent_text">@color/board_white</color>
-    <color name="kb_light_divider">#FFC9CDD2</color>
+    <color name="kb_light_divider">#FFD8DADE</color>
     <color name="kb_light_candidate_bar">@color/board_grey_050</color>
     <color name="kb_light_candidate_text">#FF111418</color>
     <color name="kb_light_candidate_text_muted">#FF9AA0A6</color>
-    <color name="kb_light_candidate_selected_bg">@color/board_blue_soft</color>
-    <color name="kb_light_candidate_selected_text">@color/board_blue</color>
+    <color name="kb_light_candidate_selected_bg">#FFD9DDE3</color>
+    <color name="kb_light_candidate_selected_text">#FF111418</color>
     <color name="kb_light_mode_chip_bg">@color/board_grey_200</color>
     <color name="kb_light_mode_chip_text">#FF4A5056</color>
     <color name="kb_light_panel_surface">@color/board_white</color>
     <color name="kb_light_panel_surface_pressed">#FFE6E9EC</color>
-    <color name="kb_light_pinyin_bg">#FFE7EAEE</color>
     <color name="kb_light_icon">#FF3C4248</color>
 
     <!-- ==================== 键盘调色板 · 深色 ==================== -->
-    <color name="kb_dark_background">#FF0E1012</color>
-    <color name="kb_dark_key">#FF2A2D31</color>
-    <color name="kb_dark_key_pressed">#FF3C4046</color>
-    <color name="kb_dark_key_functional">@color/board_grey_850</color>
-    <color name="kb_dark_key_functional_pressed">#FF34383D</color>
+    <color name="kb_dark_background">#FF262628</color>
+    <color name="kb_dark_key">#FF4E4E52</color>
+    <color name="kb_dark_key_pressed">#FF6A6A6E</color>
+    <color name="kb_dark_key_functional">#FF4E4E52</color>
+    <color name="kb_dark_key_functional_pressed">#FF6A6A6E</color>
     <color name="kb_dark_key_text">#FFF2F4F6</color>
     <color name="kb_dark_key_text_functional">#FFC3C9CF</color>
     <color name="kb_dark_accent">@color/board_blue_dark</color>
     <color name="kb_dark_accent_text">#FF0E1012</color>
-    <color name="kb_dark_divider">#FF24272A</color>
-    <color name="kb_dark_candidate_bar">@color/board_grey_900</color>
+    <color name="kb_dark_divider">#FF2E2E32</color>
+    <color name="kb_dark_candidate_bar">#FF232527</color>
     <color name="kb_dark_candidate_text">#FFF2F4F6</color>
     <color name="kb_dark_candidate_text_muted">#FF7C838A</color>
-    <color name="kb_dark_candidate_selected_bg">@color/board_blue_soft_dark</color>
-    <color name="kb_dark_candidate_selected_text">#FF7FA6FF</color>
+    <color name="kb_dark_candidate_selected_bg">#FF45454A</color>
+    <color name="kb_dark_candidate_selected_text">#FFF2F4F6</color>
     <color name="kb_dark_mode_chip_bg">@color/board_grey_800</color>
     <color name="kb_dark_mode_chip_text">#FFC3C9CF</color>
     <color name="kb_dark_panel_surface">@color/board_grey_800</color>
-    <color name="kb_dark_panel_surface_pressed">#FF3C4046</color>
-    <color name="kb_dark_pinyin_bg">#FF2F3338</color>
+    <color name="kb_dark_panel_surface_pressed">#FF45454A</color>
     <color name="kb_dark_icon">#FFD7DCE1</color>
 
     <!-- ==================== App（设置页）· 浅色（深色见 values-night） ====================

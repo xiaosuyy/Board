@@ -30,7 +30,6 @@ data class PaletteColors(
     @param:ColorInt val candidateSelectedText: Int,
     @param:ColorInt val panelSurface: Int,
     @param:ColorInt val panelSurfacePressed: Int,
-    @param:ColorInt val pinyinBackground: Int,
     @param:ColorInt val iconColor: Int,
 )
 
@@ -127,7 +126,6 @@ private fun Anchors.resolve(isDark: Boolean): PaletteColors {
         candidateSelectedText = if (isDark) blend(accent, text, 0.30f) else accent,
         panelSurface = surface,
         panelSurfacePressed = blend(surface, text, 0.10f),
-        pinyinBackground = blend(panel, text, if (isDark) 0.14f else 0.08f),
         iconColor = blend(text, panel, 0.24f),
     )
 }

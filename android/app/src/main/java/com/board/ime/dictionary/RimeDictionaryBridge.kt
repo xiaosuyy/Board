@@ -394,6 +394,8 @@ object RimeDictionaryBridge {
         append("  \"translator/enable_sentence\": true\n")
         // 前缀补全：输入前缀即可给出更长的词 / 词组。
         append("  \"translator/enable_completion\": true\n")
+        // 拼写纠错：librime 原生 corrector（编辑距离近似搜索），打错个别字母也出正确候选。
+        append("  \"translator/enable_correction\": true\n")
         // 用户词优先：custom_phrase 的权重明显高于基础词频（约 4.8e6）。
         append("  \"custom_phrase/initial_quality\": 10000000\n")
     }
@@ -414,6 +416,7 @@ object RimeDictionaryBridge {
         }
         append("  board_common:\n")
         append("    dictionary: board_common\n")
+        append("    enable_correction: true\n")
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
         append("    enable_user_dict: false\n")
@@ -424,6 +427,7 @@ object RimeDictionaryBridge {
         // board_modern：现代常用词大词库，补齐手机/电脑/快递等日常词；与基础词库同权竞争
         append("  board_modern:\n")
         append("    dictionary: board_modern\n")
+        append("    enable_correction: true\n")
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
         append("    enable_user_dict: false\n")

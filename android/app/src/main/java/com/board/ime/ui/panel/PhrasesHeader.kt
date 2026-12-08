@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -61,7 +62,7 @@ class PhrasesHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         titleView.setTextColor(theme.candidateText)
         addView.apply {
             text = "＋ 新增"

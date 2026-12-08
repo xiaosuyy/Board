@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.text.TextUtils
 import android.util.AttributeSet
@@ -133,7 +134,7 @@ class VoiceHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         backSlot.applyTheme(theme)
         render(lastState, lastText)
         requestLayout()

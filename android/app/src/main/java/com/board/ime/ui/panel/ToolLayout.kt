@@ -22,6 +22,8 @@ enum class ToolId(
     PHRASES("phrases", "常用语", PanelIcon.PHRASES, MorePanel.Action.PHRASES),
     EMOJI("emoji", "表情", PanelIcon.EMOJI, MorePanel.Action.EMOJI),
     SWITCH_KEYBOARD("switch_keyboard", "切换键盘", PanelIcon.SWITCH_KEYBOARD, MorePanel.Action.SWITCH_KEYBOARD),
+    SCRIPT("script", "简繁切换", PanelIcon.SCRIPT, MorePanel.Action.TOGGLE_SCRIPT),
+    MINIMAL("minimal", "简洁模式", PanelIcon.MINIMAL, MorePanel.Action.TOGGLE_MINIMAL),
     ;
 
     companion object {
@@ -94,7 +96,10 @@ data class ToolLayout(
          */
         val DEFAULT = ToolLayout(
             // 工具栏第 1 个渲染在最右：切换键盘紧挨「收起键盘」
-            toolbar = listOf(ToolId.SWITCH_KEYBOARD, ToolId.CLIPBOARD, ToolId.EMOJI),
+            toolbar = listOf(
+                ToolId.SWITCH_KEYBOARD, ToolId.CLIPBOARD, ToolId.EMOJI,
+                ToolId.SCRIPT, ToolId.MINIMAL,
+            ),
             more = listOf(
                 ToolId.THEME,
                 ToolId.TRANSLATE,
@@ -119,6 +124,8 @@ data class ToolLayout(
             // （工具栏未满则放工具栏，满了留在「更多」）。
             layout = ensureToolPresent(layout, ToolId.EMOJI)
             layout = ensureToolPresent(layout, ToolId.SWITCH_KEYBOARD)
+            layout = ensureToolPresent(layout, ToolId.SCRIPT)
+            layout = ensureToolPresent(layout, ToolId.MINIMAL)
             return layout
         }
 

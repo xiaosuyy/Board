@@ -355,7 +355,7 @@ class SettingsSectionActivity : AppCompatActivity() {
 
         dock.addView(
             TextView(this@SettingsSectionActivity).apply {
-                text = "键盘预览（${scope.label}）· 点按顶部切换工具栏 / 候选栏"
+                text = "键盘预览（${scope.label}）· 点按顶部切换工具栏 / 候选栏 · 点按键盘切换层（字母 / 123 / #+= / 九键 / 数字盘）"
                 setTextSize(
                     android.util.TypedValue.COMPLEX_UNIT_PX,
                     resources.getDimensionPixelSize(R.dimen.app_text_caption).toFloat(),
@@ -389,19 +389,23 @@ class SettingsSectionActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 输入
 
     private fun buildInput(content: LinearLayout) {
-        val card = SettingsUi.card(this)
-        card.addView(SettingsUi.heading(this, "当前输入模式"))
-        card.addView(
-            SettingsUi.toggleGroup(
+        // ---- 联想词开关（中英切换与简繁切换已移到键盘工具栏，不再放设置里） ----
+        val association = SettingsUi.card(this)
+        association.addView(SettingsUi.heading(this, "联想词"))
+        association.addView(
+            SettingsUi.switchRow(
                 this,
-                listOf("English", "中文"),
-                if (preferences.mode == InputMode.CHINESE) 1 else 0,
-            ) { index ->
-                preferences.mode = if (index == 1) InputMode.CHINESE else InputMode.ENGLISH
-            },
+                "上屏后联想下一个词",
+                preferences.associationEnabled,
+            ) { enabled -> preferences.associationEnabled = enabled },
         )
-        card.addView(SettingsUi.hint(this, "切换后立即生效，空格键随之变化。"))
-        content.addView(SettingsUi.cardView(this, card))
+        association.addView(
+            SettingsUi.hint(
+                this,
+                "根据内置搭配和你的输入习惯预测下一个词，全程本地运行、不联网。",
+            ),
+        )
+        content.addView(SettingsUi.cardView(this, association))
 
         val engine = SettingsUi.card(this)
         engine.addView(SettingsUi.heading(this, "中文输入引擎"))
@@ -416,26 +420,6 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
         engine.addView(SettingsUi.hint(this, "Rime 提供完整拼音与学习；占位引擎仅用于排查问题。"))
         content.addView(SettingsUi.cardView(this, engine))
-
-        // ---- 字形：简体 / 繁体 ----
-        val script = SettingsUi.card(this)
-        script.addView(SettingsUi.heading(this, "字形"))
-        script.addView(
-            SettingsUi.toggleGroup(
-                this,
-                listOf("简体字", "繁体字"),
-                if (preferences.traditionalOutput) 1 else 0,
-            ) { index ->
-                preferences.traditionalOutput = index == 1
-            },
-        )
-        script.addView(
-            SettingsUi.hint(
-                this,
-                "只改基础词库字形，用户词保持不变。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, script))
 
         // ---- 双拼方案 ----
         val shuangpin = SettingsUi.card(this)
@@ -999,11 +983,11 @@ class SettingsSectionActivity : AppCompatActivity() {
         addView(
             View(this@SettingsSectionActivity).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
                     setColor(current ?: defaultColorOf(target, theme))
-                    cornerRadius = dp(5f).toFloat()
                     setStroke(dp(1f), 0x33000000)
                 }
-                layoutParams = LinearLayout.LayoutParams(dp(30f), dp(20f)).apply { marginStart = dp(10f) }
+                layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply { marginStart = dp(10f) }
             },
         )
     }
@@ -1021,23 +1005,135 @@ class SettingsSectionActivity : AppCompatActivity() {
     }
 
     /** 选色：预设色板 / 手输 #RRGGBB / 恢复默认 */
+    /**
+     * 选色器（参考开源 HSV 色轮的经典做法）：色轮选色相/饱和度 + 明度滑杆 +
+     * 一排预设色卡 + 十六进制读数（点读数可手输）。确定才落盘，取消不改。
+     */
     private fun pickColor(target: AppearanceColor, current: Int?, theme: KeyboardTheme) {
-        val names = COLOR_PRESETS.map { (name, value) -> "$name  #%06X".format(0xFFFFFF and value) } +
-            listOf("自定义（输入 #RRGGBB）", "恢复默认")
+        val initial = current ?: defaultColorOf(target, theme)
+        val wheel = ColorWheelView(this).apply {
+            color = initial
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val preview = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(initial)
+                setStroke(dp(1f), 0x33000000)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(30f))
+        }
+        val hexText = TextView(this).apply {
+            text = "#%06X".format(0xFFFFFF and initial)
+            textSize = 15f
+            setPadding(dp(10f), 0, 0, 0)
+            isClickable = true
+        }
+        fun syncFromWheel(picked: Int) {
+            preview.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(picked)
+                setStroke(dp(1f), 0x33000000)
+            }
+            hexText.text = "#%06X".format(0xFFFFFF and picked)
+        }
+        hexText.setOnClickListener {
+            promptHexColor(target, wheel.color) { picked ->
+                wheel.color = picked
+                syncFromWheel(picked)
+            }
+        }
+        wheel.onColorChanged = { picked -> syncFromWheel(picked) }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(8f), dp(20f), 0)
+            addView(wheel)
+            addView(
+                SettingsUi.sliderRow(
+                    this@SettingsSectionActivity,
+                    "明度",
+                    FloatArray(3).also { hsv ->
+                        android.graphics.Color.colorToHSV(initial, hsv)
+                    }[2] * 100f,
+                    0f, 100f, "%",
+                ) { percent -> wheel.brightness = percent / 100f },
+            )
+            // 预设色卡：一排圆点，点一下轮盘跳过去
+            val presets = LinearLayout(this@SettingsSectionActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(0, dp(12f), 0, 0)
+            }
+            COLOR_PRESETS.forEach { (_, value) ->
+                presets.addView(
+                    View(this@SettingsSectionActivity).apply {
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(value)
+                            setStroke(dp(1f), 0x33000000)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply {
+                            marginStart = dp(4f)
+                            marginEnd = dp(4f)
+                        }
+                        isClickable = true
+                        setOnClickListener {
+                            wheel.color = value
+                            syncFromWheel(value)
+                        }
+                    },
+                )
+            }
+            addView(presets)
+            val currentRow = LinearLayout(this@SettingsSectionActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(14f), 0, 0)
+                addView(preview)
+                addView(hexText)
+            }
+            addView(currentRow)
+        }
+
         MaterialAlertDialogBuilder(this)
             .setTitle(target.label)
-            .setItems(names.toTypedArray()) { _, which ->
-                when {
-                    which < COLOR_PRESETS.size -> {
-                        settingsRepository.setColor(target, COLOR_PRESETS[which].second)
-                        render()
-                    }
+            .setView(container)
+            .setNeutralButton("恢复默认") { _, _ ->
+                settingsRepository.setColor(target, null)
+                render()
+            }
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定") { _, _ ->
+                settingsRepository.setColor(target, wheel.color)
+                render()
+            }
+            .show()
+    }
 
-                    which == COLOR_PRESETS.size -> promptHexColor(target, current ?: defaultColorOf(target, theme))
-                    else -> {
-                        settingsRepository.setColor(target, null)
-                        render()
-                    }
+    private fun promptHexColor(
+        target: AppearanceColor,
+        initial: Int,
+        onPicked: (Int) -> Unit,
+    ) {
+        val input = EditText(this).apply {
+            hint = "#RRGGBB"
+            setText("#%06X".format(0xFFFFFF and initial))
+            setSingleLine(true)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("${target.label} · 自定义颜色")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定") { _, _ ->
+                val parsed = parseHexColor(input.text?.toString().orEmpty())
+                if (parsed == null) {
+                    Toast.makeText(this, "格式不对，请用 #RRGGBB", Toast.LENGTH_SHORT).show()
+                } else {
+                    onPicked(parsed)
                 }
             }
             .show()
@@ -1356,6 +1452,27 @@ class SettingsSectionActivity : AppCompatActivity() {
             SettingsUi.switchRow(this, "数字与汉字之间自动加空格", preferences.autoSpaceDigits) {
                 preferences.autoSpaceDigits = it
             },
+        )
+        behaviour.addView(
+            SettingsUi.switchRow(this, "双击空格输入句号", preferences.doubleSpacePeriod) {
+                preferences.doubleSpacePeriod = it
+            },
+        )
+        behaviour.addView(
+            SettingsUi.switchRow(this, "英文句首自动大写", preferences.autoCapitalizeSentences) {
+                preferences.autoCapitalizeSentences = it
+            },
+        )
+        behaviour.addView(
+            SettingsUi.switchRow(this, "符号输完自动回字母键盘", preferences.symbolAutoReturn) {
+                preferences.symbolAutoReturn = it
+            },
+        )
+        behaviour.addView(
+            SettingsUi.hint(
+                this,
+                "双击空格与自动大写为 iOS 式英文习惯，仅在英文语境生效，密码 / 邮箱 / 网址框不触发；符号回弹默认关。",
+            ),
         )
         behaviour.addView(
             SettingsUi.hint(
@@ -2505,15 +2622,7 @@ class SettingsSectionActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 隐私
 
     private fun buildPrivacy(content: LinearLayout) {
-        val card = SettingsUi.card(this)
-        card.addView(SettingsUi.heading(this, "敏感剪贴板"))
-        card.addView(
-            SettingsUi.switchRow(this, "验证码 / 密码不写入历史", preferences.skipSensitiveClipboard) {
-                preferences.skipSensitiveClipboard = it
-            },
-        )
-        content.addView(SettingsUi.cardView(this, card))
-
+        // 「验证码 / 密码不写入历史」只在剪贴板页放一份，这里不再重复
         val scope = SettingsUi.card(this)
         scope.addView(SettingsUi.heading(this, "同步数据范围"))
         scope.addView(

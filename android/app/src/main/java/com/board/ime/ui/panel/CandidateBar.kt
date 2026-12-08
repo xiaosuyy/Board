@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -31,7 +32,7 @@ import kotlin.math.roundToInt
  * 中文：  [nihao] │ 你好 │ 你还 │ 你 │ 尼 │ 泥 │ 逆 …
  * 英文：  [hel]   │ help │ hello …
  * ```
- * - 正在输入的拼音 / 单词就是这一行的**第一项**（小 pill，内容自适应宽度）
+ * - 正在输入的拼音 / 单词就是这一行的**第一项**（纯文字，无底色块）
  * - 整行横向可滑动；滑动不改变键盘与 TopPanel 高度
  *
  * **P3：候选可带英文释义**（设置 → 外观 → 候选英文释义）。开启后每个候选
@@ -251,8 +252,9 @@ class CandidateBar @JvmOverloads constructor(
     /** 右侧展开按钮这一条是否正在被按下（只用于 tap 判定，不影响横向滑动） */
     private var actionTouching = false
 
-    /** 提示底色：与面板同色的极窄平铺遮罩（无渐变），保证提示干净、不压字 */
-    private val hintMaskPaint = Paint().apply { style = Paint.Style.FILL }
+    /** 右侧展开按钮左侧的渐隐画笔：候选在进入按钮区前先淡出，不再用实色遮罩（实色与半透明托盘必然色差） */
+    private val hintFadePaint = Paint().apply { style = Paint.Style.FILL }
+    private var hintFadeShaderKey: Long = Long.MIN_VALUE
 
     init {
         isHorizontalScrollBarEnabled = false
@@ -296,7 +298,7 @@ class CandidateBar @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         row.setPadding(
             theme.panelHorizontalPadding,
             0,
@@ -314,7 +316,6 @@ class CandidateBar @JvmOverloads constructor(
         val twoLineHeight = (theme.topPanelHeight - theme.spaceXs * 2)
             .coerceAtLeast(theme.candidateChipHeight)
         selectedBackgroundTwoLine = insetChip(selectedBackground!!, twoLineHeight)
-        hintMaskPaint.color = theme.panelBackground
 
         pillView.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.pinyinTextSize)
@@ -325,13 +326,8 @@ class CandidateBar @JvmOverloads constructor(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(theme.candidatePaddingHorizontal, 0, theme.candidatePaddingHorizontal, 0)
-            background = insetChip(
-                GradientDrawable().apply {
-                    setColor(theme.pinyinBackground)
-                    cornerRadius = theme.candidateCornerRadius
-                },
-                theme.candidateChipHeight,
-            )
+            // 拼音串直接落在候选栏上，不再垫底色块（用户反馈像一层遮罩）
+            background = null
             isClickable = true
             setOnClickListener { onComposingClicked?.invoke() }
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
@@ -513,14 +509,36 @@ class CandidateBar @JvmOverloads constructor(
      * 提示画在行尾预留的空带里，不覆盖候选文字、不占用候选点击区域。
      */
     override fun dispatchDraw(canvas: Canvas) {
-        super.dispatchDraw(canvas)
-        if (candidates.isEmpty()) return
-        // 右侧固定「展开全部候选」按钮：同色窄遮罩 + 与「收起键盘」同款 V 形箭头，
-        // 未展开朝下（CHEVRON_DOWN = 点此展开），已展开朝上（CHEVRON_UP = 点此收起）。
-        // 位置钉在可视区右端，点击判定见 onTouchEvent。
+        if (candidates.isEmpty()) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        // 右侧固定「展开全部候选」按钮区：候选滚动到这里之前先被裁掉 + 渐隐，
+        // 按钮下方什么都不铺——托盘原样透出，颜色与整体严格一致。
+        // （旧做法是铺一块实色遮罩：托盘是带透明度的玻璃面，实色块必然比周围深一块。）
         val stripRight = (scrollX + width).toFloat()
         val stripLeft = stripRight - theme.panelHorizontalPadding - actionWidthPx
-        canvas.drawRect(stripLeft, 0f, stripRight, height.toFloat(), hintMaskPaint)
+        val fadeWidth = 16f * resources.displayMetrics.density
+        val save = canvas.save()
+        canvas.clipRect(scrollX.toFloat(), 0f, stripLeft, height.toFloat())
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+        // 渐隐带：从透明渐变到托盘本色（带托盘自身透明度），候选字在带内自然淡出
+        val key = (stripLeft.toBits().toLong() shl 32) or
+            (theme.keyboardBackground.toLong() and 0xFFFFFFFFL)
+        if (key != hintFadeShaderKey) {
+            hintFadeShaderKey = key
+            hintFadePaint.shader = android.graphics.LinearGradient(
+                stripLeft - fadeWidth, 0f, stripLeft, 0f,
+                intArrayOf(
+                    theme.keyboardBackground and 0x00FFFFFF,
+                    theme.keyboardBackground,
+                ),
+                floatArrayOf(0f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(stripLeft - fadeWidth, 0f, stripLeft, height.toFloat(), hintFadePaint)
         val cx = stripLeft + actionWidthPx / 2f
         val cy = height / 2f
         val icon = if (expanded) PanelIcon.CHEVRON_UP else PanelIcon.CHEVRON_DOWN

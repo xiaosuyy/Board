@@ -1,5 +1,7 @@
 package com.board.ime.ime
 
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import com.board.ime.engine.BasicEngine
 import com.board.ime.engine.InputMode
 import com.board.ime.engine.RimeEngine
@@ -36,6 +38,29 @@ class InputControllerModeTest {
 
         controller.onStartInput(null, null, keepLayer = false)
         assertEquals(InputMode.CHINESE, controller.mode)
+    }
+
+    @Test
+    fun `number editor opens the numeric pad not the horizontal number layer`() {
+        val controller = controller(InputMode.CHINESE)
+        val info = EditorInfo().apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        controller.onStartInput(null, info, keepLayer = false)
+        assertEquals(InputMode.NUMBER_PAD, controller.mode)
+    }
+
+    @Test
+    fun `phone editor opens the numeric pad`() {
+        val controller = controller(InputMode.CHINESE)
+        val info = EditorInfo().apply { inputType = InputType.TYPE_CLASS_PHONE }
+        controller.onStartInput(null, info, keepLayer = false)
+        assertEquals(InputMode.NUMBER_PAD, controller.mode)
+    }
+
+    @Test
+    fun `manual 123 still opens the horizontal number layer`() {
+        val controller = controller(InputMode.CHINESE)
+        controller.onKey(KeySpec(KeyType.TO_NUMBERS))
+        assertEquals(InputMode.NUMBER, controller.mode)
     }
 
     @Test

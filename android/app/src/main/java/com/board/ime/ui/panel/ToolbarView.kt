@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
@@ -91,6 +92,15 @@ class ToolbarView @JvmOverloads constructor(
     /** 当前布局（列表顺序 = 从右往左） */
     private var tools: List<ToolId> = emptyList()
 
+    /** 处于开启态的开关型工具（简繁 / 简洁）：图标用强调色表示已开启 */
+    private var activeTools: Set<ToolId> = emptySet()
+
+    fun setActiveTools(active: Set<ToolId>) {
+        if (activeTools == active) return
+        activeTools = active
+        invalidate()
+    }
+
     /** 真正排得下的那部分（宽屏放不下时只画前缀，索引与 [tools] 一一对应） */
     private var laidOut: List<ToolId> = emptyList()
 
@@ -116,7 +126,7 @@ class ToolbarView @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.toolbarBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         requestLayout()
         invalidate()
     }
@@ -214,9 +224,14 @@ class ToolbarView @JvmOverloads constructor(
         for (index in fixedActions.indices) {
             val action = fixedActions[index]
             val rect = fixedBounds[index]
+            // iOS 式：静止时图标无底圈，按下时才出现圆形底色
             if (pressed == action) {
                 pillPaint.color = theme.panelSurfacePressed
-                canvas.drawRoundRect(rect, theme.radiusSmall * 2f, theme.radiusSmall * 2f, pillPaint)
+                canvas.drawCircle(
+                    rect.centerX(), rect.centerY(),
+                    minOf(rect.width(), rect.height()) / 2f - 3f * resources.displayMetrics.density,
+                    pillPaint,
+                )
             }
             val icon = when (action) {
                 Action.COLLAPSE_KEYBOARD -> PanelIcon.KEYBOARD_HIDE
@@ -234,11 +249,19 @@ class ToolbarView @JvmOverloads constructor(
             val rect = toolBounds[index]
             val tool = laidOut.getOrNull(index) ?: continue
             if (dragIndex == index) continue // 被拖起来的那个单独画
+            // iOS 式：静止时图标无底圈，按下时才出现圆形底色
             if (pressedTool == index) {
                 pillPaint.color = theme.panelSurfacePressed
-                canvas.drawRoundRect(rect, theme.radiusSmall * 2f, theme.radiusSmall * 2f, pillPaint)
+                canvas.drawCircle(
+                    rect.centerX(), rect.centerY(),
+                    minOf(rect.width(), rect.height()) / 2f - 3f * resources.displayMetrics.density,
+                    pillPaint,
+                )
             }
-            painter.draw(canvas, rect.centerX(), rect.centerY(), theme.toolIconSize, tool.icon, theme.iconColor)
+            painter.draw(
+                canvas, rect.centerX(), rect.centerY(), theme.toolIconSize, tool.icon,
+                if (tool in activeTools) theme.accent else theme.iconColor,
+            )
         }
 
         // 拖动反馈：插入位置画一条很轻的竖条 + 手指下画半透明图标

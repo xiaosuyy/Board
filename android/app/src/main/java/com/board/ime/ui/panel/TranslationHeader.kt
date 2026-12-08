@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Color
 import android.content.Context
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -71,7 +72,7 @@ class TranslationHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
-        setBackgroundColor(theme.panelBackground)
+        setBackgroundColor(Color.TRANSPARENT)
         titleView.text = "翻译"
         titleView.setTextColor(theme.candidateText)
         serviceView.setTextColor(theme.candidateMutedText)

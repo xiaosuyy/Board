@@ -56,6 +56,17 @@ class RimeDictionaryBridgePatchTest {
     }
 
     @Test
+    fun `patch enables spelling correction`() {
+        val dir = java.nio.file.Files.createTempDirectory("board-rime-patch-correction").toFile()
+        RimeDictionaryBridge.applySchemaPatch(dir, emptyList())
+        val text = java.io.File(dir, "luna_pinyin_simp.custom.yaml").readText()
+
+        assertTrue("主 translator 需要开启纠错", text.contains("\"translator/enable_correction\": true"))
+        assertTrue("board_common 需要开启纠错", text.contains("board_common:\n    dictionary: board_common\n    enable_correction: true"))
+        assertTrue("board_modern 需要开启纠错", text.contains("board_modern:\n    dictionary: board_modern\n    enable_correction: true"))
+    }
+
+    @Test
     fun `patch makes user phrases rank above base dictionary`() {
         val dir = java.nio.file.Files.createTempDirectory("board-rime-patch4").toFile()
         RimeDictionaryBridge.applySchemaPatch(dir, emptyList())

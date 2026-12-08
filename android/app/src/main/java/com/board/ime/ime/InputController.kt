@@ -87,6 +87,24 @@ class InputController(
     /** 每次上屏（引擎提交）通知一次，由服务记录学习词的最后使用时间 */
     var onWordCommitted: ((String) -> Unit)? = null
 
+    /** 联想词存储（由服务注入；null = 联想不可用） */
+    var associationStore: AssociationStore? = null
+
+    /** 上一个上屏的词（联想的学习上下文与预测起点） */
+    private var lastAssociatedToken: String? = null
+
+    /** 当前待展示的联想词（无组词、引擎无候选时填充候选栏） */
+    private var associationWords: List<String> = emptyList()
+
+    /** 当前输入框是否允许联想（密码 / 邮箱 / 网址 / 无联想 / 禁止个性化学习时关闭） */
+    private var associationAllowed: Boolean = true
+
+    /** 设置里的「联想词」开关（宿主注入读配置） */
+    var associationEnabled: (() -> Boolean)? = null
+
+    private fun associationActive(): Boolean =
+        associationAllowed && associationEnabled?.invoke() != false
+
     /** 每点一个符号（符号层）通知一次，由服务记录「最近使用符号」 */
     var onSymbolCommitted: ((String) -> Unit)? = null
 
@@ -124,6 +142,33 @@ class InputController(
     /** 中英文自动空格设置（由服务从偏好注入；null = 关闭） */
     var autoSpace: (() -> AutoSpaceConfig)? = null
 
+    /** 双击空格 = 句号 + 空格（由服务从偏好注入；null = 关闭） */
+    var doubleSpacePeriod: (() -> Boolean)? = null
+
+    /** 英文句首自动大写（由服务从偏好注入；null = 关闭） */
+    var autoCapitalize: (() -> Boolean)? = null
+
+    /** 符号层输完一个符号后自动回字母层（由服务从偏好注入；null = 关闭） */
+    var symbolAutoReturn: (() -> Boolean)? = null
+
+    /** 当前输入框是否密码类（本次会话据此关学习 / 联想并强制英文） */
+    private var passwordEditor = false
+
+    /** 当前输入框是否邮箱 / 网址类（关英文联想，避免把邮箱地址当单词纠错） */
+    private var emailOrUrlEditor = false
+
+    /** 上次「普通空格上屏」的时间（双击空格判句号用） */
+    private var lastPlainSpaceAt = 0L
+
+    /** 上次「空格选词上屏」的时间（中文双击空格补「。」用：选词的空格不落空格，需单独记时） */
+    private var lastCandidatePickSpaceAt = 0L
+
+    /** 当前 Shift 是否由自动大写点亮（是则语境变化时可自动熄灭，手动 Shift 不受影响） */
+    private var shiftFromAutoCap = false
+
+    /** 本次符号层是否从字母层进入（符号输完回弹只认这条路径） */
+    private var symbolFromLetters = false
+
     /** `v` + 数字层表达式（如 v1+2*3）的原始输入；null = 不在表达式模式 */
     private var expression: String? = null
 
@@ -131,6 +176,12 @@ class InputController(
         data class Engine(val index: Int) : DisplayAction
         data class Direct(val commit: String, val emoji: String? = null) : DisplayAction
         data object LiveTranslation : DisplayAction
+
+        /** 联想词：上屏后预测的下一个词，点选直接上屏并链式给出下一组联想 */
+        data class Association(val word: String) : DisplayAction
+
+        /** 邮箱域名补全：点选把 @ 后已打的 [suffixLength] 个字符替换为完整域名 */
+        data class EmailDomain(val domain: String, val suffixLength: Int) : DisplayAction
     }
 
     /** 与当前 [candidates] 一一对应的动作：点第几个候选时是选引擎词还是直接上屏 */
@@ -199,11 +250,31 @@ class InputController(
             actions += DisplayAction.Direct(suggestion.commit)
         }
 
+        // 邮箱域名补全：正在打 xxx@ 后缀时，域名候选接管候选栏（优先于普通英文补全）
+        val emailDomains = emailDomainSuggestions()
+        if (emailDomains.isNotEmpty()) {
+            emailDomains.forEach { domain ->
+                out += Candidate(text = domain)
+                actions += DisplayAction.EmailDomain(domain, emailSuffixLength)
+            }
+            displayActions = actions
+            return out
+        }
+
         if (base.isEmpty()) {
             if (translation != null) {
                 // 没有组词（例如整行已上屏）时，译文自己占候选栏
                 out += Candidate(text = translation.display)
                 actions += DisplayAction.LiveTranslation
+            }
+            // 联想词：刚上屏一个词、还没开始打下一个词时，预测下一个词填充候选栏
+            if (out.isEmpty() && associationActive() && !hasComposition &&
+                (mode == InputMode.CHINESE || mode == InputMode.ENGLISH)
+            ) {
+                associationWords.forEach { word ->
+                    out += Candidate(text = word)
+                    actions += DisplayAction.Association(word)
+                }
             }
             if (out.isEmpty()) {
                 displayActions = emptyList()
@@ -279,7 +350,12 @@ class InputController(
     /** 当前应该显示的键盘布局 */
     val currentLayout: KeyboardLayout
         get() = when (mode) {
-            InputMode.NUMBER -> KeyboardLayouts.numbers
+            // 手动 123：iOS 横排数字层（表达式模式固定英文行，运算符都在那一行）
+            InputMode.NUMBER -> KeyboardLayouts.numbersRow(
+                chinese = expression == null && letterMode == InputMode.CHINESE,
+            )
+            // 数字 / 电话输入框：九宫格数字盘
+            InputMode.NUMBER_PAD -> KeyboardLayouts.numericPad
             InputMode.SYMBOL -> when {
                 symbolPage == 2 -> KeyboardLayouts.symbolsExtra
                 symbolPage == 1 -> KeyboardLayouts.symbolsMore
@@ -319,10 +395,53 @@ class InputController(
         }
         // 密码 / 验证码输入框：**本次会话**强制英文，不写回用户偏好。
         // 默认中文之后必须这么做，否则会在密码框里组拼音、甚至把中文当密码上屏。
-        if (info != null && isPasswordEditor(info)) mode = InputMode.ENGLISH
+        passwordEditor = info != null && isPasswordEditor(info)
+        emailOrUrlEditor = info != null && isEmailOrUrlEditor(info)
+        if (passwordEditor) mode = InputMode.ENGLISH
+        // 数字 / 电话类输入框（仅按 EditorInfo.inputType 判断）：自动给九宫格数字盘，
+        // 与手动点 123 的横排数字层区分；不跨输入框保留（上方已按 keepLayer 处理）
+        if (info != null && !keepLayer && !passwordEditor && isNumberLikeEditor(info)) {
+            mode = InputMode.NUMBER_PAD
+        }
         engine.mode = mode
+        // 密码 / 邮箱 / 网址 / 明确声明不要联想的输入框：关英文联想候选（隐私 + 防纠错污染）
+        val suggestions = info == null || (!passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info))
+        when (val e = engine) {
+            is com.board.ime.engine.BasicEngine -> e.suggestionsEnabled = suggestions
+            is com.board.ime.engine.RimeEngine -> e.suggestionsEnabled = suggestions
+            else -> Unit
+        }
+        lastPlainSpaceAt = 0L
+        lastCandidatePickSpaceAt = 0L
+        // 联想词：与英文联想同一套隐私门槛，另加「禁止个性化学习」标记
+        associationAllowed = info == null || (
+            !passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info) &&
+                info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
+            )
+        lastAssociatedToken = null
+        associationWords = emptyList()
         notifyStateChanged()
     }
+
+    /** 邮箱 / 网址类输入框 */
+    private fun isEmailOrUrlEditor(info: EditorInfo): Boolean {
+        if ((info.inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        return variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+            variation == InputType.TYPE_TEXT_VARIATION_URI
+    }
+
+    /** 数字 / 电话类输入框（密码型数字框除外，由密码分支先处理） */
+    private fun isNumberLikeEditor(info: EditorInfo): Boolean =
+        when (info.inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE -> true
+            else -> false
+        }
+
+    /** 输入框明确声明不要联想（NO_SUGGESTIONS） */
+    private fun declaresNoSuggestions(info: EditorInfo): Boolean =
+        info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
 
     /** 密码 / 验证码类输入框（按 EditorInfo.inputType 判定） */
     private fun isPasswordEditor(info: EditorInfo): Boolean {
@@ -365,6 +484,7 @@ class InputController(
     fun clearModifiers() {
         shiftActive = false
         capsLock = false
+        shiftFromAutoCap = false
         lastShiftTapAt = 0L
     }
 
@@ -423,6 +543,12 @@ class InputController(
     // ------------------------------------------------------------ 按键
 
     fun onKey(key: KeySpec) {
+        // 一开始打下一个词，联想展示立即让位给引擎候选
+        if (key.type == KeyType.CHARACTER || key.type == KeyType.T9_DIGIT ||
+            key.type == KeyType.LANGUAGE
+        ) {
+            associationWords = emptyList()
+        }
         when (key.type) {
             KeyType.CHARACTER -> onCharacter(key)
             KeyType.T9_DIGIT -> onT9Digit(key)
@@ -458,6 +584,8 @@ class InputController(
     private fun showSymbolPage(page: Int) {
         symbolPage = page
         if (mode != InputMode.SYMBOL) {
+            // 记住是不是从字母层进来的（符号输完自动回弹只认这条路径，数字层进来不回弹）
+            symbolFromLetters = mode.isLetterMode
             switchMode(InputMode.SYMBOL)
         } else {
             notifyStateChanged()
@@ -492,6 +620,20 @@ class InputController(
         // 先按当前组词重建一次显示列表，保证插入位置与候选栏渲染时一致
         candidates
         when (val action = displayActions.getOrNull(index)) {
+            is DisplayAction.Association -> {
+                // 英文联想按大厂惯例带一个尾随空格；中文不加
+                commitText(if (mode == InputMode.ENGLISH) action.word + " " else action.word)
+                noteWordCommitted(action.word)
+                clearModifiers()
+                notifyStateChanged()
+            }
+
+            is DisplayAction.EmailDomain -> {
+                commitEmailDomain(action.domain, action.suffixLength)
+                clearModifiers()
+                notifyStateChanged()
+            }
+
             is DisplayAction.Direct -> commitDirect(action)
             is DisplayAction.Engine -> {
                 val replaced = engine.composing.length
@@ -681,6 +823,7 @@ class InputController(
      * 3. 前一个字符
      */
     fun onBackspace() {
+        associationWords = emptyList()
         if (expression != null) {
             expressionBackspace()
             return
@@ -708,8 +851,138 @@ class InputController(
             notifyStateChanged()
             return
         }
+        // 双击空格 = 「. 」（iOS 标志性行为）：仅英文语境、无组词、两次空格间隔足够短，
+        // 且光标前正好是「单词字符 + 一个空格」时，把那个空格换成句号 + 空格。
+        // 密码 / 邮箱 / 网址 / 数字框不触发，避免污染结构化输入。
+        if (!hasComposition && mode == InputMode.ENGLISH &&
+            !passwordEditor && !emailOrUrlEditor &&
+            doubleSpacePeriod?.invoke() == true &&
+            SystemClock.uptimeMillis() - lastPlainSpaceAt <= DOUBLE_SPACE_WINDOW_MS &&
+            tryDoubleSpacePeriod()
+        ) {
+            lastPlainSpaceAt = 0L
+            notifyStateChanged()
+            return
+        }
+        // 中文语境的双击空格 = 「。」（全角，不带尾随空格）：
+        // 情形一是刚打出的空格换成句号；情形二是选词的那个空格之后紧接着再按一次。
+        if (!hasComposition && mode == InputMode.CHINESE &&
+            !passwordEditor && !emailOrUrlEditor &&
+            doubleSpacePeriod?.invoke() == true &&
+            tryChineseDoubleSpacePeriod(SystemClock.uptimeMillis())
+        ) {
+            lastPlainSpaceAt = 0L
+            lastCandidatePickSpaceAt = 0L
+            notifyStateChanged()
+            return
+        }
+        val hadComposition = hasComposition
         if (!dispatch(EngineKey.Space)) commitText(" ")
+        if (!hasComposition) {
+            lastPlainSpaceAt = SystemClock.uptimeMillis()
+            // 空格选词上屏：这个空格没有落在文本里，单独记时供中文双击空格补「。」
+            if (hadComposition) lastCandidatePickSpaceAt = lastPlainSpaceAt
+        }
+        if (mode == InputMode.ENGLISH && !hasComposition) refreshEnglishAssociation()
         notifyStateChanged()
+    }
+
+    /**
+     * 英文空格结尾一个词后的联想：引擎补全上屏已走 [noteWordCommitted] 时不重复处理；
+     * 逐字母直接上屏（无补全）时，从光标前读回刚完成的词来学习并预测。
+     */
+    private fun refreshEnglishAssociation() {
+        if (!associationActive() || associationWords.isNotEmpty()) return
+        val store = associationStore ?: return
+        val connection = inputConnection ?: return
+        val before = runCatching { connection.getTextBeforeCursor(24, 0) }.getOrNull() ?: return
+        val word = before.toString().trimEnd().takeLastWhile { it.isLetter() || it == '\'' }
+        if (word.length < 2) {
+            associationWords = emptyList()
+            return
+        }
+        val prev = lastAssociatedToken
+        if (prev != null && prev != word) store.learn(prev, word)
+        lastAssociatedToken = word
+        associationWords = store.predict(word)
+    }
+
+    /** 中文双击空格补「。」：满足任一情形并完成替换 / 补写时返回 true */
+    private fun tryChineseDoubleSpacePeriod(now: Long): Boolean {
+        val connection = inputConnection ?: return false
+        // 情形一：光标前是「汉字 / 字母 / 数字 + 一个空格」，且这个空格刚打出不久
+        if (now - lastPlainSpaceAt <= DOUBLE_SPACE_WINDOW_MS) {
+            val before = runCatching { connection.getTextBeforeCursor(2, 0) }.getOrNull()
+            if (before != null && before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()) {
+                connection.deleteSurroundingText(1, 0)
+                connection.commitText("。", CURSOR_AT_END)
+                return true
+            }
+        }
+        // 情形二：上一次空格刚选了词（末尾没有空格），紧接着再按空格
+        if (lastCandidatePickSpaceAt > 0 && now - lastCandidatePickSpaceAt <= DOUBLE_SPACE_WINDOW_MS) {
+            val before = runCatching { connection.getTextBeforeCursor(1, 0) }.getOrNull()
+            if (before != null && before.length == 1 && before[0].isLetterOrDigit()) {
+                connection.commitText("。", CURSOR_AT_END)
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 光标前是「字母/数字 + 单个空格」时，把空格替换成「. 」；不满足条件返回 false */
+    private fun tryDoubleSpacePeriod(): Boolean {
+        val connection = inputConnection ?: return false
+        val before = runCatching { connection.getTextBeforeCursor(2, 0) }.getOrNull() ?: return false
+        if (before.length < 2) return false
+        val last = before[before.length - 1]
+        val prev = before[before.length - 2]
+        if (last != ' ' || !(prev.isLetterOrDigit())) return false
+        connection.deleteSurroundingText(1, 0)
+        connection.commitText(". ", CURSOR_AT_END)
+        return true
+    }
+
+    /**
+     * 英文句首自动大写：光标前为空、或以「. / ! / ? + 空格」结尾时点亮一次性 Shift；
+     * 语境不再是句首时，只熄灭由自动大写点亮的那次 Shift（用户手动点的 Shift 不动）。
+     * 只在英文模式、无组词、非密码 / 邮箱 / 网址框、且输入框声明了句首大写时生效。
+     */
+    private fun refreshAutoCapitalization() {
+        if (autoCapitalize?.invoke() != true) {
+            if (shiftFromAutoCap) {
+                shiftFromAutoCap = false
+                if (!capsLock) shiftActive = false
+            }
+            return
+        }
+        val info = editorInfo
+        val capSentences = info != null &&
+            (info.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            info.inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES != 0
+        if (mode != InputMode.ENGLISH || passwordEditor || emailOrUrlEditor ||
+            !capSentences || hasComposition || capsLock
+        ) {
+            if (shiftFromAutoCap) {
+                shiftFromAutoCap = false
+                shiftActive = false
+            }
+            return
+        }
+        val connection = inputConnection ?: return
+        val before = runCatching { connection.getTextBeforeCursor(24, 0) }.getOrNull() ?: return
+        val raw = before.toString()
+        val core = raw.trimEnd()
+        // 句首 = 字段为空 / 只有空白 / 句末标点后跟了空白（空格或换行）
+        val sentenceStart = core.isEmpty() ||
+            (core.last() in ".!?" && raw.length > core.length)
+        if (sentenceStart && !shiftActive) {
+            shiftActive = true
+            shiftFromAutoCap = true
+        } else if (!sentenceStart && shiftFromAutoCap) {
+            shiftFromAutoCap = false
+            shiftActive = false
+        }
     }
 
     fun onEnter() {
@@ -740,6 +1013,27 @@ class InputController(
      * 剪切 / 复制交给编辑器自己的上下文菜单动作，选区语义与 App 保持一致；
      * 粘贴直接读取系统剪贴板并上屏（超长文本会分块提交）。
      */
+    /** 第一行字母键上滑：直接上屏键面右上角的数字副标签（q→1 … p→0），中英文一致 */
+    fun onLetterSwipeUpDigit(digit: String) {
+        if (digit.isEmpty()) return
+        // 有未确认组词时先确认上屏（与下滑快捷键同款处理），
+        // 否则数字会被拼音引擎当作候选序号，而不是输入数字本身
+        if (hasComposition) dispatch(EngineKey.Enter)
+        commitText(digit)
+    }
+
+    /** 第二行字母键上滑标点：走与标点键相同的上屏路径（引擎确认组词 + 全半角处理） */
+    fun onLetterSwipeUpPunctuation(punctuation: String) {
+        val value = if (mode == InputMode.ENGLISH) {
+            punctuation.map { ch ->
+                com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT[ch] ?: ch
+            }.joinToString("")
+        } else {
+            punctuation
+        }
+        onLiteral(value)
+    }
+
     fun onLetterSwipeDown(letter: String) {
         val connection = inputConnection ?: return
         val action = letter.lowercase()
@@ -779,7 +1073,10 @@ class InputController(
         }
         val output = if (shiftActive || capsLock) text.uppercase() else text
         applyEngineResult(engine.handleKey(EngineKey.Letter(output[0])))
-        if (shiftActive && !capsLock) shiftActive = false
+        if (shiftActive && !capsLock) {
+            shiftActive = false
+            shiftFromAutoCap = false
+        }
         notifyStateChanged()
     }
 
@@ -837,6 +1134,13 @@ class InputController(
         // 置顶时再过滤掉第一页本就有的常用标点，避免重复
         if (value.length == 1 && !value[0].isWhitespace()) {
             onSymbolCommitted?.invoke(value)
+        }
+        // 符号层输完一个符号自动回字母层（可选，默认关）：只在「从字母层进符号层」时生效，
+        // 翻页 / 连续输符号的场景用户可关掉此开关保持停留。
+        if (mode == InputMode.SYMBOL && symbolFromLetters && symbolAutoReturn?.invoke() == true) {
+            symbolFromLetters = false
+            switchMode(letterMode)
+            return
         }
         notifyStateChanged()
     }
@@ -957,6 +1261,96 @@ class InputController(
         val connection = inputConnection ?: return
         commitValue(connection, withAutoSpace(connection, text, replacedComposing))
         onWordCommitted?.invoke(text)
+        noteWordCommitted(text)
+    }
+
+    /**
+     * 联想词的学习与预测：把一次引擎上屏记为「词」时才参与。
+     *
+     * - 词的判定：去空白后 1–6 个字符、全为字母 / 数字且含字母（中文单字也算词）；
+     *   英文模式只认长度 ≥ 2 的纯字母词，避免逐字母上屏污染词对。
+     * - 非词上屏（标点、长句、纯数字等）会断开上下文，避免学出跨标点的假词对。
+     * - 日语 / 数字 / 符号模式不参与联想。
+     */
+    /** 本次域名补全匹配到的 @ 后后缀长度（与 [emailDomainSuggestions] 同一次计算） */
+    private var emailSuffixLength: Int = 0
+
+    /**
+     * 邮箱域名联想：光标前文本形如「本地部分@后缀」且后缀是常用域名的前缀时，
+     * 返回可补全的域名。只在英文模式、非密码框、联想开关打开时工作；
+     * 组词只能恰好是后缀本身（@ 会断词），否则不接管候选栏，避免误判。
+     */
+    private fun emailDomainSuggestions(): List<String> {
+        emailSuffixLength = 0
+        // 英文模式为主；中文模式（拼音打完用 @ 收尾写邮箱）与数字层（刚打完 @）同样适用
+        if (mode != InputMode.ENGLISH && mode != InputMode.CHINESE &&
+            mode != InputMode.NUMBER
+        ) {
+            return emptyList()
+        }
+        if (passwordEditor) return emptyList()
+        if (associationEnabled?.invoke() == false) return emptyList()
+        val connection = inputConnection ?: return emptyList()
+        val before = runCatching {
+            connection.getTextBeforeCursor(48, 0)?.toString()
+        }.getOrNull() ?: return emptyList()
+        val at = before.lastIndexOf('@')
+        if (at <= 0) return emptyList()
+        val local = before.substring(0, at).takeLastWhile {
+            it.isLetterOrDigit() || it == '.' || it == '_' || it == '%' || it == '+' || it == '-'
+        }
+        if (local.isEmpty()) return emptyList()
+        val suffix = before.substring(at + 1)
+        if (suffix.any { !(it.isLetterOrDigit() || it == '.' || it == '-') }) return emptyList()
+        if (hasComposition && engine.composing.toString() != suffix) return emptyList()
+        val matches = EMAIL_DOMAINS.filter {
+            it.length > suffix.length && it.startsWith(suffix, ignoreCase = true)
+        }.take(8)
+        if (matches.isNotEmpty()) emailSuffixLength = suffix.length
+        return matches
+    }
+
+    /** 点选域名：组词态整段组词就是后缀、直接换成完整域名；直输态删后缀再提交 */
+    private fun commitEmailDomain(domain: String, suffixLength: Int) {
+        val connection = inputConnection ?: return
+        if (hasComposition) {
+            engine.reset()
+            runCatching {
+                connection.setComposingText(domain, CURSOR_AT_END)
+                connection.finishComposingText()
+            }
+        } else {
+            if (suffixLength > 0) {
+                runCatching { connection.deleteSurroundingText(suffixLength, 0) }
+            }
+            commitText(domain)
+        }
+    }
+
+    private fun noteWordCommitted(text: String) {
+        if (!associationActive()) return
+        val store = associationStore ?: return
+        if (mode != InputMode.CHINESE && mode != InputMode.ENGLISH) return
+        val token = associationToken(text)
+        if (token == null) {
+            if (text.isNotBlank()) {
+                lastAssociatedToken = null
+                associationWords = emptyList()
+            }
+            return
+        }
+        val prev = lastAssociatedToken
+        if (prev != null && prev != token) store.learn(prev, token)
+        lastAssociatedToken = token
+        associationWords = store.predict(token)
+    }
+
+    private fun associationToken(text: String): String? {
+        val token = text.trim()
+        if (token.isEmpty() || token.length > 6) return null
+        if (!token.all { it.isLetterOrDigit() } || token.none { it.isLetter() }) return null
+        if (mode == InputMode.ENGLISH && (token.length < 2 || !token.all { it.isLetter() })) return null
+        return token
     }
 
     /**
@@ -1065,12 +1459,41 @@ class InputController(
     }
 
     private fun notifyStateChanged() {
+        refreshAutoCapitalization()
         onStateChanged?.invoke()
     }
 
-    private companion object {
+    companion object {
+        /** 常用邮箱域名（@ 后联想补全），按使用频率排序 */
+        private val EMAIL_DOMAINS = listOf(
+            "gmail.com", "qq.com", "outlook.com", "163.com", "126.com",
+            "hotmail.com", "icloud.com", "foxmail.com", "yahoo.com", "sina.com",
+            "yeah.net", "live.com", "proton.me", "139.com", "189.cn",
+        )
+
+        /**
+         * 回车键动作标签（iOS / 大厂行为：按 EditorInfo 的 imeOptions 显示 发送 / 搜索 / 前往…）。
+         * 纯函数，便于单测。customLabel（EditorInfo.actionLabel）优先；
+         * 声明了 NO_ENTER_ACTION 或没有动作时返回 null（画普通回车字形）。
+         */
+        fun enterActionLabel(imeOptions: Int, customLabel: CharSequence?): String? {
+            if (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return null
+            customLabel?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+            return when (imeOptions and EditorInfo.IME_MASK_ACTION) {
+                EditorInfo.IME_ACTION_SEND -> "发送"
+                EditorInfo.IME_ACTION_SEARCH -> "搜索"
+                EditorInfo.IME_ACTION_GO -> "前往"
+                EditorInfo.IME_ACTION_DONE -> "完成"
+                EditorInfo.IME_ACTION_NEXT -> "下一项"
+                EditorInfo.IME_ACTION_PREVIOUS -> "上一项"
+                else -> null
+            }
+        }
         const val CURSOR_AT_END = 1
         const val DOUBLE_TAP_TIMEOUT_MS = 300L
+
+        /** 双击空格判句号的两次空格最大间隔 */
+        const val DOUBLE_SPACE_WINDOW_MS = 450L
 
         /** 逐字选词后忽略「选区取消 composing」回调的时间窗 */
         const val SELECTION_RESET_GRACE_MS = 400L

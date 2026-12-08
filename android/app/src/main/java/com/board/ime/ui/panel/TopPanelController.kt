@@ -95,6 +95,15 @@ class TopPanelController(
     /** 简洁模式：待机只显示收起键；输入不显示拼音、候选无选中色与分割线 */
     var minimalMode: Boolean = false
 
+    /** 开关型工具的开启态（简繁 / 简洁）：工具栏与「更多」同步高亮 */
+    var toolActiveStates: Map<ToolId, Boolean> = emptyMap()
+        set(value) {
+            field = value
+            val active = value.filterValues { it }.keys
+            toolbar.setActiveTools(active)
+            morePanel.setActiveTools(active)
+        }
+
     // ---------------------------------------------------------------- 语音
 
     /** 语音面板里的「←」：取消当前识别 */
@@ -373,6 +382,8 @@ class TopPanelController(
             field = value
             toolbar.setTools(value.toolbar)
             morePanel.setTools(value.more)
+            // 工具集重建后重新下发开关态，避免高亮丢失
+            toolActiveStates = toolActiveStates
         }
 
     private fun publishToolLayout(layout: ToolLayout) {
@@ -842,7 +853,7 @@ class TopPanelController(
             .alpha(1f)
             .translationY(0f)
             .setDuration(ENTER_DURATION_MS)
-            .setInterpolator(DecelerateInterpolator())
+            .setInterpolator(android.view.animation.OvershootInterpolator(0.6f))
             .start()
     }
 
@@ -851,6 +862,6 @@ class TopPanelController(
     private companion object {
         const val MAX_QUERY_LENGTH = 64
         const val MAX_EMOJI_QUERY_LENGTH = 32
-        const val ENTER_DURATION_MS = 150L
+        const val ENTER_DURATION_MS = 200L
     }
 }
