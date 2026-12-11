@@ -18,7 +18,7 @@ object SmartInput {
 
     /** 拼音命令 → 候选（首选后面紧跟真实日期 / 时间 / 星期） */
     fun suggestions(raw: String, now: LocalDateTime = LocalDateTime.now()): List<Suggestion> =
-        when (raw.trim().lowercase()) {
+        when (raw.trim().lowercase().filter { it != ' ' && it != '\'' }) {
             "riqi", "rq", "jintian", "jt" -> dates(now.toLocalDate())
             "mingtian", "mt" -> dates(now.toLocalDate().plusDays(1))
             "zuotian", "zt" -> dates(now.toLocalDate().minusDays(1))
@@ -37,6 +37,11 @@ object SmartInput {
 
         val number = body.toBigDecimalOrNull()
         if (number != null) {
+            // 超大数（>=10^16）大写金额节单位不够用，只给原数，不崩
+            if (number.abs() >= MAX_AMOUNT) {
+                val plain = number.stripTrailingZeros().toPlainString()
+                return listOf(Suggestion(plain, plain))
+            }
             val rmb = formatRmb(number)
             val amount = formatAmount(number)
             return listOf(Suggestion(rmb, rmb), Suggestion(amount, amount))
@@ -97,6 +102,7 @@ object SmartInput {
 
     /** 人民币大写：12345.67 → 壹万贰仟叁佰肆拾伍元陆角柒分 */
     fun formatRmb(value: BigDecimal): String {
+        if (value.abs() >= MAX_AMOUNT) return value.stripTrailingZeros().toPlainString()
         val normalized = value.setScale(2, RoundingMode.DOWN)
         if (normalized.signum() < 0) return formatRmb(normalized.negate()) + "（负）"
 
@@ -121,6 +127,7 @@ object SmartInput {
 
     /** 数字读法：12345.67 → 一万二千三百四十五点六七 */
     fun formatAmount(value: BigDecimal): String {
+        if (value.abs() >= MAX_AMOUNT) return value.stripTrailingZeros().toPlainString()
         val normalized = value.stripTrailingZeros()
         if (normalized.signum() < 0) return "负" + formatAmount(normalized.negate())
 
@@ -193,6 +200,9 @@ object SmartInput {
     private val POW10 = intArrayOf(1, 10, 100, 1000)
 
     private const val MAX_EXPRESSION_LENGTH = 48
+
+    /** 大写金额上限（不含）：节单位到万亿为止，>=10^16 不再读大写 */
+    private val MAX_AMOUNT = BigDecimal("10000000000000000")
 
     // ------------------------------------------------------------ 计算器
 

@@ -420,9 +420,14 @@ class CandidateBar @JvmOverloads constructor(
             it.isNotEmpty() && list.firstOrNull()?.text != it
         }
 
-        // 释义也进入 key：开关 / 释义变化时才会重绘，普通刷新（相同内容）仍然早退
+        // 释义 / enabled / isHint 也进入 key：它们决定颜色、选中底与可点性，
+        // 只变标志不变文字时也必须重绘；普通刷新（相同内容）仍然早退
         val key = (pill ?: "") + "|" +
-            list.joinToString("|") { it.label + "\u0001" + it.englishGloss.orEmpty() } +
+            list.joinToString("|") {
+                it.label + "\u0001" + it.englishGloss.orEmpty() +
+                    (if (it.enabled) "\u00011" else "\u00010") +
+                    (if (it.isHint) "1" else "0")
+            } +
             "#" + hint.orEmpty()
         if (key == lastRenderedKey) return
         lastRenderedKey = key
@@ -591,7 +596,7 @@ class CandidateBar @JvmOverloads constructor(
          * 可见数量由屏幕宽度决定（约 6～8 个），这里决定的是"横向滑一滑还能看到多少"。
          * 底层 Rime 的 `menu/page_size` 已设为 200（「全部展开」面板一次性铺出更多候选），
          * 但横向单行铺 200 个既不现实也没必要，这里取 50：前 50 个横向滑动，
-         * 想要看更多就点右侧 ∨ 展开成网格（CandidateGridPanel 渲染全部 200 个）。
+         * 想要看更多就点右侧 ∨ 展开成网格（CandidateGridPanel 渲染全部 100 个）。
          */
         const val MAX_CANDIDATES = 50
     }

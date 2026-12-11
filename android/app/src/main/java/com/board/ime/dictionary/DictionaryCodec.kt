@@ -79,7 +79,7 @@ object DictionaryCodec {
     }
 
     fun parse(content: String, format: DictionaryFormat): ParseOutcome = when (format) {
-        DictionaryFormat.TXT -> parseDelimited(content, ',', null)
+        DictionaryFormat.TXT -> parseDelimited(content, '\t', null)
         DictionaryFormat.CSV -> parseCsv(content)
         DictionaryFormat.JSON -> parseJson(content)
         DictionaryFormat.RIME_DICT -> parseDelimited(content, '\t', "---")
@@ -123,11 +123,19 @@ object DictionaryCodec {
             if (line.isEmpty()) return@forEach
             if (line.startsWith("#")) return@forEach
             if (inHeader) {
-                // 跳过 Rime 词库的 YAML 头（--- 开头，直到出现真正以制表符分隔的词条行）
-                if (line.startsWith(headerMarker!!) || line.contains(':')) return@forEach
-                inHeader = false
+                // Rime YAML 头以 --- 开头、... 结束；头内行（含 name:/columns: 等）全跳过
+                if (line == "...") {
+                    inHeader = false
+                    return@forEach
+                }
+                if (line.contains('\t')) {
+                    inHeader = false // 无 ... 的旧文件：首个制表符行即词条
+                } else {
+                    return@forEach
+                }
             }
-            val columns = line.split(delimiter).map { it.trim() }.filter { it.isNotEmpty() }
+            // 保留空列：词条\t\t词频 时词频不能错位成编码
+            val columns = line.split(delimiter).map { it.trim() }
             if (columns.isEmpty()) {
                 failed++
                 return@forEach

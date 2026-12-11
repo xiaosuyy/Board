@@ -117,6 +117,7 @@ class MorePanel @JvmOverloads constructor(
             view.onDragStart = { startDrag(index) }
             view.onDragMove = { _, rawX, rawY -> updateDropTarget(index, rawX, rawY) }
             view.onDragEnd = { _, rawX, rawY -> finishDrag(index, rawX, rawY) }
+            view.onDragCancel = { cancelDrag(index) }
             itemViews += view
             row.addView(view, LayoutParams(theme.moreItemWidth, LayoutParams.MATCH_PARENT))
         }
@@ -189,6 +190,16 @@ class MorePanel @JvmOverloads constructor(
         rect.inset(-theme.spaceXs.toFloat(), 0f)
         if (rect.contains(rawX, rawY)) return true
         return rawY < panel[1] // 拖出面板上方
+    }
+
+    /** 拖动被取消（ACTION_CANCEL / OUTSIDE）：只清理拖动态，不提交排序 / 移入工具栏 */
+    private fun cancelDrag(index: Int) {
+        if (draggingIndex != index) return
+        itemViews.forEach { it.setDragging(false) }
+        closeSlot.setHighlighted(false)
+        draggingIndex = -1
+        dropOnToolbar = false
+        invalidate()
     }
 
     private fun finishDrag(index: Int, rawX: Float, rawY: Float) {

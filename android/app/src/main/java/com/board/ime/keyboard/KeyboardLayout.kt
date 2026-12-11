@@ -190,13 +190,13 @@ object KeyboardLayouts {
                     },
                 )
             },
-            // 底行对齐 iOS：ABC 回字母层 / 中EN / #+= 进符号二层 / 空格 / 回车
+            // 底行：ABC 回字母层 / #+= 进符号二层 / 空格 / 回车
+            // 中英切换键只在字母界面，数字/符号界面不放，宽度给空格
             KeyRow(
                 keys = listOf(
                     KeySpec(KeyType.TO_LETTERS, label = "ABC", units = 1.3f),
-                    KeySpec(KeyType.LANGUAGE, units = 1.4f),
                     KeySpec(KeyType.TO_MORE_SYMBOLS, label = "#+=", units = 1.5f),
-                    KeySpec(KeyType.SPACE, units = 3.4f),
+                    KeySpec(KeyType.SPACE, units = 4.8f),
                     KeySpec(KeyType.ENTER, units = 2.4f),
                 ),
             ),
@@ -351,13 +351,12 @@ object KeyboardLayouts {
         ),
     )
 
-    /** 数字 / 符号层共用的底部行：← + 中/英 + 翻页 + 空格 + 搜索 */
+    /** 符号层底部行：← + 翻页 + 空格 + 搜索（中英切换只在字母界面） */
     private fun symbolBottomRow(pageToggle: KeyType): KeyRow = KeyRow(
         keys = listOf(
             KeySpec(KeyType.TO_LETTERS, label = "←", units = 1.3f),
-            KeySpec(KeyType.LANGUAGE, units = 1.4f),
             KeySpec(pageToggle, units = 1.5f),
-            KeySpec(KeyType.SPACE, units = 3.4f),
+            KeySpec(KeyType.SPACE, units = 4.8f),
             KeySpec(KeyType.ENTER, units = 2.4f),
         ),
     )

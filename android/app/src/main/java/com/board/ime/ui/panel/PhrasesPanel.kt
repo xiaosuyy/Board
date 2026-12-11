@@ -176,9 +176,11 @@ class PhrasesPanel @JvmOverloads constructor(
         var downRawY = 0f
         var rowView: View? = null
 
-        return OnTouchListener { _, event ->
+        return OnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 拖动排序期间禁止父 ScrollView 拦截竖拖
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
                     draggingIndex = index
                     downRawY = event.rawY
                     // 轻量高亮被拖动的那一条（不发光、不缩放）
@@ -193,7 +195,8 @@ class PhrasesPanel @JvmOverloads constructor(
                     true
                 }
 
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
                     val view = rowView
                     view?.translationY = 0f
                     view?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -208,6 +211,16 @@ class PhrasesPanel @JvmOverloads constructor(
                             )
                         }
                     }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    // 取消只复位，不提交排序
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    rowView?.translationY = 0f
+                    rowView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    rowView = null
+                    draggingIndex = -1
                     true
                 }
 

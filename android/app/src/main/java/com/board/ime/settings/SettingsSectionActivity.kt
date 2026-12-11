@@ -46,7 +46,6 @@ import com.board.ime.sync.SyncStatusKind
 import com.board.ime.sync.SyncTrigger
 import com.board.ime.sync.webdav.WebDavConfig
 import com.board.ime.update.UpdateChecker
-import com.board.ime.update.UpdateDownloadSource
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.text.SimpleDateFormat
@@ -82,6 +81,10 @@ class SettingsSectionActivity : AppCompatActivity() {
     private var pendingImportFormat: DictionaryFormat = DictionaryFormat.TXT
     private var pendingExportScope: ExportScope = ExportScope.ALL
     private var pendingExportFormat: DictionaryFormat = DictionaryFormat.TXT
+
+    /** 导入 / 导出按钮（玻璃选择菜单的锚点） */
+    private lateinit var importButton: View
+    private lateinit var exportButton: View
 
     /** 本次「立即同步」是否已经超时（UI 结束等待、后台继续） */
     private var syncTimedOut = false
@@ -209,7 +212,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         clipboardCardSample = null
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(background())
+            background = SettingsUi.wallpaper(this@SettingsSectionActivity)
         }
 
         // 标题栏：裸返回箭头 + 下方大标题（Lyra 二级页的排版）
@@ -221,19 +224,26 @@ class SettingsSectionActivity : AppCompatActivity() {
                     android.widget.FrameLayout(this@SettingsSectionActivity).apply {
                         isClickable = true
                         isFocusable = true
+                        // 玻璃圆钮返回（照参考图左上）
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(SettingsUi.glassColor(this@SettingsSectionActivity))
+                            setStroke(1, SettingsUi.glassBorder(this@SettingsSectionActivity))
+                        }
+                        elevation = 0f
                         setOnClickListener { finish() }
                         addView(
                             android.widget.ImageView(this@SettingsSectionActivity).apply {
                                 setImageResource(R.drawable.ic_board_back)
                                 setColorFilter(themeColor(com.google.android.material.R.attr.colorOnSurface))
                                 layoutParams = android.widget.FrameLayout.LayoutParams(
-                                    dp(24f),
-                                    dp(24f),
-                                    Gravity.CENTER_VERTICAL or Gravity.START,
+                                    dp(22f),
+                                    dp(22f),
+                                    Gravity.CENTER,
                                 )
                             },
                         )
-                        layoutParams = LinearLayout.LayoutParams(dp(40f), dp(40f))
+                        layoutParams = LinearLayout.LayoutParams(dp(44f), dp(44f))
                     },
                 )
                 addView(
@@ -301,9 +311,8 @@ class SettingsSectionActivity : AppCompatActivity() {
         val display = resources.displayMetrics
         val scope = geometryScope
         val landscape = scope == KeyboardScope.LANDSCAPE
-        // 与输入法服务相同的判定：悬浮作用域，或横屏且「键盘布局 = 自动」
-        val floating = scope == KeyboardScope.FLOATING ||
-            (landscape && preferences.layoutMode == LayoutMode.AUTO)
+        // 与输入法服务相同的判定：布局固定自动，悬浮作用域或横屏即悬浮
+        val floating = scope == KeyboardScope.FLOATING || landscape
         // 竖屏 1:1；横屏按「竖屏宽 / 横屏宽」缩小，保证整块横屏键盘能放进设置页
         val scale = if (landscape) display.widthPixels.toFloat() / display.heightPixels else 1f
         val previewContext =
@@ -312,7 +321,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         val screenWidthPx = ((if (landscape) display.heightPixels else display.widthPixels) * scale).roundToInt()
         val screenHeightPx = ((if (landscape) display.widthPixels else display.heightPixels) * scale).roundToInt()
         previewFloating = floating
-        previewKeyboardLift = preferences.keyboardLiftEnabled
+        previewKeyboardLift = true
         previewScreenWidthPx = screenWidthPx
         previewScreenHeightPx = screenHeightPx
 
@@ -354,23 +363,6 @@ class SettingsSectionActivity : AppCompatActivity() {
         val dock = android.widget.FrameLayout(this)
 
         dock.addView(
-            TextView(this@SettingsSectionActivity).apply {
-                text = "键盘预览（${scope.label}）· 点按顶部切换工具栏 / 候选栏 · 点按键盘切换层（字母 / 123 / #+= / 九键 / 数字盘）"
-                setTextSize(
-                    android.util.TypedValue.COMPLEX_UNIT_PX,
-                    resources.getDimensionPixelSize(R.dimen.app_text_caption).toFloat(),
-                )
-                setTextColor(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                setPadding(dp(20f), dp(8f), dp(20f), dp(6f))
-            },
-            android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP,
-            ),
-        )
-
-        dock.addView(
             preview,
             android.widget.FrameLayout.LayoutParams(
                 previewWidth,
@@ -389,26 +381,26 @@ class SettingsSectionActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 输入
 
     private fun buildInput(content: LinearLayout) {
-        // ---- 联想词开关（中英切换与简繁切换已移到键盘工具栏，不再放设置里） ----
+        // ---- 智能候选（中英切换与简繁切换在键盘工具栏，不放设置里） ----
         val association = SettingsUi.card(this)
-        association.addView(SettingsUi.heading(this, "联想词"))
+        association.addView(SettingsUi.heading(this, "智能候选"))
         association.addView(
             SettingsUi.switchRow(
                 this,
-                "上屏后联想下一个词",
+                "联想词",
                 preferences.associationEnabled,
-            ) { enabled -> preferences.associationEnabled = enabled },
-        )
-        association.addView(
-            SettingsUi.hint(
-                this,
-                "根据内置搭配和你的输入习惯预测下一个词，全程本地运行、不联网。",
-            ),
+                            ) { enabled -> preferences.associationEnabled = enabled },
         )
         content.addView(SettingsUi.cardView(this, association))
 
+        // 占位引擎只是排查工具，不对普通用户暴露；非开发者模式强制 Rime，
+        // 避免旧设置停在占位引擎导致拼音/双拼/模糊音全部失效却无处改回。
+        if (!preferences.developerMode && preferences.engineKind != EngineKind.RIME) {
+            preferences.engineKind = EngineKind.RIME
+        }
+        if (preferences.developerMode) {
         val engine = SettingsUi.card(this)
-        engine.addView(SettingsUi.heading(this, "中文输入引擎"))
+        engine.addView(SettingsUi.heading(this, "中文输入引擎（开发者）"))
         engine.addView(
             SettingsUi.toggleGroup(
                 this,
@@ -418,62 +410,36 @@ class SettingsSectionActivity : AppCompatActivity() {
                 preferences.engineKind = if (index == 0) EngineKind.RIME else EngineKind.BASIC
             },
         )
-        engine.addView(SettingsUi.hint(this, "Rime 提供完整拼音与学习；占位引擎仅用于排查问题。"))
         content.addView(SettingsUi.cardView(this, engine))
-
-        // ---- 双拼方案 ----
-        val shuangpin = SettingsUi.card(this)
-        shuangpin.addView(SettingsUi.heading(this, "双拼"))
-        val schemeButton = SettingsUi.button(
-            this,
-            "当前：" + preferences.shuangpin.label,
-        ) {
-            val options = ShuangpinScheme.entries.map { it.label }
-            MaterialAlertDialogBuilder(this)
-                .setTitle("选择双拼方案")
-                .setSingleChoiceItems(
-                    options.toTypedArray(),
-                    preferences.shuangpin.ordinal,
-                ) { dialog, which ->
-                    preferences.shuangpin = ShuangpinScheme.entries[which]
-                    dialog.dismiss()
-                    render()
-                }
-                .setNegativeButton("取消", null)
-                .show()
         }
-        shuangpin.addView(schemeButton)
+
+        // ---- 输入方式：双拼方案 + 模糊音 ----
+        val shuangpin = SettingsUi.card(this)
+        shuangpin.addView(SettingsUi.heading(this, "输入方式"))
         shuangpin.addView(
-            SettingsUi.hint(
+            SettingsUi.choiceRow(
                 this,
-                "微软 / 搜狗 / 紫光方案中，ing 可用 y 输入（键盘没有分号键）。",
-            ),
+                "双拼方案",
+                preferences.shuangpin.label,
+                ShuangpinScheme.entries.map { it.label },
+                preferences.shuangpin.ordinal,
+            ) { which ->
+                preferences.shuangpin = ShuangpinScheme.entries[which]
+                render()
+            },
+        )
+        shuangpin.addView(SettingsUi.divider(this))
+        // 模糊音：单一总开关，要开全开、要关全关
+        shuangpin.addView(
+            SettingsUi.switchRow(
+                this,
+                "模糊音",
+                preferences.fuzzyEnabled,
+                            ) { checked ->
+                preferences.fuzzyEnabled = checked
+            },
         )
         content.addView(SettingsUi.cardView(this, shuangpin))
-
-        // ---- 模糊音 / 简拼 / 纠错：12 组单独开关 ----
-        val fuzzy = SettingsUi.card(this)
-        fuzzy.addView(SettingsUi.heading(this, "模糊音与容错（12 组）"))
-        RimeFuzzyGroup.entries.forEach { group ->
-            fuzzy.addView(
-                SettingsUi.switchRow(
-                    this,
-                    group.label,
-                    group.key in preferences.rimeFuzzyGroups,
-                ) { checked ->
-                    val current = preferences.rimeFuzzyGroups.toMutableSet()
-                    if (checked) current += group.key else current -= group.key
-                    preferences.rimeFuzzyGroups = current
-                },
-            )
-        }
-        fuzzy.addView(
-            SettingsUi.hint(
-                this,
-                "模糊音默认开启，精确输入不受影响。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, fuzzy))
     }
 
     // ---------------------------------------------------------------- 外观
@@ -537,12 +503,6 @@ class SettingsSectionActivity : AppCompatActivity() {
         val palettes = SettingsUi.card(this)
         palettes.addView(SettingsUi.heading(this, "配色主题"))
         palettes.addView(paletteStrip(resolvedTheme.isDark))
-        palettes.addView(
-            SettingsUi.hint(
-                this,
-                "每套含浅色 / 深色两版，跟随上方「主题」切换。",
-            ),
-        )
         content.addView(SettingsUi.cardView(this, palettes))
 
         // ---- 候选词：字号 + 英文释义（调哪项，预览就切到候选栏展示哪项） ----
@@ -570,34 +530,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 appearancePreview?.setSampleEnglishGloss(enabled)
             },
         )
-        candidates.addView(
-            SettingsUi.hint(
-                this,
-                "只使用内置本地词表，不联网、不保存输入内容。",
-            ),
-        )
         content.addView(SettingsUi.cardView(this, candidates))
-
-        // ---- 简洁模式：待机只留收起键，输入只留候选词（无拼音 / 无选中色 / 无分割线） ----
-        val minimal = SettingsUi.card(this)
-        minimal.addView(SettingsUi.heading(this, "简洁模式"))
-        minimal.addView(
-            SettingsUi.switchRow(
-                this,
-                "开启简洁模式",
-                preferences.minimalMode,
-            ) { enabled ->
-                preferences.minimalMode = enabled
-                refreshAppearancePreview()
-            },
-        )
-        minimal.addView(
-            SettingsUi.hint(
-                this,
-                "待机时只显示收起键盘图标；输入时不显示拼音，候选无选中色、无分割线。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, minimal))
 
         // ---- 键盘尺寸与精细调整：和颜色 / 圆角一样属于「外观」 ----
         buildAppearanceGeometryCard(content)
@@ -605,9 +538,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         val colors = SettingsUi.card(this)
         colors.addView(SettingsUi.heading(this, "颜色"))
         // 键盘背景 / 工具栏背景 / 候选栏背景已合并为「整体键盘背景」，工具栏与候选栏不再单独调色
-        AppearanceColor.entries
-            .filterNot { it == AppearanceColor.TOOLBAR || it == AppearanceColor.CANDIDATE_BAR }
-            .forEach { target ->
+        AppearanceColor.entries.forEach { target ->
                 colors.addView(colorRow(target, appearance.color(target), resolvedTheme))
             }
         colors.addView(
@@ -618,16 +549,11 @@ class SettingsSectionActivity : AppCompatActivity() {
                 AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA * 100f,
                 AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA * 100f,
                 "%",
+                step = 1f,
             ) { percent ->
                 settingsRepository.setKeyboardBackgroundAlpha(percent / 100f)
                 refreshAppearancePreview()
             },
-        )
-        colors.addView(
-            SettingsUi.hint(
-                this,
-                "键盘底色半透明时，背后内容会自动模糊成毛玻璃（需 Android 12+；低版本退化为纯半透明）。",
-            ),
         )
         colors.addView(
             SettingsUi.button(this, "恢复默认外观") {
@@ -640,7 +566,8 @@ class SettingsSectionActivity : AppCompatActivity() {
 
         val radii = SettingsUi.card(this)
         radii.addView(SettingsUi.heading(this, "圆角"))
-        AppearanceRadius.entries.forEach { target ->
+        // 「按键圆角」在上方「键盘尺寸与间距」里按作用域调，这里不再重复一份全局的
+        AppearanceRadius.entries.filter { it != AppearanceRadius.KEY }.forEach { target ->
             val row = SettingsUi.sliderRow(
                 this,
                 target.label,
@@ -648,6 +575,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 target.minDp,
                 target.maxDp,
                 "dp",
+                step = 1f,
             ) { value ->
                 settingsRepository.setRadius(target, value)
                 refreshAppearancePreview()
@@ -864,7 +792,7 @@ class SettingsSectionActivity : AppCompatActivity() {
     )
 
     /**
-     * 键盘尺寸与精细调整（高度档位 / 整体高度 / 按键间距 / 功能键宽度）。
+     * 键盘尺寸与精细调整（高度档位 / 整体高度 / 按键间距 / 按键圆角 / 功能键宽度）。
      *
      * 全部是**拖动即生效**：写进 [SettingsRepository] 后立刻刷新下方预览；
      * 输入法服务订阅同一个 SharedPreferences，收到变更后只重算尺寸 / 重绘键盘。
@@ -875,12 +803,6 @@ class SettingsSectionActivity : AppCompatActivity() {
 
         val card = SettingsUi.card(this)
         card.addView(SettingsUi.heading(this, "键盘尺寸与间距"))
-        card.addView(
-            SettingsUi.hint(
-                this,
-                "拖动即生效，预览同步变化；竖屏 / 横屏 / 悬浮分别保存。",
-            ),
-        )
         card.addView(
             SettingsUi.toggleGroup(
                 this,
@@ -905,11 +827,9 @@ class SettingsSectionActivity : AppCompatActivity() {
         }
         card.addView(levelGroup)
 
-        val customId = levelGroup.getChildAt(KeyboardHeightLevel.CUSTOM.ordinal)?.id
         fun syncCustomLevel() {
-            if (customId == null || levelGroup.checkedButtonId == customId) return
             syncingHeightLevel = true
-            levelGroup.check(customId)
+            SettingsUi.selectToggle(levelGroup, KeyboardHeightLevel.CUSTOM.ordinal)
             syncingHeightLevel = false
         }
 
@@ -922,6 +842,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 min = KeyboardGeometry.MIN_CUSTOM_FACTOR,
                 max = KeyboardGeometry.MAX_CUSTOM_FACTOR,
                 unit = "x",
+                step = 0.01f,
             ) { value ->
                 // 拖「整体高度」自动切到自定义档，避免出现「档位是大、却拖了标准值」的困惑
                 settingsRepository.updateGeometry(scope) {
@@ -940,8 +861,55 @@ class SettingsSectionActivity : AppCompatActivity() {
                 min = KeyboardGeometry.MIN_GAP_DP,
                 max = KeyboardGeometry.MAX_GAP_DP,
                 unit = "dp",
+                step = 1f,
             ) { value ->
                 settingsRepository.updateGeometry(scope) { it.copy(keyGapDp = value) }
+                refreshAppearancePreview()
+            },
+        )
+
+        // 按键圆角按作用域调（与高度 / 间距同一张卡）；旧版全局「按键圆角」
+        // （AppearanceRadius.KEY）仍会覆盖这里，所以显示先取当前真正生效的值，
+        // 一拖就清掉全局覆盖、改走本作用域的值，预览与真键盘随即一致。
+        var legacyRadiusCleared = false
+        val effectiveRadius = settingsRepository.appearance().radii[AppearanceRadius.KEY]
+            ?: if (geometry.hasCustomRadius) {
+                geometry.keyCornerRadiusDp
+            } else {
+                KeyboardGeometry.DEFAULT_RADIUS_DP
+            }
+        card.addView(
+            SettingsUi.sliderRow(
+                this,
+                "按键圆角",
+                value = effectiveRadius,
+                min = KeyboardGeometry.MIN_RADIUS_DP,
+                max = KeyboardGeometry.MAX_RADIUS_DP,
+                unit = "dp",
+                step = 1f,
+            ) { value ->
+                if (!legacyRadiusCleared) {
+                    legacyRadiusCleared = true
+                    settingsRepository.setRadius(AppearanceRadius.KEY, null)
+                }
+                settingsRepository.updateGeometry(scope) { it.copy(keyCornerRadiusDp = value) }
+                refreshAppearancePreview()
+            },
+        )
+
+        card.addView(
+            SettingsUi.sliderRow(
+                this,
+                "功能键宽度",
+                value = geometry.functionKeyWidthRatio,
+                min = KeyboardGeometry.MIN_FN_RATIO,
+                max = KeyboardGeometry.MAX_FN_RATIO,
+                unit = "x",
+                step = 0.05f,
+            ) { value ->
+                settingsRepository.updateGeometry(scope) {
+                    it.copy(functionKeyWidthRatio = value)
+                }
                 refreshAppearancePreview()
             },
         )
@@ -998,10 +966,8 @@ class SettingsSectionActivity : AppCompatActivity() {
         AppearanceColor.KEYBOARD_BACKGROUND -> theme.keyboardBackground
         AppearanceColor.KEY_BACKGROUND -> theme.keyBackground
         AppearanceColor.KEY_TEXT -> theme.keyText
-        AppearanceColor.CANDIDATE_BAR -> theme.panelBackground
         AppearanceColor.CANDIDATE_TEXT -> theme.candidateText
         AppearanceColor.CANDIDATE_SELECTED -> theme.candidateSelectedBackground
-        AppearanceColor.TOOLBAR -> theme.toolbarBackground
     }
 
     /** 选色：预设色板 / 手输 #RRGGBB / 恢复默认 */
@@ -1170,7 +1136,6 @@ class SettingsSectionActivity : AppCompatActivity() {
 
     private fun buildAdvanced(content: LinearLayout) {
         buildStorageCard(content)
-        buildPrivacy(content)
         buildAbout(content)
     }
 
@@ -1198,10 +1163,14 @@ class SettingsSectionActivity : AppCompatActivity() {
                 this,
                 listOf(
                     SettingsUi.button(this, "清理缓存") {
-                        cleanWith("清理缓存") { storageManager().cleanCache() }
+                        confirmAction("清理缓存？", "只清缓存，不动词库与收藏。", "清理") {
+                            cleanWith("清理缓存") { storageManager().cleanCache() }
+                        }
                     },
                     SettingsUi.button(this, "清理同步临时文件") {
-                        cleanWith("清理同步临时文件") { storageManager().cleanSyncTemp() }
+                        confirmAction("清理同步临时文件？", "同步 / 部署留下的临时文件将被删除。", "清理") {
+                            cleanWith("清理同步临时文件") { storageManager().cleanSyncTemp() }
+                        }
                     },
                 ),
             ),
@@ -1211,10 +1180,14 @@ class SettingsSectionActivity : AppCompatActivity() {
                 this,
                 listOf(
                     SettingsUi.button(this, "清理旧词库") {
-                        cleanWith("清理旧词库") { storageManager().cleanOldDictionaries() }
+                        confirmAction("清理旧词库？", "已无引用的旧词库文件将被删除。", "清理") {
+                            cleanWith("清理旧词库") { storageManager().cleanOldDictionaries() }
+                        }
                     },
                     SettingsUi.button(this, "回收已删除剪贴板") {
-                        cleanWith("回收已删除剪贴板") { storageManager().cleanDeletedClipboard() }
+                        confirmAction("回收已删除剪贴板？", "已删除记录的正文文件将被彻底回收。", "回收") {
+                            cleanWith("回收已删除剪贴板") { storageManager().cleanDeletedClipboard() }
+                        }
                     },
                 ),
             ),
@@ -1242,12 +1215,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                         .show()
                 }
             },
-        )
-        card.addView(
-            SettingsUi.hint(
-                this,
-                "只清理缓存、无引用词库文件与已删除剪贴板；学习数据、用户词库、收藏不动。",
-            ),
         )
         content.addView(SettingsUi.cardView(this, card))
 
@@ -1282,24 +1249,26 @@ class SettingsSectionActivity : AppCompatActivity() {
             Toast.makeText(this, "请先在「同步」里配置 WebDAV", Toast.LENGTH_SHORT).show()
             return
         }
-        out.text = "正在合并重复词库…"
-        lifecycleScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                runCatching {
-                    val client = com.board.ime.sync.OkHttpWebDavClientFactory.create(config)
-                    com.board.ime.sync.DictionarySourceSync(
-                        client = client,
-                        sources = boardDatabase.dictionarySourceDao(),
-                        install = { false },
-                    ).mergeDuplicateSources(config.normalizedDir)
-                }.getOrNull()
+        confirmAction("合并重复词库？", "本地只留一份，云端多余目录将被删除。", "合并") {
+            out.text = "正在合并重复词库…"
+            lifecycleScope.launch {
+                val report = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val client = com.board.ime.sync.OkHttpWebDavClientFactory.create(config)
+                        com.board.ime.sync.DictionarySourceSync(
+                            client = client,
+                            sources = boardDatabase.dictionarySourceDao(),
+                            install = { false },
+                        ).mergeDuplicateSources(config.normalizedDir)
+                    }.getOrNull()
+                }
+                Toast.makeText(
+                    this@SettingsSectionActivity,
+                    report?.summary ?: "合并失败（见日志）",
+                    Toast.LENGTH_LONG,
+                ).show()
+                render()
             }
-            Toast.makeText(
-                this@SettingsSectionActivity,
-                report?.summary ?: "合并失败（见日志）",
-                Toast.LENGTH_LONG,
-            ).show()
-            render()
         }
     }
     /**
@@ -1314,24 +1283,26 @@ class SettingsSectionActivity : AppCompatActivity() {
             Toast.makeText(this, "请先在「同步」里配置 WebDAV", Toast.LENGTH_SHORT).show()
             return
         }
-        out.text = "正在扫描云端目录…"
-        lifecycleScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                runCatching {
-                    val client = com.board.ime.sync.OkHttpWebDavClientFactory.create(config)
-                    com.board.ime.sync.DictionarySourceSync(
-                        client = client,
-                        sources = boardDatabase.dictionarySourceDao(),
-                        install = { false },
-                    ).sweepRemoteOrphans(config.normalizedDir)
-                }.getOrNull()
+        confirmAction("清理云端孤儿目录？", "云端无本地引用的词库目录将被删除。", "清理") {
+            out.text = "正在扫描云端目录…"
+            lifecycleScope.launch {
+                val report = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val client = com.board.ime.sync.OkHttpWebDavClientFactory.create(config)
+                        com.board.ime.sync.DictionarySourceSync(
+                            client = client,
+                            sources = boardDatabase.dictionarySourceDao(),
+                            install = { false },
+                        ).sweepRemoteOrphans(config.normalizedDir)
+                    }.getOrNull()
+                }
+                Toast.makeText(
+                    this@SettingsSectionActivity,
+                    report?.summary ?: "扫描失败（见日志）",
+                    Toast.LENGTH_LONG,
+                ).show()
+                render()
             }
-            Toast.makeText(
-                this@SettingsSectionActivity,
-                report?.summary ?: "扫描失败（见日志）",
-                Toast.LENGTH_LONG,
-            ).show()
-            render()
         }
     }
     /** 剪贴板通道的 5 态文案：**只有真实 HTTP 2xx 才显示「已同步」** */
@@ -1355,40 +1326,11 @@ class SettingsSectionActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 键盘
 
     private fun buildKeyboard(content: LinearLayout) {
-        val layout = SettingsUi.card(this)
-        layout.addView(SettingsUi.heading(this, "键盘布局"))
-        layout.addView(
-            SettingsUi.toggleGroup(
-                this,
-                LayoutMode.entries.map { it.label },
-                preferences.layoutMode.ordinal,
-            ) { index ->
-                preferences.layoutMode = LayoutMode.entries[index]
-            },
-        )
-        layout.addView(SettingsUi.hint(this, "自动：竖屏铺满、横屏 / 大屏悬浮。"))
-        content.addView(SettingsUi.cardView(this, layout))
-
-        // 高度 / 间距 / 功能键宽度都在「外观」里实时调整，这一页只保留布局与行为
-
-        // ---- 键盘位置：键盘抬升（只影响底部留白） ----
-        val positionCard = SettingsUi.card(this)
-        positionCard.addView(SettingsUi.heading(this, "键盘位置"))
-        positionCard.addView(
-            SettingsUi.switchRow(this, "键盘抬升", preferences.keyboardLiftEnabled) {
-                preferences.keyboardLiftEnabled = it
-            },
-        )
-        positionCard.addView(
-            SettingsUi.hint(
-                this,
-                "只调整底部留白：开启 92px，关闭 24px；不动键高。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, positionCard))
+        // 键盘布局固定自动（竖屏铺满、横屏 / 大屏悬浮），键盘位置固定抬升，
+        // 均不再提供设置项。高度 / 间距 / 功能键宽度在「外观」里调整。
 
         val behaviour = SettingsUi.card(this)
-        behaviour.addView(SettingsUi.heading(this, "按键行为"))
+        behaviour.addView(SettingsUi.heading(this, "按键反馈"))
 
         // 音效：进程级单例，开关 / 风格 / 音量三套配置与 IME 共用同一套
         KeyboardSoundManager.init(this)
@@ -1415,6 +1357,7 @@ class SettingsSectionActivity : AppCompatActivity() {
             min = 0f,
             max = 100f,
             unit = "%",
+            step = 1f,
         ) { value ->
             val percent = value.roundToInt()
             preferences.soundVolume = percent
@@ -1438,82 +1381,46 @@ class SettingsSectionActivity : AppCompatActivity() {
         styleRow.visibility = if (preferences.soundEnabled) View.VISIBLE else View.GONE
         volumeRow.visibility = if (preferences.soundEnabled) View.VISIBLE else View.GONE
 
+        behaviour.addView(SettingsUi.divider(this))
         behaviour.addView(
             SettingsUi.switchRow(this, "按键震动", preferences.vibrateEnabled) {
                 preferences.vibrateEnabled = it
             },
         )
-        behaviour.addView(
-            SettingsUi.switchRow(this, "字母与汉字之间自动加空格", preferences.autoSpaceLetters) {
+        content.addView(SettingsUi.cardView(this, behaviour))
+
+        val habits = SettingsUi.card(this)
+        habits.addView(SettingsUi.heading(this, "输入习惯"))
+        habits.addView(
+            SettingsUi.switchRow(
+                this,
+                "汉字与字母 / 数字之间自动加空格",
+                preferences.autoSpaceLetters && preferences.autoSpaceDigits,
+            ) {
                 preferences.autoSpaceLetters = it
-            },
-        )
-        behaviour.addView(
-            SettingsUi.switchRow(this, "数字与汉字之间自动加空格", preferences.autoSpaceDigits) {
                 preferences.autoSpaceDigits = it
             },
         )
-        behaviour.addView(
+        habits.addView(SettingsUi.divider(this))
+        habits.addView(
             SettingsUi.switchRow(this, "双击空格输入句号", preferences.doubleSpacePeriod) {
                 preferences.doubleSpacePeriod = it
             },
         )
-        behaviour.addView(
+        habits.addView(SettingsUi.divider(this))
+        habits.addView(
             SettingsUi.switchRow(this, "英文句首自动大写", preferences.autoCapitalizeSentences) {
                 preferences.autoCapitalizeSentences = it
             },
         )
-        behaviour.addView(
+        habits.addView(SettingsUi.divider(this))
+        habits.addView(
             SettingsUi.switchRow(this, "符号输完自动回字母键盘", preferences.symbolAutoReturn) {
                 preferences.symbolAutoReturn = it
             },
         )
-        behaviour.addView(
-            SettingsUi.hint(
-                this,
-                "双击空格与自动大写为 iOS 式英文习惯，仅在英文语境生效，密码 / 邮箱 / 网址框不触发；符号回弹默认关。",
-            ),
-        )
-        behaviour.addView(
-            SettingsUi.hint(
-                this,
-                "开启后自动在中英文、数字与汉字之间补空格。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, behaviour))
+        content.addView(SettingsUi.cardView(this, habits))
 
-        val tryCard = SettingsUi.card(this)
-        tryCard.addView(SettingsUi.heading(this, "试用"))
-        val field = EditText(this).apply {
-            hint = "在这里试打一段文字…"
-            setSingleLine(false)
-            minLines = 2
-            gravity = Gravity.TOP
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = resources.getDimension(R.dimen.app_radius_md)
-                setColor(themeColor(com.google.android.material.R.attr.colorSurfaceContainer))
-            }
-            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-            setTextSize(
-                android.util.TypedValue.COMPLEX_UNIT_PX,
-                resources.getDimension(R.dimen.app_text_body),
-            )
-            setTextColor(themeColor(com.google.android.material.R.attr.colorOnSurface))
-            setHintTextColor(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
-        }
-        // 上屏测试按钮放在输入框**上面**：点输入框后键盘弹起也不会挡住它
-        val imeOut = SettingsUi.value(this, "上屏测试：点一下下面的输入框，再点这个按钮")
-        if (preferences.developerMode) {
-            tryCard.addView(imeOut)
-            tryCard.addView(
-                SettingsUi.button(this, "测试上屏") {
-                    runImeCommitTest(field, imeOut)
-                },
-            )
-        }
-        tryCard.addView(field)
-        content.addView(SettingsUi.cardView(this, tryCard))
     }
 
     /**
@@ -1620,7 +1527,6 @@ class SettingsSectionActivity : AppCompatActivity() {
         card.addView(SettingsUi.heading(this, "剪贴板历史"))
         val counts = SettingsUi.value(this, "统计中…")
         card.addView(counts)
-        card.addView(SettingsUi.hint(this, "在键盘顶部的剪贴板面板里查看、搜索、收藏与固定。"))
         card.addView(
             SettingsUi.buttonRow(
                 this,
@@ -1628,12 +1534,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                     SettingsUi.button(this, "导入文本文件") { importTextFileLauncher.launch(arrayOf("text/*")) },
                     SettingsUi.button(this, "清空全部历史") { confirmClearClipboard() },
                 ),
-            ),
-        )
-        card.addView(
-            SettingsUi.hint(
-                this,
-                "大文本存成文件，不影响列表与搜索速度。",
             ),
         )
         content.addView(SettingsUi.cardView(this, card))
@@ -1645,7 +1545,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                 preferences.skipSensitiveClipboard = it
             },
         )
-        sensitive.addView(SettingsUi.hint(this, "启发式判定，命中时会在键盘上提示并且不入库。"))
         content.addView(SettingsUi.cardView(this, sensitive))
 
         if (preferences.developerMode) {
@@ -1661,12 +1560,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                         SettingsUi.button(this, "跑测试 · 内联阈值 256KB") { runClipboardStress(out, 256L * 1024L) },
                         SettingsUi.button(this, "跑测试 · 内联阈值 512KB") { runClipboardStress(out, 512L * 1024L) },
                     ),
-                ),
-            )
-            stress.addView(
-                SettingsUi.hint(
-                    this,
-                    "超过阈值的文本存到私有文件；系统剪贴板写入可能被 Android 拒绝。",
                 ),
             )
             content.addView(SettingsUi.cardView(this, stress))
@@ -1765,20 +1658,30 @@ class SettingsSectionActivity : AppCompatActivity() {
 
     private fun ok(value: Boolean): String = if (value) "✓" else "✗"
 
-    private fun confirmClearClipboard() {
+    /** 破坏性操作统一确认：标题 + 一句后果 + 取消 / 动词按钮（与既有确认框一致）。 */
+    private fun confirmAction(
+        title: String,
+        message: String?,
+        positive: String,
+        action: () -> Unit,
+    ) {
         MaterialAlertDialogBuilder(this)
-            .setTitle("清空全部历史？")
-            .setMessage("固定和收藏默认保留。")
+            .setTitle(title)
+            .apply { if (message != null) setMessage(message) }
             .setNegativeButton("取消", null)
-            .setPositiveButton("清空") { _, _ ->
-                lifecycleScope.launch {
-                    val removed = withContext(Dispatchers.IO) { clipboardRepository.clearHistory(false) }
-                    Toast.makeText(this@SettingsSectionActivity, "已清空 $removed 条", Toast.LENGTH_SHORT)
-                        .show()
-                    render()
-                }
-            }
+            .setPositiveButton(positive) { _, _ -> action() }
             .show()
+    }
+
+    private fun confirmClearClipboard() {
+        confirmAction("清空全部历史？", "固定和收藏默认保留。", "清空") {
+            lifecycleScope.launch {
+                val removed = withContext(Dispatchers.IO) { clipboardRepository.clearHistory(false) }
+                Toast.makeText(this@SettingsSectionActivity, "已清空 $removed 条", Toast.LENGTH_SHORT)
+                    .show()
+                render()
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 词库
@@ -1801,25 +1704,19 @@ class SettingsSectionActivity : AppCompatActivity() {
             SettingsUi.buttonRow(
                 this,
                 listOf(
-                    SettingsUi.button(this, "导入") { chooseImportFormat() },
-                    SettingsUi.button(this, "导出") { chooseExportScope() },
+                    SettingsUi.button(this, "导入") { chooseImportFormat(importButton) }
+                        .also { importButton = it },
+                    SettingsUi.button(this, "导出") { chooseExportScope(exportButton) }
+                        .also { exportButton = it },
                 ),
             ),
         )
-        io.addView(SettingsUi.hint(this, "TXT / CSV / JSON / Rime 词库；导入会去重、不覆盖已有词条。"))
         content.addView(SettingsUi.cardView(this, io))
 
         val learned = SettingsUi.card(this)
         learned.addView(SettingsUi.heading(this, "学习词"))
         learned.addView(
             SettingsUi.button(this, "清空学习记录") { confirmClearLearned() },
-        )
-        learned.addView(SettingsUi.hint(this, "会删除 librime 用户词典与本地镜像；自定义词不受影响。"))
-        learned.addView(
-            SettingsUi.hint(
-                this,
-                "30 天未用的学习词会靠后，60 天后不再加成；使用时间只存本机。",
-            ),
         )
         content.addView(SettingsUi.cardView(this, learned))
 
@@ -1833,12 +1730,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                 mergeDuplicateSources(sourcesValue)
             },
         )
-        sourcesCard.addView(
-            SettingsUi.hint(
-                this,
-                "按内容去重，只保留一条数据源；云端清理失败不影响本地结果。",
-            ),
-        )
         val deployButton = SettingsUi.button(this, "部署到 Rime") {
             deployImportedSources(sourcesValue)
         }
@@ -1849,12 +1740,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                     SettingsUi.button(this, "清理云端孤儿目录") { sweepRemoteOrphans(sourcesValue) },
                     deployButton,
                 ),
-            ),
-        )
-        sourcesCard.addView(
-            SettingsUi.hint(
-                this,
-                "大型词库以文件保存，不占用户词表。",
             ),
         )
         content.addView(SettingsUi.cardView(this, sourcesCard))
@@ -1920,29 +1805,25 @@ class SettingsSectionActivity : AppCompatActivity() {
     }
 
     private fun confirmClearLearned() {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("清空学习记录？")
-            .setMessage("将删除 librime 用户词典与本地镜像。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("清空") { _, _ ->
-                lifecycleScope.launch {
-                    withContext(Dispatchers.IO) { dictionaryRepository.clearLearned() }
-                    Toast.makeText(this@SettingsSectionActivity, "学习记录已清空", Toast.LENGTH_SHORT).show()
-                    render()
-                }
+        confirmAction("清空学习记录？", "将删除 librime 用户词典与本地镜像。", "清空") {
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) { dictionaryRepository.clearLearned() }
+                Toast.makeText(this@SettingsSectionActivity, "学习记录已清空", Toast.LENGTH_SHORT).show()
+                render()
             }
-            .show()
+        }
     }
 
-    private fun chooseImportFormat() {
+    private fun chooseImportFormat(anchor: View) {
         val formats = DictionaryFormat.entries
-        MaterialAlertDialogBuilder(this)
-            .setTitle("按哪种格式解析？")
-            .setItems(formats.map { it.label }.toTypedArray()) { _, which ->
-                pendingImportFormat = formats[which]
-                importLauncher.launch(arrayOf("*/*"))
-            }
-            .show()
+        SettingsUi.choiceMenu(
+            anchor,
+            formats.map { it.label },
+            formats.indexOf(pendingImportFormat),
+        ) { which ->
+            pendingImportFormat = formats[which]
+            importLauncher.launch(arrayOf("*/*"))
+        }
     }
 
     private fun handleImport(uri: Uri) {
@@ -1965,6 +1846,8 @@ class SettingsSectionActivity : AppCompatActivity() {
             }
             outcome.fold(
                 onSuccess = { result ->
+                    // 先重建页面刷新词库计数 / 数据源列表，再弹结果（关掉弹窗也不会留旧计数）
+                    render()
                     MaterialAlertDialogBuilder(this@SettingsSectionActivity)
                         .setTitle("导入结果")
                         .setMessage(result.summary)
@@ -1982,41 +1865,62 @@ class SettingsSectionActivity : AppCompatActivity() {
         }
     }
 
-    private fun chooseExportScope() {
+    private fun chooseExportScope(anchor: View) {
         val scopes = ExportScope.entries
-        MaterialAlertDialogBuilder(this)
-            .setTitle("导出范围")
-            .setItems(scopes.map { it.label }.toTypedArray()) { _, which ->
-                pendingExportScope = scopes[which]
-                chooseExportFormat()
-            }
-            .show()
+        SettingsUi.choiceMenu(
+            anchor,
+            scopes.map { it.label },
+            scopes.indexOf(pendingExportScope),
+        ) { which ->
+            pendingExportScope = scopes[which]
+            chooseExportFormat(anchor)
+        }
     }
 
-    private fun chooseExportFormat() {
+    private fun chooseExportFormat(anchor: View) {
         val formats = DictionaryFormat.entries
-        MaterialAlertDialogBuilder(this)
-            .setTitle("导出格式")
-            .setItems(formats.map { it.label }.toTypedArray()) { _, which ->
-                pendingExportFormat = formats[which]
-                val name = "board_dictionary"
-                when (pendingExportFormat) {
-                    DictionaryFormat.JSON -> exportJsonLauncher.launch(name)
-                    DictionaryFormat.CSV -> exportCsvLauncher.launch(name)
-                    else -> exportTextLauncher.launch(name)
-                }
+        SettingsUi.choiceMenu(
+            anchor,
+            formats.map { it.label },
+            formats.indexOf(pendingExportFormat),
+        ) { which ->
+            pendingExportFormat = formats[which]
+            val name = "board_dictionary"
+            when (pendingExportFormat) {
+                DictionaryFormat.JSON -> exportJsonLauncher.launch(name)
+                DictionaryFormat.CSV -> exportCsvLauncher.launch(name)
+                else -> exportTextLauncher.launch(name)
             }
-            .show()
+        }
     }
 
     private fun handleExport(uri: Uri) {
         lifecycleScope.launch {
-            val count = withContext(Dispatchers.IO) {
-                val content = dictionaryRepository.export(pendingExportScope, pendingExportFormat)
-                contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
-                dictionaryRepository.exportCount(pendingExportScope)
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val content = dictionaryRepository.export(pendingExportScope, pendingExportFormat)
+                    val stream = contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("无法打开导出文件")
+                    stream.use { it.write(content.toByteArray()) }
+                    dictionaryRepository.exportCount(pendingExportScope)
+                }
             }
-            Toast.makeText(this@SettingsSectionActivity, "已导出 $count 条", Toast.LENGTH_SHORT).show()
+            outcome.fold(
+                onSuccess = { count ->
+                    Toast.makeText(
+                        this@SettingsSectionActivity,
+                        "已导出 $count 条",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                },
+                onFailure = { error ->
+                    Toast.makeText(
+                        this@SettingsSectionActivity,
+                        "导出失败：${error.message ?: error.javaClass.simpleName}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+            )
         }
     }
 
@@ -2063,7 +1967,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 text = if (configured) {
                     config.username.ifBlank { "已连接" }
                 } else {
-                    "点击头像或下方「从相册选择」前，请先登录"
+                    "未登录"
                 }
                 setTextSize(
                     android.util.TypedValue.COMPLEX_UNIT_PX,
@@ -2075,37 +1979,29 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
         row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(row)
-        card.addView(
-            SettingsUi.hint(
-                this,
-                if (configured) {
-                    "头像会自动居中裁成正方形，并随 WebDAV 同步到其它设备。"
-                } else {
-                    "登录 WebDAV 后即可设置头像；头像随同步上传。"
-                },
-            ),
-        )
         val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6f), 0, 0)
+            orientation = LinearLayout.VERTICAL
         }
         fun addAction(button: MaterialButton) {
             button.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { if (actions.childCount > 0) marginStart = dp(12f) }
+            ).apply { topMargin = dp(10f) }
             actions.addView(button)
         }
-        addAction(SettingsUi.button(this, "从相册选择") { requestAvatarPick(configured) })
         if (avatarStore.hasAvatar(this)) {
             addAction(
                 SettingsUi.button(this, "清除头像") {
-                    avatarStore.clear(this)
-                    Toast.makeText(this, "已清除头像", Toast.LENGTH_SHORT).show()
-                    render()
-                    lifecycleScope.launch {
-                        withContext(Dispatchers.IO) {
-                            runCatching { SyncEngineHolder.get(this@SettingsSectionActivity).syncProfileOnly() }
+                    confirmAction("清除头像？", "本机与云端头像都将被清除。", "清除") {
+                        avatarStore.clear(this)
+                        Toast.makeText(this, "已清除头像", Toast.LENGTH_SHORT).show()
+                        render()
+                        lifecycleScope.launch {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    SyncEngineHolder.get(this@SettingsSectionActivity).syncProfileOnly()
+                                }
+                            }
                         }
                     }
                 },
@@ -2258,9 +2154,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                 },
             )
         }
-        contentCard.addView(
-            SettingsUi.hint(this, "只同步勾选的内容；头像随账号同步；账号密码、日志、调试信息永不同步。"),
-        )
         content.addView(SettingsUi.cardView(this, contentCard))
     }
 
@@ -2283,62 +2176,37 @@ class SettingsSectionActivity : AppCompatActivity() {
                 },
             ),
         )
-        card.addView(
-            SettingsUi.hint(
-                this,
-                "语音识别完全在设备本地完成（SenseVoiceSmall + sherpa-onnx），" +
-                    "不联网、不调用云端服务。模型已内置进应用，长按空格即可离线语音输入。",
-            ),
-        )
         if (modelManager.isLocalReady()) {
             card.addView(
                 SettingsUi.button(this, "删除本地模型") {
-                    modelManager.delete()
-                    Toast.makeText(this, "已删除，将改用内置模型", Toast.LENGTH_SHORT).show()
-                    render()
+                    confirmAction("删除本地模型？", "将改用内置模型。", "删除") {
+                        modelManager.delete()
+                        Toast.makeText(this, "已删除，将改用内置模型", Toast.LENGTH_SHORT).show()
+                        render()
+                    }
                 },
             )
         }
         content.addView(SettingsUi.cardView(this, card))
 
         val usage = SettingsUi.card(this)
-        usage.addView(SettingsUi.heading(this, "使用方法"))
-        usage.addView(
-            SettingsUi.hint(
-                this,
-                "· 长按空格键开始录音，松开自动上屏\n" +
-                    "· 录音过程中手指移出空格键可取消\n" +
-                    "· 支持普通话、英语及中英文混合识别",
-            ),
-        )
+        usage.addView(SettingsUi.heading(this, "语音"))
         usage.addView(
             SettingsUi.sliderRow(
                 this,
                 "长按触发语音时长",
                 value = preferences.voiceLongPressDelayMs.toFloat(),
-                min = 350f,
-                max = 500f,
+                min = VoiceLongPressDelay.MIN_MS.toFloat(),
+                max = VoiceLongPressDelay.MAX_MS.toFloat(),
                 unit = "ms",
+                // 只停在 350 / 400 / 450 / 500 四档：显示值即落盘值，拖动即写入
+                step = VoiceLongPressDelay.STEP_MS.toFloat(),
             ) { value ->
-                // 四舍五入到 50 的倍数（350 / 400 / 450 / 500），避免出现 373ms 这种零碎值
-                val ms = (value / 50f).roundToInt() * 50
-                preferences.voiceLongPressDelayMs = ms
+                preferences.voiceLongPressDelayMs = value.roundToInt()
             },
         )
         content.addView(SettingsUi.cardView(this, usage))
 
-        val privacy = SettingsUi.card(this)
-        privacy.addView(SettingsUi.heading(this, "隐私说明"))
-        privacy.addView(
-            SettingsUi.hint(
-                this,
-                "· 所有音频处理均在设备本地完成，无需网络\n" +
-                    "· 录音数据只短暂保存在内存中，识别后立即释放\n" +
-                    "· 不上传、不保存、不写入日志或缓存\n" +
-                    "· 识别失败不会切换到任何联网服务",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, privacy))
     }
 
     // ---------------------------------------------------------------- 翻译
@@ -2425,12 +2293,6 @@ class SettingsSectionActivity : AppCompatActivity() {
             card.addView(keyLayout)
             card.addView(modelLayout)
             card.addView(
-                SettingsUi.hint(
-                    this,
-                    "兼容 OpenAI /chat/completions；远程地址须 HTTPS，本机 / 内网可用 HTTP。",
-                ),
-            )
-            card.addView(
                 SettingsUi.button(this, "保存接口配置") {
                     val baseUrl = baseEdit.text?.toString().orEmpty().trim()
                     val model = modelEdit.text?.toString().orEmpty().trim()
@@ -2464,9 +2326,11 @@ class SettingsSectionActivity : AppCompatActivity() {
 
         card.addView(
             SettingsUi.button(this, "清空凭据") {
-                store.clear()
-                Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
-                render()
+                confirmAction("清空凭据？", "已保存的翻译凭据将被删除。", "清空") {
+                    store.clear()
+                    Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
+                    render()
+                }
             },
         )
         card.addView(
@@ -2482,38 +2346,6 @@ class SettingsSectionActivity : AppCompatActivity() {
         }
         content.addView(SettingsUi.cardView(this, card))
 
-        val modeCard = SettingsUi.card(this)
-        modeCard.addView(SettingsUi.heading(this, "译模式（边打边译）"))
-        modeCard.addView(
-            SettingsUi.hint(
-                this,
-                "长按 Shift 开关「译」；停顿约 0.45 秒自动翻译当前行，译文出现在候选栏。" +
-                    "工具栏「翻译」可打开整块翻译面板。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, modeCard))
-
-        val offline = SettingsUi.card(this)
-        offline.addView(SettingsUi.heading(this, "离线翻译（混元 HY-MT）"))
-        offline.addView(
-            SettingsUi.hint(
-                this,
-                "暂不提供离线翻译模型，译文均来自上面配置的在线服务。",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, offline))
-
-        val privacy = SettingsUi.card(this)
-        privacy.addView(SettingsUi.heading(this, "隐私说明"))
-        privacy.addView(
-            SettingsUi.hint(
-                this,
-                "· 翻译需要联网，原文会发送给你配置的服务商（译模式停顿后自动发送当前行）\n" +
-                    "· Board 不在本地保存原文、译文或历史；关闭译模式即停止自动发送\n" +
-                    "· 服务商的数据处理与留存以其服务协议和隐私政策为准",
-            ),
-        )
-        content.addView(SettingsUi.cardView(this, privacy))
     }
 
     private fun readConfig(
@@ -2619,25 +2451,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------------------------------------------------------- 隐私
-
-    private fun buildPrivacy(content: LinearLayout) {
-        // 「验证码 / 密码不写入历史」只在剪贴板页放一份，这里不再重复
-        val scope = SettingsUi.card(this)
-        scope.addView(SettingsUi.heading(this, "同步数据范围"))
-        scope.addView(
-            SettingsUi.hint(
-                this,
-                "只上传「同步内容」中勾选的数据，不同步日志、密码与设备信息。",
-            ),
-        )
-        SyncContent.entries.filter { preferences.isEnabled(it) }.forEach {
-            scope.addView(SettingsUi.value(this, "· ${it.label}"))
-        }
-        content.addView(SettingsUi.cardView(this, scope))
-    }
-
-    // ---------------------------------------------------------------- 关于
+    // ---------------------------------------------------------------- 高级：输入法状态
 
     private fun buildAbout(content: LinearLayout) {
         val card = SettingsUi.card(this)
@@ -2661,26 +2475,15 @@ class SettingsSectionActivity : AppCompatActivity() {
                 ),
             ),
         )
-        content.addView(SettingsUi.cardView(this, card))
-
-        val about = SettingsUi.card(this)
-        about.addView(SettingsUi.heading(this, "关于 Board"))
-        about.addView(SettingsUi.value(this, "版本 ${BuildConfig.VERSION_NAME}"))
-        about.addView(
-            SettingsUi.hint(
-                this,
-                "librime 中文输入（朙月拼音 · 简体）· 剪贴板 · SyncClipboard / WebDAV 同步。",
-            ),
-        )
         if (preferences.developerMode) {
-            about.addView(
+            card.addView(
                 SettingsUi.button(this, "日志详情") {
                     showLogs = true
                     render()
                 },
             )
         }
-        content.addView(SettingsUi.cardView(this, about))
+        content.addView(SettingsUi.cardView(this, card))
     }
 
     // ---------------------------------------------------------------- 关于（介绍 / 更新）
@@ -2701,19 +2504,6 @@ class SettingsSectionActivity : AppCompatActivity() {
 
         val update = SettingsUi.card(this)
         update.addView(SettingsUi.heading(this, "更新"))
-        update.addView(
-            SettingsUi.toggleGroup(
-                this,
-                listOf("GitHub", "gh-proxy"),
-                if (preferences.updateDownloadSource == UpdateDownloadSource.GH_PROXY) 1 else 0,
-            ) { index ->
-                preferences.updateDownloadSource =
-                    if (index == 1) UpdateDownloadSource.GH_PROXY else UpdateDownloadSource.GITHUB
-            },
-        )
-        update.addView(
-            SettingsUi.hint(this, "gh-proxy 经 Cloudflare 加速下载更新包；检查更新始终直连。"),
-        )
         val status = SettingsUi.value(this, "").apply { visibility = View.GONE }
         val download = SettingsUi.primaryButton(this, "立即下载") { }.apply {
             visibility = View.GONE
@@ -2749,7 +2539,6 @@ class SettingsSectionActivity : AppCompatActivity() {
                             val opened = UpdateChecker.openDownload(
                                 this@SettingsSectionActivity,
                                 info,
-                                preferences.updateDownloadSource,
                             )
                             if (!opened) {
                                 Toast.makeText(
@@ -2778,6 +2567,23 @@ class SettingsSectionActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 日志（开发者模式）
 
     private fun buildLogs(content: LinearLayout) {
+        // 候选调试快照：开发者模式下输入法每次组词落盘，排查候选排序用
+        val debugCard = SettingsUi.card(this)
+        debugCard.addView(SettingsUi.heading(this, "候选调试快照"))
+        val snapshot = runCatching {
+            java.io.File(filesDir, com.board.ime.ime.BoardInputMethodService.CANDIDATE_DEBUG_FILE)
+                .takeIf { it.isFile }?.readText()
+        }.getOrNull()
+        debugCard.addView(
+            TextView(this).apply {
+                text = snapshot ?: "（暂无：开启开发者模式后打几个拼音再回来）"
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(secondaryColor())
+            },
+        )
+        content.addView(SettingsUi.cardView(this, debugCard))
+
         val card = SettingsUi.card(this)
         card.addView(SettingsUi.heading(this, "最近同步日志"))
         val lines = SyncLog.recent()
@@ -2793,7 +2599,6 @@ class SettingsSectionActivity : AppCompatActivity() {
             setTextColor(secondaryColor())
         }
         card.addView(body)
-        card.addView(SettingsUi.hint(this, "日志只记录类型、哈希前缀与错误分类，不含正文。"))
         content.addView(SettingsUi.cardView(this, card))
 
         val learned = SettingsUi.card(this)

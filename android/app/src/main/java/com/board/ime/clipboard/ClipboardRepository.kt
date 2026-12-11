@@ -221,6 +221,8 @@ class ClipboardRepository(
          * 把另一台设备的内容覆盖掉，导致"拉不到对方的内容"（真机+模拟器实测）。
          */
         enqueuePush: Boolean = true,
+        /** 系统标记敏感（EXTRA_IS_SENSITIVE）：只留本机，永不同步 */
+        forceLocalOnly: Boolean = false,
     ): ClipboardCaptureResult {
         // ⚠️ 同样**原样**处理（不 trim）：`hash` 必须与协议 / `applyRemote` 对齐，
         // 否则 Board 自己写回的正文在回调里会被算成另一个 hash → 误判为新内容 → 多一条 LOCAL。
@@ -237,7 +239,12 @@ class ClipboardRepository(
         }
         val contentType = detectContentType(sample)
         val sensitivity = sensitivityDetector.detect(sample, contentType)
-        val policy = sensitivityDetector.policyFor(sensitivity)
+        val policy = if (forceLocalOnly) {
+            ClipboardSyncPolicy.LOCAL_ONLY
+        } else {
+            sensitivityDetector.policyFor(sensitivity)
+        }
+        val allowSync = policy == ClipboardSyncPolicy.ALLOW_SYNC
         if (policy == ClipboardSyncPolicy.DO_NOT_SAVE) {
             Log.i(TAG, "剪贴板内容判定为敏感（$sensitivity），按策略不入库")
             return ClipboardCaptureResult.SKIPPED_SENSITIVE
@@ -266,7 +273,7 @@ class ClipboardRepository(
                     runCatching { dao.updateSearchText(existing.id, text.take(SEARCH_INDEX_CHARS)) }
                 }
                 Log.i(TAG, "剪贴板内容已存在（hash=${SyncLog.shortHash(hash)}），刷新时间")
-                if (!fromSync && enqueuePush) enqueueClipboardPush(existing.id)
+                if (!fromSync && enqueuePush && allowSync) enqueueClipboardPush(existing.id)
                 return@withLock ClipboardCaptureResult.UPDATED
             }
 
@@ -297,13 +304,13 @@ class ClipboardRepository(
                     searchText = stored.searchText,
                 ),
             )
-            if (!fromSync && enqueuePush) {
+            if (!fromSync && enqueuePush && allowSync) {
                 enqueueClipboardPush(id)
             } else {
                 SyncLog.event(SyncEvent.SUPPRESS_LOOP, "hash=${SyncLog.shortHash(hash)} 来自同步，不上传")
             }
             // B1：本机**真实新增**一条历史 ⇒ 记一条增量事件（只入内存，不联网）
-            if (!fromSync) notifyLocalItemProduced(id)
+            if (!fromSync && allowSync) notifyLocalItemProduced(id)
             if (stored.storage == ClipboardContentStorage.FILE) {
                 Log.i(TAG, "超长剪贴板已存为文件（hash=${SyncLog.shortHash(hash)} ${stored.size}B）")
             }
@@ -602,7 +609,7 @@ class ClipboardRepository(
         val protectFiles = if (protectedHash.isEmpty()) 1 else 0
         val cutoff = now - ClipboardLifecycle.TTL_MS
 
-        val paths = dao.expirableFilePaths(cutoff, protectedHash)
+        val paths = if (protectFiles == 1) emptyList() else dao.expirableFilePaths(cutoff, protectedHash)
         val removed = dao.deleteExpired(cutoff, protectedHash, protectFiles)
         if (removed <= 0) return@runCatching 0
 
@@ -698,7 +705,9 @@ class ClipboardRepository(
     suspend fun importText(
         content: String,
         contentType: ClipboardContentType = ClipboardContentType.TEXT,
-    ): ClipboardCaptureResult = capture(content, source = ClipboardCaptureSource.LOCAL)
+        enqueuePush: Boolean = true,
+    ): ClipboardCaptureResult =
+        capture(content, source = ClipboardCaptureSource.LOCAL, enqueuePush = enqueuePush)
 
     // ---------------------------------------------------------------- 同步任务
 
@@ -711,6 +720,8 @@ class ClipboardRepository(
     suspend fun enqueueClipboardPush(itemId: Long) {
         val queue = syncOperationDao ?: return
         queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.PENDING)
+        // 旧 FAILED 同样被新内容取代：留着会在重试时把旧剪贴板推回去覆盖新状态
+        queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.FAILED)
         queue.enqueue(
             SyncOperation(
                 entityType = SyncEntityType.CLIPBOARD,

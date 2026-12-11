@@ -31,6 +31,13 @@ class RimeEngine(
      */
     var blockedWords: Set<String> = emptySet()
 
+    /**
+     * 候选调试快照（开发者模式）：refresh 后把「preedit + 前 20 个候选的
+     * 文本/comment」交给回调落盘，日志详情页可看。回调为 null 时零开销。
+     * 只记录当前组词的候选，不记录已上屏文本。
+     */
+    var onCandidateDebug: ((String) -> Unit)? = null
+
     /** 英文联想开关（透传给拉丁引擎）：密码 / 邮箱 / 网址框关闭，中文路径不受影响 */
     var suggestionsEnabled: Boolean
         get() = latin.suggestionsEnabled
@@ -88,6 +95,38 @@ class RimeEngine(
             val numeric = numericCustomCandidates(latin.composing.toString())
             if (numeric.isEmpty()) base else base + numeric
         }
+
+    /**
+     * 拆解选词查询：清掉当前组词，把 [raw] 拼音重新喂入并返回候选。
+     * 候选带真实编码（always_show_comments），控制器按覆盖段数匹配。
+     */
+    override fun queryCandidates(raw: String): List<Candidate> {
+        if (!isRimeMode || currentMode != InputMode.CHINESE) return emptyList()
+        return RimeRuntime.withSession(emptyList()) { session ->
+            lock.withLock {
+                RimeNative.nativeClearComposition(session)
+                RimeNative.nativeGetCommit(session)
+                raw.forEach { RimeNative.nativeProcessKey(session, RimeKey.of(it), 0) }
+                RimeNative.nativeGetCommit(session)
+                refresh(session)
+                candidatesCache
+            }
+        }
+    }
+
+    /** 拆解选词学习：对当前查询候选执行 select 记学习权重，提交文本丢弃。 */
+    override fun learnCandidate(index: Int) {
+        if (!isRimeMode || currentMode != InputMode.CHINESE) return
+        RimeRuntime.withSession(Unit) { session ->
+            lock.withLock {
+                selectAndDrain(session, index)
+                RimeNative.nativeClearComposition(session)
+                RimeNative.nativeGetCommit(session)
+                refresh(session)
+            }
+            Unit
+        }
+    }
 
     override fun reset() {
         latin.reset()
@@ -324,21 +363,43 @@ class RimeEngine(
         val raw = RimeNative.nativeGetCandidates(session).orEmpty()
         val visible = ArrayList<Candidate>(raw.size)
         val indices = ArrayList<Int>(raw.size)
-        raw.forEachIndexed { index, text ->
+        val comments = ArrayList<String>(raw.size)
+        raw.forEachIndexed { index, entry ->
+            // JNI 返回 "text\u0001comment"：comment 是候选真实编码（拼音），只用于重排
+            val sep = entry.indexOf('\u0001')
+            val text = if (sep >= 0) entry.substring(0, sep) else entry
+            val comment = if (sep >= 0) entry.substring(sep + 1) else ""
             if (text.isEmpty()) return@forEachIndexed
             if (text in blockedWords) return@forEachIndexed
-            visible += Candidate(text = text)
+            visible += Candidate(text = text, code = comment)
             indices += index
+            comments += comment
         }
         val syllables = preedit.split(' ', '\'').count { it.isNotEmpty() }
-        // 日语候选保持 Rime 词频序（汉字/假名长度与中文不同，不做「整句→词→单字」重排）
+        // 日语候选保持 Rime 词频序；中文先做精确划分（精确候选优先于
+        // 纠错/模糊派生），再在桶内做整句→词→单字分组——整句名额优先
+        // 给精确整句，派生整句不能挤掉精确整句。comment 生成依赖
+        // spelling_hints 配置（见 RimeDictionaryBridge）。
         val ordered = if (currentMode == InputMode.CHINESE) {
-            orderCandidates(visible, indices, syllables)
+            val order = CandidateRanking.groupedExactOrder(
+                visible.map { it.text }, comments, preedit, syllables, MAX_DERIVED_CANDIDATES,
+            )
+            order.map { visible[it] } to order.map { indices[it] }
         } else {
             visible to indices
         }
         candidatesCache = ordered.first
         rimeIndexCache = ordered.second
+
+        // 开发者模式候选调试：comment 是否真正带上编码，一看便知
+        onCandidateDebug?.let { emit ->
+            val positionByRimeIndex = indices.withIndex().associate { (pos, rimeIndex) -> rimeIndex to pos }
+            val lines = ordered.first.take(20).mapIndexed { i, cand ->
+                val comment = positionByRimeIndex[ordered.second[i]]?.let { comments[it] } ?: ""
+                "${i + 1}. ${cand.text}  comment=[$comment]"
+            }
+            emit("preedit=[$preedit] mode=$currentMode\n" + lines.joinToString("\n"))
+        }
 
         // 九键 T9：composing 不显示数字编码（64426），改显示首选候选（对齐大厂九键）。
         // 全拼 / 双拼的 preedit 是拼音字母、日语是罗马字，只有 T9 的 preedit 是纯数字，
@@ -348,45 +409,8 @@ class RimeEngine(
         }
     }
 
-    /**
-     * 候选横排：整句只留几个，后面是词，最后是单字。
-     *
-     * 只对 **3 个音节以上**的输入生效：单 / 双音节时 Rime 自己的词频序更准
-     * （例如 `a` 的首选是「啊」而不是两字词），改序反而变差。
-     * 被截掉的整句不丢弃，排在最后，避免所有候选都是长句时选不出来。
-     */
-    private fun orderCandidates(
-        visible: List<Candidate>,
-        indices: List<Int>,
-        syllables: Int,
-    ): Pair<List<Candidate>, List<Int>> {
-        if (syllables < 3 || visible.size < 2) return visible to indices
-
-        val sentences = ArrayList<Int>()
-        val words = ArrayList<Int>()
-        val chars = ArrayList<Int>()
-        visible.indices.forEach { index ->
-            when (visible[index].text.length) {
-                0, 1 -> chars += index
-                // 2–4 字都算「词」：4 字成语 / 专名（奥林匹克、社会主义）不该被当成整句挤到最后
-                in 2..4 -> words += index
-                else -> sentences += index
-            }
-        }
-        val kept = if (words.isEmpty() && chars.isEmpty()) sentences else sentences.take(SENTENCE_LIMIT)
-        val order = ArrayList<Int>(visible.size)
-        order += kept
-        order += words
-        order += chars
-        order += sentences.drop(kept.size)
-
-        val orderedVisible = order.map { visible[it] }
-        val orderedIndices = order.map { indices[it] }
-        return orderedVisible to orderedIndices
-    }
-
     private companion object {
-        /** 候选栏里最多保留的整句数量（对齐微信：整句只留几个） */
-        const val SENTENCE_LIMIT = 3
+        /** 精确候选之后最多保留的派生候选（纠错/模糊/单字）数量，防凑数 */
+        const val MAX_DERIVED_CANDIDATES = 8
     }
 }

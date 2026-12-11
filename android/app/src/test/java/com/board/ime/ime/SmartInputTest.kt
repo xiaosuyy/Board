@@ -37,6 +37,25 @@ class SmartInputTest {
     }
 
     @Test
+    fun `spaced preedit still matches full pinyin commands`() {
+        // librime preedit 带音节空格：ri qi / jin tian / xing qi
+        assertEquals(displays("riqi"), displays("ri qi"))
+        assertEquals(displays("jintian"), displays("jin tian"))
+        assertEquals(displays("xingqi"), displays("xing qi"))
+    }
+
+    @Test
+    fun `huge amount does not crash`() {
+        // >=10^16：节单位不够，只给原数
+        val list = SmartInput.expression("v10000000000000000", now)
+        assertEquals(listOf("10000000000000000"), list.map { it.commit })
+        assertEquals("10000000000000000", SmartInput.formatRmb("10000000000000000".toBigDecimal()))
+        assertEquals("10000000000000000", SmartInput.formatAmount("10000000000000000".toBigDecimal()))
+        // 上限内仍正常读大写
+        assertEquals("壹万亿元整", SmartInput.formatRmb("1000000000000".toBigDecimal()))
+    }
+
+    @Test
     fun `unknown input has no smart candidates`() {
         assertEquals(emptyList<String>(), displays("nihao"))
         assertEquals(emptyList<String>(), displays("ri"))

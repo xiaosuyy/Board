@@ -306,27 +306,39 @@ class DictionaryRepository(
     // ---------------------------------------------------------------- 导入 / 导出
 
     /**
-     * 导入词条：按 word 去重，**不覆盖已有词条**。
+     * 导入词条：按 word+code 去重，拒绝 LEARNED/BLOCKED 类型注入，**不覆盖已有词条**。
      * @throws DictionaryFormatException 文件内容与所选格式不符
      */
     suspend fun import(content: String, format: DictionaryFormat, defaultType: WordType): ImportResult {
         val outcome = DictionaryCodec.parse(content, format)
-        val existing = dao.allWords().toHashSet()
+        // 去重按 word+code：同词异码（多音字）都要保留
+        val existing = dao.all().map { it.word to (it.code ?: "") }.toHashSet()
         val pending = ArrayList<DictionaryEntry>()
         var skipped = 0
+        var rejected = 0
 
         outcome.entries.forEach { parsed ->
             val word = parsed.word.trim()
             if (word.isEmpty()) return@forEach
-            if (!existing.add(word)) {
+            // 文件不得注入 LEARNED/BLOCKED/SYSTEM/IMPORTED：学习词投毒 userdb、
+            // 屏蔽词静默屏蔽候选都必须由用户在界面里显式操作
+            val type = parsed.type ?: defaultType
+            if (type == WordType.LEARNED || type == WordType.BLOCKED ||
+                type == WordType.SYSTEM || type == WordType.IMPORTED
+            ) {
+                rejected++
+                return@forEach
+            }
+            val code = parsed.code?.trim()?.takeIf { it.isNotEmpty() }
+            if (!existing.add(word to (code ?: ""))) {
                 skipped++
                 return@forEach
             }
             pending += DictionaryEntry(
                 word = word,
-                code = parsed.code?.trim()?.takeIf { it.isNotEmpty() },
+                code = code,
                 frequency = parsed.frequency,
-                type = parsed.type ?: defaultType,
+                type = type,
                 // 小词表导入后就是「用户自己的词」：用 local，
                 // 不能再标成 legacy 的 'imported'（那个标记只属于历史 60 万行，
                 // 会被迁移逻辑搬走、也会被同步导出排除）
@@ -347,7 +359,7 @@ class DictionaryRepository(
         return ImportResult(
             imported = pending.size,
             skipped = skipped,
-            failed = outcome.failed,
+            failed = outcome.failed + rejected,
         )
     }
 

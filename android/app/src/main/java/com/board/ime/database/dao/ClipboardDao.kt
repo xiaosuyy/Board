@@ -245,16 +245,16 @@ interface ClipboardDao {
      *   条目过期，避免误删仍被系统剪贴板引用的 PNG。
      */
     @Query(
-        "DELETE FROM clipboard_item WHERE isDeleted = 0 AND isPinned = 0 AND isUnread = 0 " +
+        "DELETE FROM clipboard_item WHERE isDeleted = 0 AND isPinned = 0 AND isFavorite = 0 AND isUnread = 0 " +
             "AND contentHash != :protectedHash " +
-            "AND (:protectFiles = 1 OR contentStorage != 'FILE') " +
+            "AND (:protectFiles = 0 OR contentStorage != 'FILE') " +
             "AND COALESCE(receivedAt, createdAt) <= :cutoff",
     )
     suspend fun deleteExpired(cutoff: Long, protectedHash: String, protectFiles: Int): Int
 
     /** 即将过期且内容在文件里的条目的路径（**先删引用，再删文件**） */
     @Query(
-        "SELECT contentFilePath FROM clipboard_item WHERE isDeleted = 0 AND isPinned = 0 " +
+        "SELECT contentFilePath FROM clipboard_item WHERE isDeleted = 0 AND isPinned = 0 AND isFavorite = 0 " +
             "AND isUnread = 0 AND contentHash != :protectedHash " +
             "AND contentStorage = 'FILE' " +
             "AND COALESCE(receivedAt, createdAt) <= :cutoff",

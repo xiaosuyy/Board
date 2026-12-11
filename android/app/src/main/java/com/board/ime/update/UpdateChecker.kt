@@ -58,11 +58,42 @@ object UpdateChecker {
     private const val TAG = "UpdateChecker"
 
     fun check(): Result<UpdateInfo?> = runCatching {
-        parseLatest(request(API_URL))
+        parseLatest(request(API_URL))?.let { info ->
+            // 两条通道测速，哪条快走哪条，不让用户选
+            info.copy(downloadUrl = fastestUrl(info.downloadUrl))
+        }
     }
 
-    fun openDownload(context: Context, update: UpdateInfo, source: UpdateDownloadSource): Boolean {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(source.routedDownloadUrl(update.downloadUrl)))
+    private fun fastestUrl(url: String): String {
+        val candidates = UpdateDownloadSource.entries.map { it.routedDownloadUrl(url) }.distinct()
+        if (candidates.size < 2) return url
+        val results = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val threads = candidates.map { candidate ->
+            Thread {
+                val started = System.nanoTime()
+                runCatching {
+                    val connection = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "Board-IME")
+                    }
+                    val code = connection.responseCode
+                    connection.disconnect()
+                    // 只有 2xx/3xx 算可用通道：403/404 再快也是坏通道
+                    if (code in 200..399) {
+                        results[candidate] = System.nanoTime() - started
+                    }
+                }
+            }.apply { start() }
+        }
+        threads.forEach { it.join(5_000) }
+        return results.minByOrNull { it.value }?.key ?: url
+    }
+
+    fun openDownload(context: Context, update: UpdateInfo): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(update.downloadUrl))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             context.startActivity(intent)

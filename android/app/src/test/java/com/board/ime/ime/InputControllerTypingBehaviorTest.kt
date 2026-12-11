@@ -108,7 +108,19 @@ class InputControllerTypingBehaviorTest {
         override fun performContextMenuAction(id: Int): Boolean = true
         override fun beginBatchEdit(): Boolean = true
         override fun endBatchEdit(): Boolean = true
-        override fun sendKeyEvent(event: KeyEvent?): Boolean = true
+        private var enterDownPending = false
+
+        override fun sendKeyEvent(event: KeyEvent?): Boolean {
+            // 模拟多行编辑器处理 KEYCODE_ENTER：down/up 一对插入一个换行
+            if (!enterDownPending) {
+                enterDownPending = true
+                text.insert(cursor, "\n")
+                cursor++
+            } else {
+                enterDownPending = false
+            }
+            return true
+        }
         override fun clearMetaKeyStates(states: Int): Boolean = true
         override fun reportFullscreenMode(enabled: Boolean): Boolean = true
         override fun performPrivateCommand(action: String?, data: Bundle?): Boolean = true
@@ -253,5 +265,39 @@ class InputControllerTypingBehaviorTest {
                 null,
             ),
         )
+    }
+
+    @Test
+    fun `enter inserts newline in multiline editor without action`() {
+        val connection = FakeConnection()
+        val controller = englishController(
+            connection,
+            textEditorInfo(InputType.TYPE_TEXT_FLAG_MULTI_LINE),
+        )
+        type(controller, "hi")
+        controller.onSpace()
+        controller.onEnter()
+        assertEquals("hi \n", connection.content())
+    }
+
+    @Test
+    fun `enter does nothing in single line editor without action`() {
+        val connection = FakeConnection()
+        val controller = englishController(connection, textEditorInfo())
+        type(controller, "hi")
+        controller.onSpace()
+        controller.onEnter()
+        assertEquals("hi ", connection.content())
+    }
+
+    @Test
+    fun `apostrophe continues english composition`() {
+        val connection = FakeConnection()
+        val controller = englishController(connection, textEditorInfo())
+        type(controller, "don")
+        controller.onKey(KeySpec(KeyType.SYMBOL, text = "'"))
+        type(controller, "t")
+        controller.onSpace()
+        assertEquals("don't ", connection.content())
     }
 }

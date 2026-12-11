@@ -166,9 +166,11 @@ class VoiceHeader @JvmOverloads constructor(
         lastState = state
         lastText = text
         textView.text = text
-        // 只有「最终结果」的文字可点（点文字 = 上屏）；识别中整块点击负责结束，
-        // 这样绝不会把中途的 partial 当成最终文本提交。
-        primaryEnabled = state == VoiceState.RESULT && text.isNotEmpty()
+        // 识别中点按结束收音（不提交 partial），结果态点按才上屏。
+        // LISTENING/PROCESSING 点按 = 结束收音；RESULT 点按 = 提交文本
+        primaryEnabled = state == VoiceState.LISTENING ||
+            state == VoiceState.PROCESSING ||
+            (state == VoiceState.RESULT && text.isNotEmpty())
         textView.setTextColor(
             when (state) {
                 VoiceState.RESULT, VoiceState.LISTENING, VoiceState.PROCESSING -> theme.candidateText

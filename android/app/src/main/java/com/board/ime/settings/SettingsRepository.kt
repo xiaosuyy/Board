@@ -41,7 +41,13 @@ class SettingsRepository(context: Context) {
             1f,
         ).coerceIn(KeyboardGeometry.MIN_CUSTOM_FACTOR, KeyboardGeometry.MAX_CUSTOM_FACTOR),
         keyGapDp = readOptionalFloat(scope, KEY_GAP),
-        keyCornerRadiusDp = readOptionalFloat(scope, KEY_RADIUS),
+        keyCornerRadiusDp = readOptionalFloat(scope, KEY_RADIUS).let { radius ->
+            if (radius >= 0f) {
+                radius.coerceIn(KeyboardGeometry.MIN_RADIUS_DP, KeyboardGeometry.MAX_RADIUS_DP)
+            } else {
+                KeyboardGeometry.UNSET
+            }
+        },
         functionKeyWidthRatio = finiteOrDefault(prefs.getFloat(key(scope, KEY_FN_RATIO), 1f), 1f)
             .coerceIn(KeyboardGeometry.MIN_FN_RATIO, KeyboardGeometry.MAX_FN_RATIO),
     )
@@ -74,7 +80,17 @@ class SettingsRepository(context: Context) {
                     .coerceIn(KeyboardGeometry.MIN_CUSTOM_FACTOR, KeyboardGeometry.MAX_CUSTOM_FACTOR),
             )
             .putFloat(key(scope, KEY_GAP), geometry.keyGapDp)
-            .putFloat(key(scope, KEY_RADIUS), geometry.keyCornerRadiusDp)
+            .putFloat(
+                key(scope, KEY_RADIUS),
+                if (geometry.keyCornerRadiusDp >= 0f) {
+                    geometry.keyCornerRadiusDp.coerceIn(
+                        KeyboardGeometry.MIN_RADIUS_DP,
+                        KeyboardGeometry.MAX_RADIUS_DP,
+                    )
+                } else {
+                    KeyboardGeometry.UNSET
+                },
+            )
             .putFloat(
                 key(scope, KEY_FN_RATIO),
                 geometry.functionKeyWidthRatio
@@ -172,18 +188,8 @@ class SettingsRepository(context: Context) {
             .apply()
     }
 
-    /** 设置键盘背景毛玻璃强度（0～1） */
-    fun setKeyboardBlurStrength(value: Float) {
-        prefs.edit()
-            .putFloat(
-                KEY_KEYBOARD_BLUR_STRENGTH,
-                value.coerceIn(
-                    AppearanceConfig.MIN_KEYBOARD_BLUR_STRENGTH,
-                    AppearanceConfig.MAX_KEYBOARD_BLUR_STRENGTH,
-                ),
-            )
-            .apply()
-    }
+    // 毛玻璃强度不单独存、不单独调：由「键盘背景不透明度」推出（见 appearance()），
+    // 拖不透明度滑块即同时改模糊。旧版本写过的 keyboard_blur_strength 只在恢复默认时清掉。
 
     /** 一键恢复默认外观（白 / 黑 / 灰 + 少量蓝，配色主题回到「标准」） */
     fun resetAppearance() {

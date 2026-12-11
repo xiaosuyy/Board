@@ -59,6 +59,11 @@ object RimeNative {
 
     external fun nativeGetPreedit(session: Long): String?
 
+    /**
+     * 当前候选（第一页）。每项格式为 `text\u0001comment`：
+     * comment 是候选的真实编码（拼音，如 `tai shang`），可能为空。
+     * 上层用它区分精确候选与纠错/模糊派生候选并重排，不用于显示。
+     */
     external fun nativeGetCandidates(session: Long): Array<String>?
 
     external fun nativeSetOption(session: Long, option: String, value: Boolean): Boolean

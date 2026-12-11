@@ -25,6 +25,8 @@ data class SyncClipboardPayload(
      * Board 自己**不写**这个字段，避免让别的客户端解析到不认识的键。
      */
     val device: String? = null,
+    /** Board 扩展：内容产生时间（ms），LWW 冲突比较用；旧客户端无此字段=0 */
+    val timestamp: Long = 0L,
 )
 
 /**
@@ -40,7 +42,8 @@ object SyncClipboardPaths {
     const val MANIFEST = "SyncClipboard.json"
     const val FILE_DIR = "file"
 
-    fun file(dataName: String): String = "$FILE_DIR/${dataName.trim('/')}"
+    fun file(dataName: String): String =
+        "$FILE_DIR/${dataName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "board" }}"
 }
 
 /**
@@ -89,23 +92,28 @@ object SyncClipboardMapper {
     const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
     /** 超长文本在 `/file/` 下的名字 */
-    fun dataNameFor(hash: String): String = "${hash.ifEmpty { "board" }}.txt"
+    fun dataNameFor(hash: String): String = "${safeHash(hash)}.txt"
+
+    /** hash 来自远端清单：只保留字母数字与 -_，防路径穿越 */
+    fun safeHash(hash: String): String =
+        hash.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(128).ifEmpty { "board" }
 
     /** 图片在 `/file/` 下的名字（统一 PNG） */
-    fun dataNameForImage(hash: String): String = "${hash.ifEmpty { "board" }}.png"
+    fun dataNameForImage(hash: String): String = "${safeHash(hash)}.png"
 
     /**
      * Board 图片 → 协议：**不新增协议字段**，完全复用超长文本的文件型形状，
      * 只把 `type` 换成已定义的 `Image`，`dataName` 用 `.png`。
      * 二进制**绝不**进 JSON。
      */
-    fun toImagePayload(hash: String, size: Long): SyncClipboardPayload = SyncClipboardPayload(
+    fun toImagePayload(hash: String, size: Long, timestamp: Long = 0L): SyncClipboardPayload = SyncClipboardPayload(
         type = TYPE_IMAGE,
         hash = hash,
         text = null,
         hasData = true,
         dataName = dataNameForImage(hash),
         size = size,
+        timestamp = timestamp,
     )
 
     /** Board → 协议（保持内联，短文本用）。[content] 是调用方读出来的完整内容 */
@@ -127,6 +135,7 @@ object SyncClipboardMapper {
             hasData = isData,
             dataName = if (isData) item.preview else null,
             size = bytes,
+            timestamp = maxOf(item.createdAt, item.updatedAt),
         )
     }
 
@@ -219,6 +228,7 @@ object SyncClipboardMapper {
         put("hasData", payload.hasData)
         put("dataName", payload.dataName ?: "")
         put("size", payload.size)
+        if (payload.timestamp > 0L) put("timestamp", payload.timestamp)
     }
 
     private fun fromJsonObject(json: JSONObject): SyncClipboardPayload = SyncClipboardPayload(
@@ -228,6 +238,7 @@ object SyncClipboardMapper {
         hasData = json.optBoolean("hasData", false),
         dataName = json.optString("dataName").takeIf { it.isNotEmpty() },
         size = json.optLong("size", 0L),
+        timestamp = json.optLong("timestamp", 0L),
         // 可选扩展：有就带上，没有就是 null
         device = listOf("device", "deviceName", "from")
             .firstNotNullOfOrNull { key ->

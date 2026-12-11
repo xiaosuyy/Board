@@ -144,6 +144,7 @@ class ToolbarView @JvmOverloads constructor(
     fun setMinimal(value: Boolean) {
         if (minimal == value) return
         minimal = value
+        cancelDrag()
         rebuildBounds()
         invalidate()
     }
@@ -162,16 +163,29 @@ class ToolbarView @JvmOverloads constructor(
         rebuildBounds()
     }
 
-    private fun hitTop(): Float {
+    /**
+     * 实际热区边长：工具多时按可用宽度等比收窄，保证 6 个工具在窄屏
+     * （360dp）也全部排得下，不再静默丢掉最后一个。
+     * 总宽 = 2×side + (tools+2)×hit + (tools+1)×gap。
+     */
+    private fun effectiveHitSize(): Float {
+        val nominal = theme.toolHitSize.toFloat()
+        if (width <= 0 || minimal || tools.isEmpty()) return nominal
+        val slots = tools.size + 2
+        val gaps = (tools.size + 1) * theme.spaceXs.toFloat()
+        val available = width - 2f * theme.toolSidePadding - gaps
+        return minOf(nominal, available / slots).coerceAtLeast(1f)
+    }
+
+    private fun hitTop(hit: Float): Float {
         val rowHeight = theme.toolRowHeight.toFloat()
-        val hit = theme.toolHitSize.toFloat()
         val top = (height - rowHeight) / 2f
         return top + (rowHeight - hit) / 2f
     }
 
     /** 工具区左边界：左边留给「更多」 */
     private fun toolLeftLimit(): Float =
-        theme.toolSidePadding + theme.toolHitSize + theme.spaceXs.toFloat()
+        theme.toolSidePadding + effectiveHitSize() + theme.spaceXs.toFloat()
 
     private fun rebuildBounds() {
         fixedActions.clear()
@@ -180,8 +194,8 @@ class ToolbarView @JvmOverloads constructor(
         laidOut = emptyList()
         if (width <= 0 || height <= 0) return
 
-        val hit = theme.toolHitSize.toFloat()
-        val top = hitTop()
+        val hit = effectiveHitSize()
+        val top = hitTop(hit)
         val bottom = top + hit
         val side = theme.toolSidePadding.toFloat()
         val gap = theme.spaceXs.toFloat()
@@ -266,7 +280,11 @@ class ToolbarView @JvmOverloads constructor(
 
         // 拖动反馈：插入位置画一条很轻的竖条 + 手指下画半透明图标
         if (dragIndex >= 0) {
-            val slot = toolBounds.getOrNull(dragTarget.coerceIn(0, toolBounds.size - 1))
+            val slot = if (toolBounds.isEmpty()) {
+                null
+            } else {
+                toolBounds.getOrNull(dragTarget.coerceIn(0, toolBounds.size - 1))
+            }
             if (slot != null) {
                 dragPaint.color = theme.iconColor
                 dragPaint.alpha = 70

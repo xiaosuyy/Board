@@ -164,8 +164,27 @@ class KeyboardView @JvmOverloads constructor(
     private var pressedIndex = -1
     private var longPressFired = false
 
+    /** 当前主触摸点 id（多点触控 rollover 用）；-1 = 无 */
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+
     /** 空格键长按语音是否已激活（激活后：移出取消、松开提交） */
     private var spaceVoiceActive = false
+
+    /**
+     * 本次触摸的语音已因滑出空格被取消（闩锁，直到所有手指抬起）。
+     *
+     * 取消后若只清 [spaceVoiceActive]，后续 MOVE 会落回空格横滑分支，
+     * 用旧原点的位移误触发光标移动；闩锁期间整段触摸作废：
+     * 不移光标、不换键、抬手不提交任何键。
+     */
+    private var spaceVoiceCancelled = false
+
+    /**
+     * 当前手势原点：所有滑动手势（空格移光标 / 字母上下滑 / 标点上滑）
+     * 的位移都相对它计算。按下、rollover 换主指、以及滑动换键时重置到
+     * 当前手指位置——否则从别的键滑到 z / 第一行 / 空格时，旧原点的
+     * 累计位移会在新键上误触发全选 / 数字 / 光标跳动。
+     */
     private var downX = 0f
     private var downY = 0f
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
@@ -294,6 +313,9 @@ class KeyboardView @JvmOverloads constructor(
 
     private val longPressRunnable = Runnable {
         val key = keys.getOrNull(pressedIndex) ?: return@Runnable
+        // 没有长按动作的键（字母/数字/符号/123 等）不能吞输入：
+        // 不置 longPressFired，抬手时照常上屏。
+        if (!hasLongPressAction(key)) return@Runnable
         longPressFired = true
         if (key.type == KeyType.BACKSPACE) {
             startBackspaceRepeat(key)
@@ -423,13 +445,14 @@ class KeyboardView @JvmOverloads constructor(
         }
     }
 
-    /** 某个键的实际宽度单位（功能键与普通键统一，不再单独缩放） */
-    private fun KeySpec.unitsFor(): Float = units
+    /** 某个键的实际宽度单位：功能键按设置的功能键宽度倍率缩放。 */
+    private fun KeySpec.unitsFor(): Float =
+        if (isFunctionalKey(this)) units * resolvedMetrics().functionKeyWidthRatio else units
 
-    /** 一行的总单位数 */
+    /** 一行的总单位数（与 unitsFor 同口径，行宽重新归一不溢出） */
     private fun KeyRow.unitsWith(): Float {
         var sum = leadingPadUnits + trailingPadUnits
-        keys.forEach { sum += it.units }
+        keys.forEach { sum += it.unitsFor() }
         return sum
     }
 
@@ -1043,10 +1066,19 @@ class KeyboardView @JvmOverloads constructor(
 
     // ---------------------------------------------------------------- 触摸
 
+    /** 有长按动作的键型（与宿主 onKeyLongPress 的处理一一对应） */
+    private fun hasLongPressAction(key: KeySpec): Boolean = when (key.type) {
+        KeyType.BACKSPACE, KeyType.LANGUAGE, KeyType.PUNCTUATION,
+        KeyType.ENTER, KeyType.SHIFT, KeyType.SPACE,
+        -> true
+        else -> false
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!touchEnabled) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
                 downX = event.x
                 downY = event.y
                 spaceCursorDrag.reset()
@@ -1054,6 +1086,7 @@ class KeyboardView @JvmOverloads constructor(
                 letterSwipeUp.reset()
                 punctuationSwipeUp.reset()
                 spaceVoiceActive = false
+                spaceVoiceCancelled = false
                 val index = findKeyIndex(event.x, event.y)
                 if (index >= 0) {
                     longPressFired = false
@@ -1063,12 +1096,21 @@ class KeyboardView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                val moveIndex = event.findPointerIndex(activePointerId)
+                if (moveIndex < 0) return true
+                val touchX = event.getX(moveIndex)
+                val touchY = event.getY(moveIndex)
+                // 语音已因滑出取消：闩锁整段触摸，后续移动不再移光标 / 换键
+                if (spaceVoiceCancelled) return true
                 // 长按空格已进入语音：手指一旦移出空格键就取消，锁定本次触摸不再换键
                 if (spaceVoiceActive) {
-                    val idx = findKeyIndex(event.x, event.y)
-                    if (idx < 0 || keys[idx].type != KeyType.SPACE) {
+                    val idx = findKeyIndex(touchX, touchY)
+                    if (idx < 0 || keys.getOrNull(idx)?.type != KeyType.SPACE) {
                         spaceVoiceActive = false
+                        spaceVoiceCancelled = true
                         cancelPendingTouch()
+                        spaceCursorDrag.reset()
+                        setPressedIndex(-1)
                         listener?.onSpaceVoiceCancel()
                     }
                     return true
@@ -1076,7 +1118,7 @@ class KeyboardView @JvmOverloads constructor(
 
                 // 空格键横向滑动：移动光标（判定成立后锁定空格键，不再换键、不再长按）
                 if (keys.getOrNull(pressedIndex)?.type == KeyType.SPACE) {
-                    val move = spaceCursorDrag.onMove(event.x - downX, event.y - downY)
+                    val move = spaceCursorDrag.onMove(touchX - downX, touchY - downY)
                     if (spaceCursorDrag.isActive) {
                         cancelPendingTouch()
                         emitCursorMove(move)
@@ -1088,7 +1130,7 @@ class KeyboardView @JvmOverloads constructor(
                 if (punctuationSwipeUp.isActive) return true
                 val punctuationKey = keys.getOrNull(pressedIndex)
                 if (punctuationKey != null && punctuationKey.type == KeyType.PUNCTUATION) {
-                    if (punctuationSwipeUp.onMove(event.x - downX, event.y - downY)) {
+                    if (punctuationSwipeUp.onMove(touchX - downX, touchY - downY)) {
                         cancelPendingTouch()
                         listener?.onKeySwipeUp(punctuationKey)
                         return true
@@ -1104,7 +1146,7 @@ class KeyboardView @JvmOverloads constructor(
                             com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT.containsKey(ch)
                     } == true
                 ) {
-                    if (letterSwipeUp.onMove(event.x - downX, event.y - downY)) {
+                    if (letterSwipeUp.onMove(touchX - downX, touchY - downY)) {
                         cancelPendingTouch()
                         listener?.onKeySwipeUp(upKey)
                         return true
@@ -1117,7 +1159,7 @@ class KeyboardView @JvmOverloads constructor(
                 if (downKey != null && downKey.type == KeyType.CHARACTER &&
                     downKey.text in SWIPE_DOWN_LETTERS
                 ) {
-                    if (letterSwipeDown.onMove(event.x - downX, event.y - downY)) {
+                    if (letterSwipeDown.onMove(touchX - downX, touchY - downY)) {
                         cancelPendingTouch()
                         listener?.onKeySwipeDown(downKey)
                         return true
@@ -1125,15 +1167,24 @@ class KeyboardView @JvmOverloads constructor(
                 }
 
                 // 轻微的抖动 / 滑动不换键：只有离开按下点超过 touch slop 才重新判定
-                val dx = event.x - downX
-                val dy = event.y - downY
+                val dx = touchX - downX
+                val dy = touchY - downY
                 if (dx * dx + dy * dy < touchSlop * touchSlop) {
                     if (pressedIndex >= 0) return true
                 }
-                val index = findKeyIndex(event.x, event.y)
+                val index = findKeyIndex(touchX, touchY)
                 if (index != pressedIndex) {
                     cancelPendingTouch()
                     longPressFired = false
+                    // 换键即重置手势原点并清各滑动判定（走到这里时它们都未成立，
+                    // 成立的手势已在上方 return 锁定）：新键的下滑全选 / 上滑数字 /
+                    // 空格移光标只从手指进入新键的位置起算，不吃旧键的累计位移。
+                    downX = touchX
+                    downY = touchY
+                    spaceCursorDrag.reset()
+                    letterSwipeDown.reset()
+                    letterSwipeUp.reset()
+                    punctuationSwipeUp.reset()
                     setPressedIndex(index)
                     if (index >= 0) {
                         handler.postDelayed(longPressRunnable, longPressDelayMs)
@@ -1141,46 +1192,59 @@ class KeyboardView @JvmOverloads constructor(
                 }
             }
 
-            MotionEvent.ACTION_UP -> {
-                // 长按空格语音：松开 = 停止录音并提交，不再输入空格
-                if (spaceVoiceActive) {
-                    spaceVoiceActive = false
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // 双拇指重叠打字（rollover）：第二指落下时先提交第一指的键，
+                // 再把第二指设为主触摸点——两键都不丢、顺序不乱。
+                // 语音/滑动手势/长按已成立时不抢占，忽略额外手指。
+                val gestureActive = spaceVoiceActive || spaceVoiceCancelled || longPressFired ||
+                    spaceCursorDrag.isActive || letterSwipeDown.isActive ||
+                    letterSwipeUp.isActive || punctuationSwipeUp.isActive
+                if (!gestureActive) {
+                    val pointerIndex = event.actionIndex
+                    val previous = keys.getOrNull(pressedIndex)
                     cancelPendingTouch()
-                    setPressedIndex(-1)
+                    if (previous != null) {
+                        listener?.onKey(previous)
+                        performClick()
+                    }
+                    activePointerId = event.getPointerId(pointerIndex)
+                    downX = event.getX(pointerIndex)
+                    downY = event.getY(pointerIndex)
                     spaceCursorDrag.reset()
                     letterSwipeDown.reset()
+                    letterSwipeUp.reset()
                     punctuationSwipeUp.reset()
-                    listener?.onSpaceVoiceRelease()
-                    performClick()
-                    return true
+                    longPressFired = false
+                    val index = findKeyIndex(downX, downY)
+                    setPressedIndex(index)
+                    if (index >= 0) {
+                        handler.postDelayed(longPressRunnable, longPressDelayMs)
+                    }
                 }
-                val index = pressedIndex
-                val wasLongPress = longPressFired
-                // 滑动移动光标后抬手：不能再输入一个空格
-                val wasCursorDrag = spaceCursorDrag.isActive
-                // 下滑快捷操作触发后抬手：不能再输入这个字母
-                val wasSwipeDown = letterSwipeDown.isActive
-                // 上滑句号触发后抬手：不能再输入逗号
-                val wasSwipeUp = punctuationSwipeUp.isActive
-                // 上滑数字触发后抬手：不能再输入字母
-                val wasLetterSwipeUp = letterSwipeUp.isActive
-                // 抬手位置也算进去：最后一个 MOVE 与终点差几像素时不会少走一格
-                if (wasCursorDrag) {
-                    emitCursorMove(spaceCursorDrag.onMove(event.x - downX, event.y - downY))
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                // 主触摸点抬起：按普通抬手提交；剩下的手指已提交过，
+                // 只接管 id 防它抬起时误触发，pressed 保持 -1。
+                if (event.getPointerId(event.actionIndex) == activePointerId) {
+                    handlePointerUp(event.getX(event.actionIndex), event.getY(event.actionIndex))
+                    activePointerId = (0 until event.pointerCount)
+                        .firstOrNull { it != event.actionIndex }
+                        ?.let { event.getPointerId(it) }
+                        ?: MotionEvent.INVALID_POINTER_ID
                 }
-                cancelPendingTouch()
-                setPressedIndex(-1)
-                spaceCursorDrag.reset()
-                letterSwipeDown.reset()
-                letterSwipeUp.reset()
-                punctuationSwipeUp.reset()
-                if (index >= 0 && !wasLongPress && !wasCursorDrag && !wasSwipeDown && !wasSwipeUp && !wasLetterSwipeUp) {
-                    listener?.onKey(keys[index])
-                }
-                performClick()
+            }
+
+            MotionEvent.ACTION_UP -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                handlePointerUp(event.x, event.y)
+                // 所有手指都抬起了，语音取消闩锁到此解除
+                spaceVoiceCancelled = false
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                spaceVoiceCancelled = false
                 if (spaceVoiceActive) {
                     spaceVoiceActive = false
                     listener?.onSpaceVoiceCancel()
@@ -1194,6 +1258,53 @@ class KeyboardView @JvmOverloads constructor(
             }
         }
         return true
+    }
+
+    /** 主触摸点抬手：提交当前键（布局中途变化时下标越界也不崩） */
+    private fun handlePointerUp(upX: Float, upY: Float) {
+        // 语音已滑出取消：抬手什么都不提交（不输入空格、不补移光标）。
+        // 闩锁不在这里清——rollover 时还有手指没抬，留到 ACTION_UP / CANCEL 解除。
+        if (spaceVoiceCancelled) {
+            cancelPendingTouch()
+            setPressedIndex(-1)
+            spaceCursorDrag.reset()
+            letterSwipeDown.reset()
+            letterSwipeUp.reset()
+            punctuationSwipeUp.reset()
+            performClick()
+            return
+        }
+        // 长按空格语音：松开 = 停止录音并提交，不再输入空格
+        if (spaceVoiceActive) {
+            spaceVoiceActive = false
+            cancelPendingTouch()
+            setPressedIndex(-1)
+            spaceCursorDrag.reset()
+            letterSwipeDown.reset()
+            punctuationSwipeUp.reset()
+            listener?.onSpaceVoiceRelease()
+            performClick()
+            return
+        }
+        val index = pressedIndex
+        val wasLongPress = longPressFired
+        val wasCursorDrag = spaceCursorDrag.isActive
+        val wasSwipeDown = letterSwipeDown.isActive
+        val wasSwipeUp = punctuationSwipeUp.isActive
+        val wasLetterSwipeUp = letterSwipeUp.isActive
+        if (wasCursorDrag) {
+            emitCursorMove(spaceCursorDrag.onMove(upX - downX, upY - downY))
+        }
+        cancelPendingTouch()
+        setPressedIndex(-1)
+        spaceCursorDrag.reset()
+        letterSwipeDown.reset()
+        letterSwipeUp.reset()
+        punctuationSwipeUp.reset()
+        if (!wasLongPress && !wasCursorDrag && !wasSwipeDown && !wasSwipeUp && !wasLetterSwipeUp) {
+            keys.getOrNull(index)?.let { listener?.onKey(it) }
+        }
+        performClick()
     }
 
     override fun performClick(): Boolean {

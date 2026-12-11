@@ -392,38 +392,5 @@ private class BackdropView(context: android.content.Context) : android.view.View
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backgroundPaint)
         backgroundPaint.shader = null
 
-        // 模拟 App 卡片：低饱和的半透明圆角块
-        cardPaint.color = if (dark) 0x24FFFFFF else 0xB3FFFFFF.toInt()
-        val unit = height / 5f
-        for (row in 0 until 4) {
-            val top = row * unit + unit * 0.22f
-            val blockHeight = unit * 0.55f
-            canvas.drawRoundRect(
-                width * 0.06f, top, width * 0.42f, top + blockHeight,
-                unit * 0.12f, unit * 0.12f, cardPaint,
-            )
-            canvas.drawRoundRect(
-                width * 0.52f, top, width * 0.94f, top + blockHeight,
-                unit * 0.12f, unit * 0.12f, cardPaint,
-            )
-        }
-
-        // 模拟文字行：与主题一致的中性灰
-        linePaint.color = if (dark) 0x59FFFFFF else 0x99333333.toInt()
-        for (row in 0 until 4) {
-            val top = row * unit + unit * 0.30f
-            canvas.drawRoundRect(
-                width * 0.09f, top, width * 0.38f, top + unit * 0.06f,
-                unit * 0.03f, unit * 0.03f, linePaint,
-            )
-            canvas.drawRoundRect(
-                width * 0.09f, top + unit * 0.09f, width * 0.32f, top + unit * 0.15f,
-                unit * 0.03f, unit * 0.03f, linePaint,
-            )
-            canvas.drawRoundRect(
-                width * 0.55f, top, width * 0.90f, top + unit * 0.06f,
-                unit * 0.03f, unit * 0.03f, linePaint,
-            )
-        }
     }
 }

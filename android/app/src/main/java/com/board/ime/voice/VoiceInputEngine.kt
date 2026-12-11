@@ -142,6 +142,12 @@ class VoiceInputEngine(
                 }
                 if (n > 0) {
                     pcm.write(buffer, 0, n)
+                    // 时长上限：忘记结束也不能麦克风常开/缓冲无界增长，达上限自动收尾识别
+                    if (pcm.size() >= MAX_PCM_BYTES) {
+                        finalize = true
+                        recording = false
+                        break
+                    }
                     // 实时音量：真实麦克风 RMS，归一化到 0..1，驱动声波动画
                     onVolume?.invoke(computeVolume(buffer, n))
                 }
@@ -294,6 +300,9 @@ class VoiceInputEngine(
 
     private companion object {
         const val PARTIAL_INTERVAL_MS = 1000L
+
+        /** 最长录音 60 秒（16000Hz * 60s * 2 字节） */
+        const val MAX_PCM_BYTES = 16000 * 60 * 2
 
         /** 低于 0.5 秒的音频视为没有有效语音（16000Hz * 0.5s * 2 字节） */
         const val MIN_SPEECH_BYTES = 16000

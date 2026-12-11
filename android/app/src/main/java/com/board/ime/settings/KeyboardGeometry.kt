@@ -73,6 +73,13 @@ data class KeyboardGeometry(
         const val MIN_GAP_DP = 0f
         const val MAX_GAP_DP = 16f
 
+        /** 按键圆角范围（dp），与 [AppearanceRadius.KEY] 的上下限一致 */
+        const val MIN_RADIUS_DP = 0f
+        const val MAX_RADIUS_DP = 24f
+
+        /** 按键圆角默认值（dp），与 `dimens.xml` / [AppearanceRadius.KEY] 一致 */
+        const val DEFAULT_RADIUS_DP = 10f
+
         /** 功能键宽度倍率范围 */
         const val MIN_FN_RATIO = 0.80f
         const val MAX_FN_RATIO = 1.40f

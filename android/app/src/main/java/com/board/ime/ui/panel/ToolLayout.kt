@@ -90,22 +90,21 @@ data class ToolLayout(
         const val MAX_TOOLBAR = 6
 
         /**
-         * 默认布局 = **当前线上默认**：
-         * 工具栏：剪贴板 / 表情；「更多」依次是 主题 / 翻译 / 语音 / 设置 / 常用语。
-         * （剪贴板不再重复出现在「更多」里 —— 它已经常驻工具栏。）
+         * 默认布局：工具栏外面只有剪贴板，其余全部在工具箱（「更多」）里。
+         * 工具箱本身展示全部工具（含剪贴板），见 TopPanelController。
          */
         val DEFAULT = ToolLayout(
-            // 工具栏第 1 个渲染在最右：切换键盘紧挨「收起键盘」
-            toolbar = listOf(
-                ToolId.SWITCH_KEYBOARD, ToolId.CLIPBOARD, ToolId.EMOJI,
-                ToolId.SCRIPT, ToolId.MINIMAL,
-            ),
+            toolbar = listOf(ToolId.CLIPBOARD),
             more = listOf(
+                ToolId.EMOJI,
+                ToolId.SCRIPT,
+                ToolId.MINIMAL,
                 ToolId.THEME,
                 ToolId.TRANSLATE,
                 ToolId.VOICE,
                 ToolId.SETTINGS,
                 ToolId.PHRASES,
+                ToolId.SWITCH_KEYBOARD,
             ),
         )
 
@@ -116,17 +115,11 @@ data class ToolLayout(
          */
         fun parse(toolbarRaw: String?, moreRaw: String?): ToolLayout {
             if (toolbarRaw == null && moreRaw == null) return DEFAULT
-            var layout = normalize(
+            // 缺失工具由 normalize 补进「更多」，不再往工具栏塞
+            return normalize(
                 decode(toolbarRaw),
                 decode(moreRaw),
             )
-            // 老用户的自定义布局里还没有「表情」「切换键盘」：补进去
-            // （工具栏未满则放工具栏，满了留在「更多」）。
-            layout = ensureToolPresent(layout, ToolId.EMOJI)
-            layout = ensureToolPresent(layout, ToolId.SWITCH_KEYBOARD)
-            layout = ensureToolPresent(layout, ToolId.SCRIPT)
-            layout = ensureToolPresent(layout, ToolId.MINIMAL)
-            return layout
         }
 
         /** 确保 [tool] 出现在布局里：工具栏未满则追加到工具栏，否则留在「更多」 */

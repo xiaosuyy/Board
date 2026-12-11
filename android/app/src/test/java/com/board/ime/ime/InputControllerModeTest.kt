@@ -3,6 +3,11 @@ package com.board.ime.ime
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import com.board.ime.engine.BasicEngine
+import com.board.ime.engine.Candidate
+import com.board.ime.engine.EngineKey
+import com.board.ime.engine.EngineResult
+import com.board.ime.engine.InputEngine
+import com.board.ime.settings.KeyboardKind
 import com.board.ime.engine.InputMode
 import com.board.ime.engine.RimeEngine
 import com.board.ime.keyboard.KeySpec
@@ -61,6 +66,99 @@ class InputControllerModeTest {
         val controller = controller(InputMode.CHINESE)
         controller.onKey(KeySpec(KeyType.TO_NUMBERS))
         assertEquals(InputMode.NUMBER, controller.mode)
+    }
+
+    private fun passwordInfo() = EditorInfo().apply {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    }
+
+    @Test
+    fun `password editor cannot bypass to chinese via layers language or kind`() {
+        val controller = controller(InputMode.CHINESE)
+        controller.onStartInput(null, passwordInfo(), keepLayer = false)
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        // 123 -> ABC
+        controller.onKey(KeySpec(KeyType.TO_NUMBERS))
+        controller.onKey(KeySpec(KeyType.TO_LETTERS))
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        // 符号层回弹
+        controller.symbolAutoReturn = { true }
+        controller.onKey(KeySpec(KeyType.TO_SYMBOLS))
+        controller.onKey(KeySpec(KeyType.SYMBOL, text = "!"))
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        // 中英键不翻转偏好
+        controller.onKey(KeySpec(KeyType.LANGUAGE))
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        assertEquals(InputMode.CHINESE, controller.letterMode)
+        // 九键 / 日语种类
+        controller.applyKeyboardKind(KeyboardKind.T9)
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        controller.applyKeyboardKind(KeyboardKind.JAPANESE)
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        assertEquals(InputMode.CHINESE, controller.letterMode)
+        // 设置页切语言也不进中文
+        controller.setLetterMode(InputMode.CHINESE)
+        assertEquals(InputMode.ENGLISH, controller.mode)
+    }
+
+    @Test
+    fun `custom and smart candidates gated in password and no suggestions editors`() {
+        for (info in listOf(
+            passwordInfo(),
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            },
+        )) {
+            val controller = controller(InputMode.CHINESE)
+            controller.customSuggest = { listOf(InputController.SmartCandidate("自定义", "自定义")) }
+            controller.smartSuggest = { listOf(InputController.SmartCandidate("日期", "日期")) }
+            controller.onStartInput(null, info, keepLayer = false)
+            val texts = controller.candidates.map { it.text }
+            assertEquals(emptyList<String>(), texts.filter { it == "自定义" || it == "日期" })
+        }
+    }
+
+    /** 拆解选词用假引擎：组词 ni hao，查询按拼音给单字候选 */
+    private class SegmentFakeEngine : InputEngine {
+        override val id = "fake"
+        override val displayName = "Fake"
+        override var mode: InputMode = InputMode.CHINESE
+        override val composing: CharSequence = "ni hao"
+        override fun candidates(): List<Candidate> = emptyList()
+        override fun handleKey(key: EngineKey): EngineResult = EngineResult.Ignored
+        override fun pickCandidate(index: Int): EngineResult = EngineResult.Ignored
+        override fun queryCandidates(raw: String): List<Candidate> = when (raw) {
+            "ni" -> listOf(Candidate(text = "你", code = "ni"))
+            "hao" -> listOf(Candidate(text = "好", code = "hao"))
+            else -> emptyList()
+        }
+        override fun reset() = Unit
+    }
+
+    @Test
+    fun `expanded return deletes from end when no segment picked`() {
+        val controller = InputController(SegmentFakeEngine(), InputMode.CHINESE)
+        controller.onSegmentTap(0)
+        assertEquals(true, controller.segmentActive)
+        // 没选过段：返回图标删末尾字母（hao -> ha），不是原地重开
+        controller.expandedBackspace()
+        assertEquals("ni ha", controller.composing.toString())
+        // 选了段之后：返回图标重选该段（恢复拼音）
+        controller.onSegmentTap(0)
+        controller.pickCandidate(0)
+        controller.expandedBackspace()
+        assertEquals("ni ha", controller.composing.toString())
+        assertEquals(listOf("你"), controller.candidates.map { it.text })
+    }
+
+    @Test
+    fun `expanded return after tapping other segment deletes from end`() {
+        val controller = InputController(SegmentFakeEngine(), InputMode.CHINESE)
+        controller.onSegmentTap(0)
+        controller.pickCandidate(0) // 选你，焦点到 hao
+        controller.onSegmentTap(1) // 点其它段，陈旧 lastPicked 清除
+        controller.expandedBackspace() // 应删末尾 hao->ha，而不是重开你
+        assertEquals("你ha", controller.composing.toString())
     }
 
     @Test

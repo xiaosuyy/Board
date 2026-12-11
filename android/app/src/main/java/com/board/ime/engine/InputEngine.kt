@@ -34,6 +34,15 @@ interface InputEngine {
     /** 选择第 [index] 个候选词 */
     fun pickCandidate(index: Int): EngineResult
 
+    /**
+     * 拆解选词查询：清空当前组词，把 [raw] 作为新组词喂入并返回候选。
+     * 调用后引擎组词即为 [raw] 的组词；不支持的引擎返回空。
+     */
+    fun queryCandidates(raw: String): List<Candidate> = emptyList()
+
+    /** 拆解选词学习：选中当前候选 [index] 只为记学习权重，提交文本丢弃。 */
+    fun learnCandidate(index: Int) = Unit
+
     /** 清空组词状态（切换输入框、失去焦点时调用） */
     fun reset()
 }

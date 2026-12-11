@@ -55,10 +55,22 @@
         <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Board.Medium</item>
         <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.Board.Large</item>
 
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Board.Dialog</item>
+
         <item name="android:windowBackground">@color/app_background</item>
         <item name="android:statusBarColor">@color/app_background</item>
         <item name="android:navigationBarColor">@color/app_background</item>
         <item name="android:windowLightStatusBar" tools:targetApi="m">true</item>
+    </style>
+
+    <style name="ThemeOverlay.Board.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Board.Dialog</item>
+        <item name="colorSurface">@color/app_surface</item>
+    </style>
+
+    <style name="ShapeAppearance.Board.Dialog" parent="ShapeAppearance.Material3.Corner.Medium">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">28dp</item>
     </style>
 
     <!--

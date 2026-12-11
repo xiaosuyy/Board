@@ -40031,3 +40031,19 @@ columns:
 嗨	hai	12000
 字节	zi jie	200000
 GitHub	github	500000
+# Board 补充：现行日常词（上游词库未收录）
+梗	geng	50000
+快递柜	kuai di gui	30000
+取件码	qu jian ma	30000
+付款码	fu kuan ma	20000
+收款码	shou kuan ma	20000
+共享单车	gong xiang dan che	30000
+仪式感	yi shi gan	20000
+氛围感	fen wei gan	15000
+互关	hu guan	8000
+钝感力	dun gan li	8000
+拼房	pin fang	8000
+吃谷	chi gu	5000
+扩列	kuo lie	5000
+屏蔽力	ping bi li	5000
+解挂	jie gua	5000

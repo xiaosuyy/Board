@@ -303,11 +303,12 @@ object RimeDictionaryBridge {
             append("patch:\n")
             // 单页候选数（Rime 一次生成多少候选，≠ UI 一屏可见数量）。
             // ⚠️ 用户目录里的同名文件会**顶掉**资产目录里的那一份（Rime 不会把两份 patch 合并），
-            // 资产版 luna_pinyin_simp.custom.yaml 里写的也是 menu/page_size: 200；
+            // 资产版 luna_pinyin_simp.custom.yaml 里写的也是 menu/page_size: 100；
             // 这里必须显式重复这个设置，否则会掉回 default.yaml 的默认值 5。
-            // 取 200：候选栏横向滑动看前 50（CandidateBar.MAX_CANDIDATES），
-            // 点 ∨ 展开后 CandidateGridPanel 一次铺出全部 200 个候选。
-            append("  menu/page_size: 200\n")
+            // 取 100：候选栏横向滑动看前 50（CandidateBar.MAX_CANDIDATES），
+            // 点 ∨ 展开后 CandidateGridPanel 铺出全部 100 个。页大小减半后
+            // 靠候选层质量控制（精确优先 + 派生候选封顶）保证不凑数。
+            append("  menu/page_size: 100\n")
             // 简体 / 繁体：luna_pinyin.schema 的开关 2 是字形选择（0=傳統漢字，1=简化字）。
             append("  switches/@2/reset: ").append(if (options.traditional) 0 else 1).append('\n')
             appendTranslatorSettings()
@@ -351,7 +352,7 @@ object RimeDictionaryBridge {
         val body = buildString {
             append(PATCH_MARKER).append('\n')
             append("patch:\n")
-            append("  menu/page_size: 200\n")
+            append("  menu/page_size: 100\n")
             // 双拼方案的开关 2 是 simplification（0=漢字，1=汉字）
             append("  switches/@2/reset: ").append(if (options.traditional) 0 else 1).append('\n')
             appendTranslatorSettings()
@@ -364,13 +365,16 @@ object RimeDictionaryBridge {
             append("    db_class: stabledb\n")
             append("    enable_completion: false\n")
             append("    enable_sentence: false\n")
-            append("    initial_quality: 1\n")
+            // initial_quality 由 appendTranslatorSettings 统一写
+            // custom_phrase/initial_quality: 10000000，这里不再重复写 1，
+            // 避免同一配置两个值、谁生效看合并顺序。
             // 只写一个 `engine/translators/+` 列表：custom_phrase + board_common + board_modern + 导入词库
             // （YAML 里重复的同一个 key 会互相覆盖）
             append("  \"engine/translators/+\":\n")
             append("    - table_translator@custom_phrase\n")
             append("    - script_translator@board_common\n")
             append("    - script_translator@board_modern\n")
+            append("    - script_translator@board_ext\n")
             sources.forEach { source ->
                 append("    - script_translator@").append(translatorName(source)).append('\n')
             }
@@ -396,7 +400,22 @@ object RimeDictionaryBridge {
         append("  \"translator/enable_completion\": true\n")
         // 拼写纠错：librime 原生 corrector（编辑距离近似搜索），打错个别字母也出正确候选。
         append("  \"translator/enable_correction\": true\n")
-        // 用户词优先：custom_phrase 的权重明显高于基础词频（约 4.8e6）。
+        // comment = 候选真实编码，供候选层精确优先重排（见 CandidateRanking）。
+        // librime 1.16.1 源码（script_translator.cc GetOriginalSpelling）：
+        // 只有候选编码长度 <= spelling_hints 时才生成 comment，默认值 0
+        // 意味着永远不生成——这是重排此前一直拿不到数据的原因，必须显式给足。
+        append("  \"translator/spelling_hints\": 30\n")
+        // 精确候选默认不带 comment（拼写与预编辑相同就不生成），展开面板
+        // 按音节拆解选词需要每个候选的真实编码，强制全部生成。
+        append("  \"translator/always_show_comments\": true\n")
+        append("  \"translator/comment_format\":\n")
+        append("    - xform/^(.+)$/$1/\n")
+        // 候选质量 = 词频/1e8 + initial_quality（librime script_translator）。
+        // 主词库 / board_common / board_modern 的 initial_quality 统一为 0，
+        // 跨词库纯按词频融合排序；此前主词库与 board_common 为 1、board_modern
+        // 为 0，等于一道硬分层：常用词库的低频词永远压过现代词库的高频词。
+        append("  \"translator/initial_quality\": 0\n")
+        // 用户词优先：custom_phrase 的权重明显高于基础词频。
         append("  \"custom_phrase/initial_quality\": 10000000\n")
     }
 
@@ -410,6 +429,7 @@ object RimeDictionaryBridge {
             append("  \"engine/translators/+\":\n")
             append("    - script_translator@board_common\n")
             append("    - script_translator@board_modern\n")
+            append("    - script_translator@board_ext\n")
             sources.forEach { source ->
                 append("    - script_translator@").append(translatorName(source)).append('\n')
             }
@@ -419,26 +439,53 @@ object RimeDictionaryBridge {
         append("    enable_correction: true\n")
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
-        append("    enable_user_dict: false\n")
+        // 用户词典学习：选过的词会被记录并加权，越用越靠前（与主词库一致）。
+        // 此前关闭导致现代词库的词永远学不会、排序不随使用改善。
+        append("    enable_user_dict: true\n")
         append("    enable_encoder: false\n")
-        append("    initial_quality: 1\n")
+        append("    initial_quality: 0\n")
+        // comment 必须是候选真实编码，候选层靠它把精确候选排在纠错派生候选
+        // 之前（见 CandidateRanking）；界面不显示 comment。
+        // spelling_hints 是生成 comment 的门槛（默认 0 = 永不生成），必须给足。
+        append("    spelling_hints: 30\n")
+        append("    always_show_comments: true\n")
         append("    comment_format:\n")
-        append("      - xform/.+//\n")
+        append("      - xform/^(.+)$/$1/\n")
         // board_modern：现代常用词大词库，补齐手机/电脑/快递等日常词；与基础词库同权竞争
         append("  board_modern:\n")
         append("    dictionary: board_modern\n")
         append("    enable_correction: true\n")
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
-        append("    enable_user_dict: false\n")
+        append("    enable_user_dict: true\n")
         append("    enable_encoder: false\n")
         append("    initial_quality: 0\n")
+        append("    spelling_hints: 30\n")
+        append("    always_show_comments: true\n")
         append("    comment_format:\n")
-        append("      - xform/.+//\n")
+        append("      - xform/^(.+)$/$1/\n")
+        // board_ext：扩展词库（雾凇拼音 cn_dicts/ext，33.8 万条生僻词/专名，
+        // 权重为平坦的 100，质量=100/1e8，天然低于主词库绝大多数精确词）。
+        // initial_quality 必须为 0：取负值会让扩展候选在 librime 一页
+        // 100 个的选举阶段就被挤掉，覆盖缺口填不上。不开启纠错，
+        // 避免生僻词以纠错派生形式污染候选。
+        append("  board_ext:\n")
+        append("    dictionary: board_ext\n")
+        append("    enable_correction: false\n")
+        append("    enable_completion: false\n")
+        append("    enable_sentence: false\n")
+        append("    enable_user_dict: true\n")
+        append("    enable_encoder: false\n")
+        append("    initial_quality: 0\n")
+        append("    spelling_hints: 30\n")
+        append("    always_show_comments: true\n")
+        append("    comment_format:\n")
+        append("      - xform/^(.+)$/$1/\n")
         // 词典必须列入 schema/dependencies，deployer 才会预编译成 table.bin
         append("  \"schema/dependencies/+\":\n")
         append("    - board_common\n")
         append("    - board_modern\n")
+        append("    - board_ext\n")
         if (sources.isNotEmpty()) {
             sources.forEach { source ->
                 append("    - ").append(logicalDictionaryName(source)).append('\n')
@@ -451,8 +498,11 @@ object RimeDictionaryBridge {
                 append("    enable_user_dict: false\n")
                 append("    enable_encoder: false\n")
                 append("    initial_quality: ").append(EXTRA_QUALITY).append('\n')
+                // comment 保留真实编码，供候选层精确优先重排（同 board_modern）
+                append("    spelling_hints: 30\n")
+        append("    always_show_comments: true\n")
                 append("    comment_format:\n")
-                append("      - xform/.+//\n")
+                append("      - xform/^(.+)$/$1/\n")
             }
         }
     }

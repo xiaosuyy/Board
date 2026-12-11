@@ -1,7 +1,10 @@
 package com.board.ime.engine.rime
 
 /**
- * Rime 拼写运算分组（pinyin.yaml 里的 12 组），每组单独开关。
+ * Rime 拼写运算分组（pinyin.yaml 里的 12 组）。
+ *
+ * 设置里只有一个「模糊音」总开关：开 = 12 组全开（含简拼 / 拼写容错 /
+ * 按键容错），关 = 全部关闭，不再逐组开关。
  *
  * `key` 必须与 `assets/rime/pinyin.yaml` 里的顶层分组名一致：
  * 运行期生成方案时会按这个 key 读取对应的规则。
@@ -10,26 +13,29 @@ enum class RimeFuzzyGroup(
     val key: String,
     val label: String,
     val hint: String,
-    val defaultOn: Boolean,
 ) {
-    ZH_Z("zh_z_bufen", "平翘舌不分", "zh/ch/sh ↔ z/c/s（zhi → zi）", true),
-    N_L("n_l_bufen", "n / l 不分", "南 ↔ 兰", true),
-    R_L("r_l_bufen", "r → l", "肉 → 漏", false),
-    R_Y("r_y_bufen", "r → y", "人 → 银", false),
-    HU_F("hu_f_buhun", "h / f 混淆", "湖 → 扶", true),
-    ENG_ONG("eng_ong_bufen", "eng ↔ ong", "梦 → mong", true),
-    EN_ENG("en_eng_bufen", "前后鼻音", "en ↔ eng，in ↔ ing", true),
-    ZIANTUAN("ziantuan", "尖团音", "ji → zi，qi → ci，xi → si", false),
-    ZHONGGUAN("zhongguan", "中原官话韵母", "bo → beh，ge → geh", false),
-    ABBREVIATION("abbreviation", "简拼", "bjdx → 北京大学", true),
-    SPELLING_CORRECTION("spelling_correction", "拼写容错", "lue/nue/ju 的规范拼法", true),
-    KEY_CORRECTION("key_correction", "按键容错", "zhonguo → 中国", true),
+    ZH_Z("zh_z_bufen", "平翘舌不分", "zh/ch/sh ↔ z/c/s（zhi → zi）"),
+    N_L("n_l_bufen", "n / l 不分", "南 ↔ 兰"),
+    R_L("r_l_bufen", "r → l", "肉 → 漏"),
+    R_Y("r_y_bufen", "r → y", "人 → 银"),
+    HU_F("hu_f_buhun", "h / f 混淆", "湖 → 扶"),
+    ENG_ONG("eng_ong_bufen", "eng ↔ ong", "梦 → mong"),
+    EN_ENG("en_eng_bufen", "前后鼻音", "en ↔ eng，in ↔ ing"),
+    ZIANTUAN("ziantuan", "尖团音", "ji → zi，qi → ci，xi → si"),
+    ZHONGGUAN("zhongguan", "中原官话韵母", "bo → beh，ge → geh"),
+    ABBREVIATION("abbreviation", "简拼", "bjdx → 北京大学"),
+    SPELLING_CORRECTION("spelling_correction", "拼写容错", "lue/nue/ju 的规范拼法"),
+    KEY_CORRECTION("key_correction", "按键容错", "zhonguo → 中国"),
     ;
 
     companion object {
         fun fromKey(key: String): RimeFuzzyGroup? = entries.firstOrNull { it.key == key }
 
-        fun defaults(): Set<String> = entries.filter { it.defaultOn }.map { it.key }.toSet()
+        /** 总开关开时生效的全部组 */
+        fun all(): Set<String> = entries.map { it.key }.toSet()
+
+        /** 默认开（与总开关默认状态一致） */
+        fun defaults(): Set<String> = all()
     }
 }
 

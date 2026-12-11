@@ -294,6 +294,7 @@ class SyncEngine(
      * trailing-edge 合并：这里只登记"还需要同步一次"，窗口结束一定会执行最新一次。
      */
     fun requestClipboardSync() {
+        if (!contentGate.isEnabled(SyncContent.CLIPBOARD)) return
         val accepted = clipboardRequests.tryEmit(Unit)
         SyncLog.event(
             SyncEvent.DONE,
@@ -442,7 +443,9 @@ class SyncEngine(
             }
 
             // ---------- 阶段 1：剪贴板（永远优先，先结束自己的状态） ----------
-            val push = pushLocal(client)
+            // 同步内容开关关闭 = 不上传也不下载（含增量历史）
+            val clipboardEnabled = contentGate.isEnabled(SyncContent.CLIPBOARD)
+            val push = if (clipboardEnabled) pushLocal(client) else { pushCount = 0; null }
             val tPush = System.currentTimeMillis()
             if (push != null) {
                 publishTransient(_status.value.copy(clipboard = SyncPart(SyncPartState.FAILED, push.status.lastError)))
@@ -450,9 +453,9 @@ class SyncEngine(
             }
 
             // B1：发布本机增量历史（与 latest-state 完全独立）
-            publishClipboardLog(client)
+            if (clipboardEnabled) publishClipboardLog(client)
 
-            val pull = pullRemote(client)
+            val pull = if (clipboardEnabled) pullRemote(client) else PullOutcome.Applied(0, 0, 0)
             val tPull = System.currentTimeMillis()
             if (pull is PullOutcome.Failed) {
                 publishTransient(_status.value.copy(clipboard = SyncPart(SyncPartState.FAILED, pull.result.status.lastError)))
@@ -460,7 +463,7 @@ class SyncEngine(
             }
 
             // B1：消费远端增量历史（只入 History，不写系统剪贴板）
-            pullClipboardLogs(client)
+            if (clipboardEnabled) pullClipboardLogs(client)
 
             val downloaded = (pull as? PullOutcome.Applied)?.applied ?: 0
             val conflicts = (pull as? PullOutcome.Applied)?.conflicts ?: 0
@@ -509,7 +512,11 @@ class SyncEngine(
                     wordResult,
                     dictionaryPart.detail,
                 ),
-                clipboard = SyncPart(SyncPartState.SUCCESS, "上传 $pushCount · 下载 $downloaded"),
+                clipboard = if (clipboardEnabled) {
+                    SyncPart(SyncPartState.SUCCESS, "上传 $pushCount · 下载 $downloaded")
+                } else {
+                    SyncPart(SyncPartState.SKIPPED, "未勾选")
+                },
                 dictionary = dictionaryPart,
             )
             publish(status)
@@ -564,8 +571,10 @@ class SyncEngine(
             return null
         }
 
-        // SyncClipboard 只保留「当前剪贴板」，所以只推最新的一条
-        val operation = pending.maxByOrNull { it.updatedAt } ?: return null
+        // SyncClipboard 只保留「当前剪贴板」，只推最新一条（按变更时间，非重试时间）；
+        // 更旧的（含旧 FAILED）直接完成，绝不让旧内容复活覆盖新状态
+        val operation = pending.maxByOrNull { maxOf(it.timestamp, it.createdAt) } ?: return null
+        pending.filter { it.id != operation.id }.forEach { complete(it) }
         val item = operation.entityId.toLongOrNull()?.let { clipboardDao.findById(it) }
 
         if (item == null || item.isDeleted) {
@@ -645,7 +654,7 @@ class SyncEngine(
                 status = SyncOperationStatus.FAILED,
                 attemptCount = attempt,
                 lastError = "${response.error}#${response.httpCode}",
-                updatedAt = System.currentTimeMillis(),
+                // 不刷新 updatedAt/timestamp：失败重试不能让旧内容变「最新」
             ),
         )
         SyncLog.warn(
@@ -686,7 +695,7 @@ class SyncEngine(
         val filePut = client.putBytes(SyncClipboardPaths.file(dataName), bytes, CONTENT_TYPE_PNG)
         if (!filePut.isOk) return failPush(operation, filePut)
 
-        val payload = SyncClipboardMapper.toImagePayload(hash, bytes.size.toLong())
+        val payload = SyncClipboardMapper.toImagePayload(hash, bytes.size.toLong(), maxOf(item.createdAt, item.updatedAt))
         val response = client.putText(
             SyncClipboardPaths.MANIFEST,
             SyncClipboardMapper.payloadToJson(payload),
@@ -719,6 +728,7 @@ class SyncEngine(
      * 这里仍然留下 A、B 两条事件。
      */
     fun noteLocalClipboardHistoryItem(item: ClipboardItem) {
+        if (!contentGate.isEnabled(SyncContent.CLIPBOARD)) return
         val deviceId = clipboardLogDeviceId ?: return
         if (item.contentType != ClipboardContentType.TEXT && item.contentType != ClipboardContentType.LINK) return
         if (item.contentStorage != ClipboardContentStorage.INLINE) return
@@ -772,7 +782,6 @@ class SyncEngine(
         ensureHistoryLoaded()
         var batch: List<ClipboardLogEvent> = emptyList()
         synchronized(historyGate) { batch = ArrayList(historyPending) }
-        if (batch.isEmpty()) return
 
         val path = ClipboardLogRecords.pathFor(deviceId)
         val response = client.getText(path)
@@ -889,6 +898,11 @@ class SyncEngine(
 
             val processed = ArrayList<Long>(candidates.size)
             for (event in candidates) {
+                // 云端剪贴板日志过期（7 天）不入本地历史，只推进水位
+                if (System.currentTimeMillis() - event.createdAt > ClipboardLogRecords.RETENTION_MS) {
+                    processed.add(event.seq)
+                    continue
+                }
                 val text = event.text
                 if (text.isNullOrEmpty()) {
                     processed.add(event.seq)
@@ -984,6 +998,16 @@ class SyncEngine(
                 "远端 type=${payload.type} hasData=${payload.hasData} 本轮不支持，安全忽略",
             )
             return PullOutcome.Applied(0, 0, 0)
+        }
+
+        // LWW：远端时间戳早于本机上次成功推送且内容不同 = 过期状态，不应用
+        val lastPushedAt = _status.value.lastPushedAt
+        if (payload.timestamp > 0L && lastPushedAt != null &&
+            payload.timestamp < lastPushedAt &&
+            payload.hash != _status.value.lastPushedHash
+        ) {
+            SyncLog.event(SyncEvent.CONFLICT, "远端剪贴板已过期（LWW），跳过应用")
+            return PullOutcome.Applied(0, 1, 0)
         }
 
         // Phase 1-E：远端图片（二进制），与文字分支完全分开
@@ -1467,6 +1491,10 @@ class SyncEngine(
     suspend fun syncClipboardOnly(
         trigger: SyncTrigger = SyncTrigger.AFTER_CLIPBOARD_CHANGE,
     ): SyncResult {
+        if (!contentGate.isEnabled(SyncContent.CLIPBOARD)) {
+            publishClipboardState(ClipboardSyncState.IDLE)
+            return SyncResult(SyncOutcome.SKIPPED, _status.value)
+        }
         val config = loadConfig()
         if (!config.isConfigured) {
             publishClipboardState(ClipboardSyncState.FAILED, error = "未配置 WebDAV")

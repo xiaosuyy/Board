@@ -12,12 +12,20 @@
 patch:
   # 一页候选数（Rime 一次生成多少候选，≠ UI 可见数量）。
   # 顶部候选栏支持横向滑动，候选多一些才真正用得上滑动浏览。
-  menu/page_size: 200
+  menu/page_size: 100
   # 开启用户词典学习：选过的候选会被记录并加权，越用越靠前。
   translator/enable_user_dict: true
   # 拼写纠错（librime 原生 corrector，编辑距离近似搜索）：打错个别字母
   # （如 zhogn→中、shuoji→手机）也能给出正确候选，纠错候选权重低于精确匹配。
   translator/enable_correction: true
+  # comment = 候选真实编码，供候选层精确优先重排；spelling_hints 是
+  # 生成 comment 的门槛（默认 0 = 永不生成），必须给足。
+  translator/spelling_hints: 30
+  translator/always_show_comments: true
+  translator/comment_format:
+    - xform/^(.+)$/$1/
+  # 跨词库纯按词频融合：initial_quality 统一为 0（质量 = 词频/1e8 + initial_quality）
+  translator/initial_quality: 0
   # 整句候选：xiangquzijieshangban → 想去字节上班。
   # 整句权重低于精确词，通常排在常用词之后；候选栏只展示前几个。
   translator/enable_sentence: true
@@ -33,9 +41,13 @@ patch:
     __patch:
       - pinyin:/zh_z_bufen
       - pinyin:/n_l_bufen
+      - pinyin:/r_l_bufen
+      - pinyin:/r_y_bufen
       - pinyin:/hu_f_buhun
       - pinyin:/eng_ong_bufen
       - pinyin:/en_eng_bufen
+      - pinyin:/ziantuan
+      - pinyin:/zhongguan
       - pinyin:/abbreviation
       - pinyin:/spelling_correction
       - pinyin:/key_correction
@@ -45,16 +57,19 @@ patch:
   "engine/translators/+":
     - script_translator@board_common
     - script_translator@board_modern
+    - script_translator@board_ext
   board_common:
     dictionary: board_common
     enable_correction: true
     enable_completion: false
     enable_sentence: false
-    enable_user_dict: false
+    enable_user_dict: true
     enable_encoder: false
-    initial_quality: 1
+    initial_quality: 0
+    spelling_hints: 30
+    always_show_comments: true
     comment_format:
-      - xform/.+//
+      - xform/^(.+)$/$1/
   # board_modern：现代常用词大词库（华宇野风/清华THUOCL/腾讯词向量等合并），
   # 补齐 luna_pinyin（繁体/文言）与 essay.txt（古典语料）都没有的手机/电脑/快递等
   # 日常词。initial_quality 取 0（与基础词库同权），按词频自然竞争排序。
@@ -63,12 +78,28 @@ patch:
     enable_correction: true
     enable_completion: false
     enable_sentence: false
-    enable_user_dict: false
+    enable_user_dict: true
     enable_encoder: false
     initial_quality: 0
+    spelling_hints: 30
+    always_show_comments: true
     comment_format:
-      - xform/.+//
+      - xform/^(.+)$/$1/
+  # board_ext：扩展词库（雾凇拼音 cn_dicts/ext），只填覆盖缺口，不开纠错
+  board_ext:
+    dictionary: board_ext
+    enable_correction: false
+    enable_completion: false
+    enable_sentence: false
+    enable_user_dict: true
+    enable_encoder: false
+    initial_quality: 0
+    spelling_hints: 30
+    always_show_comments: true
+    comment_format:
+      - xform/^(.+)$/$1/
   # board_common / board_modern 词典必须列入 schema/dependencies，deployer 才会预编译成 table.bin
   "schema/dependencies/+":
     - board_common
     - board_modern
+    - board_ext

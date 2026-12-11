@@ -59,6 +59,9 @@ class ClipboardPanel @JvmOverloads constructor(
     var onDelete: ((ClipboardSummary) -> Unit)? = null
     var onClearHistory: ((Boolean) -> Unit)? = null
 
+    /** 编辑模式被面板内部退出（返回键）时通知宿主同步页眉状态 */
+    var onEditModeChanged: ((Boolean) -> Unit)? = null
+
     /**
      * 按 id 异步取完整内容（「全文」和「插到输入框」用）。
      *
@@ -93,6 +96,9 @@ class ClipboardPanel @JvmOverloads constructor(
     private var counts: ClipboardCounts = ClipboardCounts(0, 0, 0)
     private var mode = Mode.LIST
     private var editMode = false
+
+    /** 清空确认里「同时删除固定和收藏」的勾选，数据刷新重建时不丢失 */
+    private var clearIncludePinned = false
 
     /** 图片预览用的 Bitmap（与缩略图分开管理；退出预览立即回收，不留缓存） */
     private var previewBitmap: Bitmap? = null
@@ -185,7 +191,8 @@ class ClipboardPanel @JvmOverloads constructor(
         this.counts = counts
         // 选中的条目可能已经被删掉
         selected = selected?.let { current -> newItems.firstOrNull { it.id == current.id } }
-        if (mode != Mode.LIST && selected == null) mode = Mode.LIST
+        // CLEAR 确认没有选中条目，数据刷新不能把它踢回列表
+        if (mode != Mode.LIST && mode != Mode.CLEAR && selected == null) mode = Mode.LIST
         render()
     }
 
@@ -244,7 +251,14 @@ class ClipboardPanel @JvmOverloads constructor(
             true
         }
 
-        editMode -> true
+        editMode -> {
+            editMode = false
+            renderedKey = null
+            render()
+            onEditModeChanged?.invoke(false)
+            true
+        }
+
         else -> false
     }
 
@@ -369,6 +383,10 @@ class ClipboardPanel @JvmOverloads constructor(
         }
         val content = buildString {
             append('#')
+            if (mode == Mode.CLEAR) {
+                append(counts.plain).append('/').append(counts.pinned)
+                    .append('/').append(counts.favorite).append('|')
+            }
             visible.forEach {
                 append(it.id).append(':')
                 append(it.preview.orEmpty()).append(':')
@@ -834,6 +852,8 @@ class ClipboardPanel @JvmOverloads constructor(
             setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.clipboardTextSize)
             text = "同时删除固定和收藏（${counts.pinned + counts.favorite} 条）"
             buttonTintList = android.content.res.ColorStateList.valueOf(theme.accent)
+            isChecked = clearIncludePinned
+            setOnCheckedChangeListener { _, checked -> clearIncludePinned = checked }
         }
 
         grid.addView(
@@ -899,6 +919,7 @@ class ClipboardPanel @JvmOverloads constructor(
         isClickable = true
         setPadding(0, theme.clipboardPadding, 0, theme.clipboardPadding)
         setOnClickListener {
+            clearIncludePinned = false
             mode = Mode.CLEAR
             renderedKey = null
             render()

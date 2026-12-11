@@ -99,7 +99,11 @@ class LibraryCacheStore(context: Context) {
 
     /** 正文文件位置（扩展名来自 item.name） */
     fun contentFile(hash: String, name: String): File =
-        File(dir, hash + CloudLibrary.normalizeExtension(name.substringAfterLast('.', "")))
+        File(
+            dir,
+            (CloudLibrary.sanitizeHashOrNull(hash) ?: CloudLibrary.sanitizeToken(hash)) +
+                CloudLibrary.normalizeExtension(name.substringAfterLast('.', "")),
+        )
 
     fun hasContent(hash: String, name: String): Boolean = contentFile(hash, name).let { it.exists() && it.length() > 0 }
 

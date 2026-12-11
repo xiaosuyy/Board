@@ -4,14 +4,16 @@ import android.content.Context
 import org.json.JSONObject
 
 /**
- * 学习词的「最后使用时间」与 30 天淡出。
+ * 学习词的「最后使用时间」与 60 天清理。
  *
- * librime 的用户词典只记「选过多少次」，不记时间：选过一次的词会一直排在前面。
- * 这里在本地补一层使用时间（纯 SharedPreferences，不联网、不上传）：
- * - 30 天没用：候选栏里排到普通候选后面（还能选，只是不再优先）
- * - 60 天没用：从 librime 用户词典里移除学习加成（词库本身的词还在，再用一次会重新学习）
+ * librime 用户词典的动态权重负责学习加成的衰减，候选排序不再做
+ * Board 层二次降级（曾有 30 天未用排到全部候选之后的做法，会把
+ * 精确词压到纠错派生词后面，已删除）。这里只保留使用时间记录：
+ * 60 天没用的词从 librime 用户词典移除学习加成（词库本身的词还在，
+ * 再用一次会重新学习），避免用户词典无限膨胀。
  *
- * 只记录汉字词（1–[MAX_WORD_LENGTH] 字），整句上屏与英文不进入这张表。
+ * 纯 SharedPreferences，不联网、不上传。只记录汉字词
+ * （1–[MAX_WORD_LENGTH] 字），整句上屏与英文不进入这张表。
  */
 class LearnedWordDecay(context: Context) {
 
@@ -27,16 +29,6 @@ class LearnedWordDecay(context: Context) {
             flushLocked(now, force = false)
         }
     }
-
-    /** 距离上次使用多少天；没有记录时返回 null（不参与淡出） */
-    fun idleDays(word: String, now: Long): Int? = synchronized(this) {
-        val at = lastUsed[word] ?: return null
-        ((now - at) / DAY_MS).toInt()
-    }
-
-    /** 30 天没用：候选不再优先 */
-    fun isDemoted(word: String, now: Long = System.currentTimeMillis()): Boolean =
-        (idleDays(word, now) ?: 0) >= DEMOTE_AFTER_DAYS
 
     /** 60 天没用：可以从用户词典移除学习加成 */
     fun expiredWords(now: Long = System.currentTimeMillis()): Set<String> = synchronized(this) {
@@ -86,7 +78,6 @@ class LearnedWordDecay(context: Context) {
 
     companion object {
         /** 30 天不用：候选靠后 */
-        const val DEMOTE_AFTER_DAYS = 30
 
         /** 60 天不用：移除学习加成 */
         const val FORGET_AFTER_DAYS = 60

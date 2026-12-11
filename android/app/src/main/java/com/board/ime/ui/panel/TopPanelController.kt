@@ -23,7 +23,7 @@ import com.board.ime.ui.KeyboardTheme
  * ```
  * 没有 composing  -> TOOLBAR
  * 有 composing    -> CANDIDATES
- * 点了工具栏入口  -> MORE（直到收起、或开始输入）
+ * 点了工具栏入口  -> MORE（直到收起；显式打开的面板不被 updateInput 踢回候选栏）
  * 点了剪贴板      -> CLIPBOARD（退出后按前两条回退）
  * 剪贴板里点 🔍   -> CLIPBOARD + 搜索（TopPanel 高度不变，结果区有高度上限）
  * 剪贴板里点 ☁    -> CLIPBOARD + 只看云端（同一块区域，不改变高度）
@@ -55,6 +55,18 @@ class TopPanelController(
 
     var onMoreAction: ((MorePanel.Action) -> Unit)? = null
     var onCandidateSelected: ((Int) -> Unit)? = null
+
+    /** 点音节段：进入拆解选词 / 切换焦点段 */
+    var onSegmentTap: ((index: Int) -> Unit)? = null
+
+    /** 长按音节段：合并 / 拆分切分 */
+    var onSegmentMergeToggle: ((index: Int) -> Unit)? = null
+
+    /** 展开面板退格：删最后一个拼音字母 */
+    var onExpandedBackspace: (() -> Unit)? = null
+
+    /** 展开面板退格长按：清空整串组词 */
+    var onClearComposition: (() -> Unit)? = null
     var onComposingClicked: (() -> Unit)? = null
 
     /** 点剪贴板条目：直接插进输入框 */
@@ -102,6 +114,7 @@ class TopPanelController(
             val active = value.filterValues { it }.keys
             toolbar.setActiveTools(active)
             morePanel.setActiveTools(active)
+            toolboxView.setActiveTools(active)
         }
 
     // ---------------------------------------------------------------- 语音
@@ -381,6 +394,8 @@ class TopPanelController(
         set(value) {
             field = value
             toolbar.setTools(value.toolbar)
+            // 「更多」只放工具栏外面的工具，不与外面重复；
+            // v+空格工具箱才是全部工具（ToolboxView 固定全集）
             morePanel.setTools(value.more)
             // 工具集重建后重新下发开关态，避免高亮丢失
             toolActiveStates = toolActiveStates
@@ -403,6 +418,8 @@ class TopPanelController(
 
     private var state: TopPanelState = TopPanelState.TOOLBAR
     private var composing: CharSequence = ""
+
+    /** 最近一次 updateInput 是否带候选（无 composing 但有候选时关面板也要回候选栏） */
     private var searching = false
     private var query = ""
     private var remoteOnly = false
@@ -475,14 +492,27 @@ class TopPanelController(
                     closeToolbox()
                     onSwitchKeyboard?.invoke()
                 }
+                ToolboxView.Action.SCRIPT ->
+                    onMoreAction?.invoke(MorePanel.Action.TOGGLE_SCRIPT)
+                ToolboxView.Action.MINIMAL ->
+                    onMoreAction?.invoke(MorePanel.Action.TOGGLE_MINIMAL)
+                ToolboxView.Action.THEME -> onMoreAction?.invoke(MorePanel.Action.THEME)
+                ToolboxView.Action.TRANSLATE ->
+                    onMoreAction?.invoke(MorePanel.Action.TRANSLATE)
+                ToolboxView.Action.VOICE -> onMoreAction?.invoke(MorePanel.Action.VOICE)
             }
         }
         candidateBar.onCandidateSelected = { index -> onCandidateSelected?.invoke(index) }
         candidateBar.onComposingClicked = { onComposingClicked?.invoke() }
         candidateBar.onExpandToggled = { toggleCandidatesExpanded() }
         candidateGridPanel.onCandidateSelected = { index -> onCandidateSelected?.invoke(index) }
+        candidateGridPanel.onSegmentTap = { onSegmentTap?.invoke(it) }
+        candidateGridPanel.onSegmentMergeToggle = { onSegmentMergeToggle?.invoke(it) }
+        candidateGridPanel.onExpandedBackspace = { onExpandedBackspace?.invoke() }
+        candidateGridPanel.onClearComposition = { onClearComposition?.invoke() }
 
         clipboardHeader.onBack = { handleClipboardBack() }
+        clipboardPanel.onEditModeChanged = { editing -> clipboardHeader.setEditing(editing) }
         voiceHeader.onBack = { onVoiceCancel?.invoke() }
         voiceHeader.onPrimary = { onVoiceStop?.invoke() }
 
@@ -532,13 +562,13 @@ class TopPanelController(
         mode: InputMode,
         composing: CharSequence,
         statusText: String?,
+        segmentChips: List<Triple<String, Boolean, Boolean>> = emptyList(),
     ) {
         this.composing = composing
         candidateBar.render(candidates, mode, composing, statusText)
-        candidateGridPanel.render(candidates)
+        candidateGridPanel.render(candidates, composing, segmentChips)
 
         when {
-            // 剪贴板 / 语音 / 表情 都是用户显式打开的，不被输入状态打断
             state == TopPanelState.CLIPBOARD || state == TopPanelState.VOICE ||
                 state == TopPanelState.EMOJI -> Unit
             // 展开态：还有拼音就继续留在展开态（选完「许」后接着选「鹏 / 程」）
@@ -587,6 +617,7 @@ class TopPanelController(
         if (state == TopPanelState.CLIPBOARD) return
         setClipboardEditing(false)
         stopSearch(notify = false)
+        // 每次打开都回列表，不停留在上次的详情 / 动作条 / 预览页
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
         state = TopPanelState.CLIPBOARD
@@ -748,9 +779,12 @@ class TopPanelController(
             }
 
             KeyType.BACKSPACE -> {
-                if (query.isEmpty()) return false
-                query = query.dropLast(1)
-                onQueryChanged()
+                // 搜索词已空也必须消费：漏给编辑器会删掉输入框里的文字
+                // （长按退格连发同理，留在搜索态内逐个消费）
+                if (query.isNotEmpty()) {
+                    query = query.dropLast(1)
+                    onQueryChanged()
+                }
                 true
             }
 
@@ -783,7 +817,8 @@ class TopPanelController(
     }
 
     private fun derivedState(): TopPanelState =
-        if (composing.isNotEmpty()) TopPanelState.CANDIDATES else TopPanelState.TOOLBAR
+        if (composing.isNotEmpty()) TopPanelState.CANDIDATES
+        else TopPanelState.TOOLBAR
 
     private fun applyState() {
         val previousState = appliedState

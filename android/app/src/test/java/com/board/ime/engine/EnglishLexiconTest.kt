@@ -32,4 +32,20 @@ class EnglishLexiconTest {
         EnglishLexicon.install(listOf("only", "three"))
         assertEquals(before, EnglishLexicon.size)
     }
+
+    @Test
+    fun `correct finds edit distance one words by frequency`() {
+        EnglishLexicon.installUnchecked(listOf("the", "they", "then", "hello", "help"))
+        // 相邻换位 teh→the；they/then 与 teh 距离为 2，不应出现
+        assertEquals(listOf("the"), EnglishLexicon.correct("teh", 5))
+        // 插入/替换：helo→hello（插入 l）、helo→help（o→p），按词频序
+        assertEquals(listOf("hello", "help"), EnglishLexicon.correct("helo", 5))
+    }
+
+    @Test
+    fun `correct stays silent for known words and short input`() {
+        EnglishLexicon.installUnchecked(listOf("the", "they", "then"))
+        assertTrue(EnglishLexicon.correct("the", 5).isEmpty())
+        assertTrue(EnglishLexicon.correct("te", 5).isEmpty())
+    }
 }

@@ -128,7 +128,12 @@ class OkHttpWebDavClient(
                 } else {
                     // 真正的二进制读取（body.bytes()）——**绝不**经 UTF-8 字符串中转，
                     // 否则 PNG 等二进制会被破坏。文字 GET 的行为完全不变。
-                    WebDavResponse.ok(response.body?.bytes() ?: ByteArray(0), response.code)
+                    val bytes = readBytesBounded(response, MAX_BYTES)
+                    if (bytes == null) {
+                        WebDavResponse.fail(WebDavError.UNEXPECTED, response.code, "远端文件过大，已拒绝")
+                    } else {
+                        WebDavResponse.ok(bytes, response.code)
+                    }
                 }
             }
         } catch (timeout: SocketTimeoutException) {
@@ -175,8 +180,11 @@ class OkHttpWebDavClient(
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
-                            output.write(buffer, 0, read)
                             done += read
+                            if (done > MAX_FILE_BYTES) {
+                                throw IOException("远端文件超过上限，已中止下载")
+                            }
+                            output.write(buffer, 0, read)
                             onProgress(done, total)
                         }
                         output.flush()
@@ -372,11 +380,14 @@ class OkHttpWebDavClient(
     private fun classify(response: Response): WebDavResponse<String> {
         val lastModified = response.header("Last-Modified")?.let(::parseHttpDate)
         return when (response.code) {
-            in 200..299 -> WebDavResponse.ok(
-                response.body?.string().orEmpty(),
-                response.code,
-                lastModified,
-            )
+            in 200..299 -> {
+                val text = readTextBounded(response, MAX_TEXT_BYTES)
+                if (text == null) {
+                    WebDavResponse.fail(WebDavError.UNEXPECTED, response.code, "远端响应过大，已拒绝")
+                } else {
+                    WebDavResponse.ok(text, response.code, lastModified)
+                }
+            }
 
             404 -> WebDavResponse.fail(WebDavError.NOT_FOUND, 404, "服务器上没有这个文件")
 
@@ -428,9 +439,49 @@ class OkHttpWebDavClient(
         null
     }
 
+    /** 有界读文本：超过上限返回 null（防远端超大 body 撑爆内存） */
+    private fun readTextBounded(response: Response, maxBytes: Long): String? {
+        val body = response.body ?: return ""
+        if (body.contentLength() > maxBytes) return null
+        val source = body.source()
+        val buffer = okio.Buffer()
+        var total = 0L
+        while (true) {
+            val read = source.read(buffer, STREAM_BUFFER_BYTES.toLong())
+            if (read == -1L) break
+            total += read
+            if (total > maxBytes) return null
+        }
+        return buffer.readUtf8()
+    }
+
+    private fun readBytesBounded(response: Response, maxBytes: Long): ByteArray? {
+        val body = response.body ?: return ByteArray(0)
+        if (body.contentLength() > maxBytes) return null
+        val source = body.source()
+        val buffer = okio.Buffer()
+        var total = 0L
+        while (true) {
+            val read = source.read(buffer, STREAM_BUFFER_BYTES.toLong())
+            if (read == -1L) break
+            total += read
+            if (total > maxBytes) return null
+        }
+        return buffer.readByteArray()
+    }
+
     companion object {
         /** 流式读写的块大小（64KB） */
         const val STREAM_BUFFER_BYTES = 64 * 1024
+
+        /** 文本响应上限（清单/历史/index）：16 MiB */
+        const val MAX_TEXT_BYTES = 16L * 1024 * 1024
+
+        /** 二进制响应上限（图片 10MiB + 余量）：16 MiB */
+        const val MAX_BYTES = 16L * 1024 * 1024
+
+        /** 流式下载到文件上限（词库）：256 MiB */
+        const val MAX_FILE_BYTES = 256L * 1024 * 1024
 
         /** multistatus 里的 href 提取（命名空间前缀不固定，用宽松匹配） */
         private val HREF = Regex("<[^>]*href[^>]*>([^<]+)</[^>]*href>", RegexOption.IGNORE_CASE)

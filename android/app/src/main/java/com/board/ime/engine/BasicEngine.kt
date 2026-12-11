@@ -1,15 +1,9 @@
 package com.board.ime.engine
 
 /**
- * 阶段一的英文引擎实现。
- *
- * 职责：
- * - 维护当前正在组词的字母序列；
- * - 按前缀给出简单的英文候选（内置词表，不查数据库）；
- * - 空格 / 回车 / 标点到达时把组词内容提交上屏。
- *
- * 中文模式下它只做“拉丁字母直通”，不做任何中文转换 ——
- * 完整中文输入会在后续阶段由 `RimeEngine`（librime）实现 [InputEngine] 后替换。
+ * 英文 / 拉丁引擎：维护组词字母序列，给出前缀补全 + 拼写纠错候选，
+ * 空格 / 回车 / 标点到达时提交上屏。中文 / 日语由 RimeEngine 负责，
+ * 本引擎在 RimeEngine 内作为英文 / 数字 / 符号层的委托实现。
  */
 class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
 
@@ -67,7 +61,7 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
             if (buffer.isEmpty()) {
                 EngineResult.Ignored
             } else {
-                buffer.setLength(buffer.length - 1)
+                buffer.setLength(Character.offsetByCodePoints(buffer, buffer.length, -1))
                 EngineResult.Composing(buffer.toString())
             }
         }
@@ -81,7 +75,17 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
         }
 
         is EngineKey.Punctuation -> {
-            if (buffer.isEmpty()) EngineResult.Ignored else commitWith(suffix = key.text)
+            // 英文词内撇号（don't / it's）继续组词，不截断（大厂通则）
+            if (key.text == "'" && currentMode == InputMode.ENGLISH &&
+                buffer.isNotEmpty() && buffer.last().isLetter()
+            ) {
+                buffer.append(key.text)
+                EngineResult.Composing(buffer.toString())
+            } else if (buffer.isEmpty()) {
+                EngineResult.Ignored
+            } else {
+                commitWith(suffix = key.text)
+            }
         }
     }
 
@@ -109,12 +113,21 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
         val result = ArrayList<Candidate>(MAX_CANDIDATES)
         // 第一个候选永远保留“原样输入”，保证直接回车 / 空格不会丢字
         result += Candidate(text = input)
+        val seen = HashSet<String>()
+        seen += lower
 
-        EnglishLexicon.suggest(prefix = lower, limit = MAX_CANDIDATES).forEach { word ->
-            if (word == lower) return@forEach
+        fun add(word: String) {
+            if (!seen.add(word)) return
             val display = if (leadingUpper) word.replaceFirstChar { it.uppercaseChar() } else word
             result += Candidate(text = display)
         }
+
+        // 拼写纠错紧跟原样输入（teh→the），再是前缀补全；不做空格自动替换，
+        // 选不选由用户决定，避免把专有名词擅自改掉。
+        if (currentMode == InputMode.ENGLISH && !lower.contains("'")) {
+            EnglishLexicon.correct(lower, MAX_CORRECTIONS).forEach(::add)
+        }
+        EnglishLexicon.suggest(prefix = lower, limit = MAX_CANDIDATES).forEach(::add)
         return result.take(MAX_CANDIDATES)
     }
 
@@ -127,5 +140,8 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
          * 不再像早期那样只给 8 个。多出来的候选横向滑动即可看全。
          */
         const val MAX_CANDIDATES = 50
+
+        /** 拼写纠错候选上限（排在原样输入之后、前缀补全之前） */
+        const val MAX_CORRECTIONS = 5
     }
 }

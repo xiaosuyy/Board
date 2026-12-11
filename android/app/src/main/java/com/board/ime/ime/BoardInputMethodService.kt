@@ -16,8 +16,10 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -57,7 +59,6 @@ import com.board.ime.settings.EngineKind
 import com.board.ime.settings.CandidateTextSize
 import com.board.ime.settings.KeyboardKind
 import com.board.ime.settings.KeyboardScope
-import com.board.ime.settings.LayoutMode
 import com.board.ime.settings.SettingsRepository
 import com.board.ime.settings.ThemeMode
 import com.board.ime.sync.ClipboardSyncState
@@ -465,6 +466,22 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     // ---- 译模式：照常打中文，停顿后自动翻译；回车 / 点译文替换原文 ----
 
     private var translateMode = false
+
+    /** 当前编辑器是密码 / NO_SUGGESTIONS：翻译永不自动读取或发送其中文本 */
+    private var sensitiveEditor = false
+
+    private fun isSensitiveEditor(info: EditorInfo?): Boolean {
+        if (info == null) return false
+        if (info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0) return true
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        return when (info.inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
     private var liveTranslateJob: Job? = null
     private var lastLiveSource: String? = null
     private var liveHintShownFor: String? = null
@@ -538,6 +555,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         ).also { translation = it }
 
     private fun openTranslation() {
+        if (sensitiveEditor) {
+            Toast.makeText(this, "密码 / 敏感输入框不进行翻译", Toast.LENGTH_SHORT).show()
+            return
+        }
         translationSession().open()
     }
 
@@ -561,6 +582,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 不写任何本地存储、不进日志。
      */
     private fun currentCommittedText(): String? {
+        if (sensitiveEditor) return null
         val connection = currentInputConnection ?: return null
         val selected = runCatching { connection.getSelectedText(0) }.getOrNull()
         if (!selected.isNullOrEmpty()) return selected.toString()
@@ -608,6 +630,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 停顿约 0.45 秒后把当前行自动翻译，译文作为候选显示，回车 / 点它替换原文。
      */
     private fun toggleTranslateMode() {
+        if (!translateMode && sensitiveEditor) {
+            Toast.makeText(this, "密码 / 敏感输入框不进行翻译", Toast.LENGTH_SHORT).show()
+            return
+        }
         translateMode = !translateMode
         lastLiveSource = null
         liveHintShownFor = null
@@ -632,7 +658,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 组词 / 已上屏内容变化后调用：计算原文，停顿一下再自动翻译 */
     private fun scheduleLiveTranslation() {
-        if (!translateMode) return
+        if (!translateMode || sensitiveEditor) return
         val snapshot = liveTranslationSource()
         if (snapshot == null) {
             liveTranslateJob?.cancel()
@@ -702,6 +728,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 只读光标前有限字符并截到最近一个换行，避免每次停顿都去翻译整篇文档。
      */
     private fun liveTranslationSource(): LiveSource? {
+        if (sensitiveEditor) return null
         val connection = currentInputConnection ?: return null
         val before = runCatching { connection.getTextBeforeCursor(LIVE_TRANSLATE_READ_CHARS, 0) }
             .getOrNull()?.toString().orEmpty()
@@ -780,6 +807,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private var rimePrepareStarted = false
 
+    /** 编辑器代际：切输入框/结束输入即递增，异步上屏前校验防串到别的编辑器 */
+    @Volatile
+    private var editorGeneration = 0L
+
     /** 换行自定义词的匹配表：Rime 的 custom_phrase 放不下，由 Board 候选层直接上屏 */
     @Volatile
     private var multilineCustomWords: com.board.ime.dictionary.CustomWordIndex? = null
@@ -827,11 +858,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 当前该用哪一套键盘尺寸参数（竖屏 / 横屏 / 悬浮各一套） */
     private fun currentKeyboardScope(): KeyboardScope {
-        val floating = when (preferences.layoutMode) {
-            LayoutMode.AUTO -> KeyboardLayoutCalculator.prefersFloatingLayout(this)
-            LayoutMode.FILL_WIDTH -> false
-            LayoutMode.FLOATING -> true
-        }
+        // 键盘布局固定自动：竖屏铺满，横屏 / 大屏悬浮
+        val floating = KeyboardLayoutCalculator.prefersFloatingLayout(this)
         return when {
             floating -> KeyboardScope.FLOATING
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ->
@@ -855,6 +883,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         KeyboardSoundManager.init(this)
         KeyboardSoundManager.configure(preferences.soundEnabled, preferences.soundVolume)
         KeyboardSoundManager.setStyle(KeyboardSoundManager.SoundStyle.fromName(preferences.soundStyle))
+        binding?.keyboardView?.longPressDelayMs = preferences.voiceLongPressDelayMs.toLong()
         // P3：本地中英释义表（纯本地 assets 小文件，同步读一次；loadOnce 幂等，
         // 读取失败也只按“无释义”处理，不影响输入、不联网、不访问数据库）。
         ChineseEnglishLexiconLoader.loadOnce(this)
@@ -919,6 +948,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             candidateGridPanel = binding.candidateGridPanel,
         )
         panel.onCandidateSelected = { index -> controller.pickCandidate(index) }
+        panel.onSegmentTap = { controller.onSegmentTap(it) }
+        panel.onSegmentMergeToggle = { controller.onSegmentMergeToggle(it) }
+        panel.onExpandedBackspace = { controller.expandedBackspace() }
+        panel.onClearComposition = { controller.clearExpandedComposition() }
         panel.onComposingClicked = { controller.commitCompositionAsIs() }
         panel.onMoreAction = { action -> onMoreAction(action) }
         panel.onToolboxSymbols = { controller.showSymbols() }
@@ -983,7 +1016,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         panel.onToolbarFull = {
             Toast.makeText(this, "工具栏已满（最多 6 个）", Toast.LENGTH_SHORT).show()
         }
-        // 两个 key 都为 null = 从未自定义 → 默认布局；v1.1 升级不重置
+        // 一次性迁移：默认工具栏外面只留剪贴板，其余进工具箱
+        if (!preferences.toolbarDefaultV2) {
+            preferences.toolbarDefaultV2 = true
+            preferences.toolbarTools = com.board.ime.ui.panel.ToolLayout.DEFAULT.encodeToolbar()
+            preferences.moreTools = com.board.ime.ui.panel.ToolLayout.DEFAULT.encodeMore()
+        }
         panel.toolLayout = com.board.ime.ui.panel.ToolLayout.parse(
             preferences.toolbarTools,
             preferences.moreTools,
@@ -1002,8 +1040,17 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        if (!restarting) editorGeneration++
         // 新的一次输入一定不是「收起键盘」造成的中断，清掉标记，避免残留
         hidingForCollapse = false
+        sensitiveEditor = isSensitiveEditor(info)
+        if (!restarting || sensitiveEditor) {
+            // 新输入（或敏感框）：译模式不跨输入框保留，防自动读取/发送
+            translateMode = false
+            liveTranslateJob?.cancel()
+            lastLiveSource = null
+            injectLiveTranslation(null)
+        }
         controller.onStartInput(currentInputConnection, info, keepLayer = restarting)
         panelController?.resetToIdle()
         stopClipboardObservation()
@@ -1019,6 +1066,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         // 这样键盘再出来时还能接着刚才的输入（不清空 composing）。
         val collapseOnly = hidingForCollapse
         hidingForCollapse = false
+        if (!collapseOnly) editorGeneration++
         Log.d(TAG, "onFinishInputView finishing=$finishingInput collapse=$collapseOnly")
         // 键盘收起 / 结束输入时，若语音正在录音，立即取消并释放录音资源（不提交）
         voiceSession?.pressCancel()
@@ -1274,9 +1322,19 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             controller.commitCompositionAsIs()
         }
         // 完整内容可能在几十 MB 的文件里：后台读，读完回主线程上屏
+        val generation = editorGeneration
+        val editorInfo = currentInputEditorInfo
         serviceScope.launch {
             val content = clipboardRepository?.loadContent(item.id)
             mainHandler.post {
+                // 读内容期间切了 App/输入框：绝不把内容上屏到错误编辑器
+                if (generation != editorGeneration ||
+                    currentInputEditorInfo?.packageName != editorInfo?.packageName ||
+                    currentInputEditorInfo?.fieldId != editorInfo?.fieldId ||
+                    currentInputConnection == null
+                ) {
+                    return@post
+                }
                 if (content.isNullOrEmpty()) {
                     Toast.makeText(
                         this@BoardInputMethodService,
@@ -1421,10 +1479,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         val clip = runCatching { manager.primaryClip }.getOrNull() ?: return
         if (clip.itemCount == 0) return
 
+        val systemSensitive = Build.VERSION.SDK_INT >= 33 &&
+            clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
         // Phase 1-E：图片**优先按 MIME 判定**，绝不把图片 URI 当普通文本处理
         val imageUri = clipImageUri(clip)
         if (imageUri != null) {
-            captureClipboardImage(imageUri, pushToCloud)
+            captureClipboardImage(imageUri, pushToCloud && !systemSensitive)
             return
         }
 
@@ -1435,7 +1495,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             .orEmpty()
         if (text.isBlank()) return
         serviceScope.launch {
-            val result = clipboardRepository?.capture(text, enqueuePush = pushToCloud)
+            val result = clipboardRepository?.capture(
+                text,
+                enqueuePush = pushToCloud,
+                forceLocalOnly = systemSensitive,
+            )
             if (result == ClipboardCaptureResult.SKIPPED_SENSITIVE) {
                 mainHandler.post {
                     Toast.makeText(
@@ -1830,6 +1894,14 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             EngineKind.BASIC -> BasicEngine(letterMode)
         }
         rimeEngine = newEngine as? RimeEngine
+        // 开发者模式：候选调试快照落盘，设置→日志详情可看（只记当前组词候选）
+        rimeEngine?.onCandidateDebug = { snapshot ->
+            if (preferences.developerMode) {
+                runCatching {
+                    java.io.File(filesDir, CANDIDATE_DEBUG_FILE).writeText(snapshot)
+                }
+            }
+        }
         controller.onStateChanged = null
         engine = newEngine
         controller = InputController(newEngine, letterMode, preferences.keyboardKind).also {
@@ -1880,11 +1952,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                     )
                 }
             }
-            // 学习词淡出：30 天没选的候选靠后；每次上屏记一次使用时间
-            it.staleWord = { word -> learnedDecay.isDemoted(word) }
+            // 学习词使用时间：每次上屏记一次，供 60 天清理扫描
             it.onWordCommitted = { text -> if (isLearnedWordText(text)) learnedDecay.record(text) }
             // 联想词：内置搭配种子（assets）+ 本地个人词频（filesDir 的 TSV），全程离线
             it.associationEnabled = { preferences.associationEnabled }
+            it.segmentSelectionSupported = {
+                preferences.shuangpin == com.board.ime.engine.rime.ShuangpinScheme.OFF
+            }
             it.associationStore = AssociationStore(
                 java.io.File(filesDir, "association_personal.tsv"),
                 AssociationStore.parseSeeds(
@@ -1948,6 +2022,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             appliedRimeOptions = dictionaryRepository.currentSchemaOptions()
             val deployed = installed && RimeRuntime.deploy(fullCheck = RimeRuntime.dataWasReinstalled)
             val opened = deployed && RimeRuntime.openSession(schemaFor(preferences.keyboardKind))
+            if (!opened) {
+                // 初始化失败不锁死：下次打开键盘可重试
+                rimePrepareStarted = false
+            }
             mainHandler.post {
                 if (opened) {
                     Log.i(
@@ -1959,6 +2037,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 }
                 refreshInputView()
             }
+        }.invokeOnCompletion { cause ->
+            if (cause != null) rimePrepareStarted = false
         }
     }
 
@@ -2029,6 +2109,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             mode = controller.mode,
             composing = controller.composing,
             statusText = rimeStatusText(),
+            segmentChips = controller.segmentChips,
         )
     }
 
@@ -2122,12 +2203,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private fun applyLayoutMetrics(theme: KeyboardTheme, scope: KeyboardScope) {
         val binding = binding ?: return
         val floating = scope == KeyboardScope.FLOATING ||
-            (scope == KeyboardScope.LANDSCAPE && preferences.layoutMode == LayoutMode.AUTO)
+            scope == KeyboardScope.LANDSCAPE
         val config = KeyboardLayoutCalculator.configFor(
             context = this,
             floating = floating,
             geometry = settingsRepository.geometry(scope),
-            keyboardLift = preferences.keyboardLiftEnabled,
+            keyboardLift = true,
         )
         val display = resources.displayMetrics
 
@@ -2385,8 +2466,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     /**
      * 学习词淡出：每天最多扫一次。
      *
-     * 30 天没用的词已经在候选栏里排到后面（[InputController.staleWord]）；
-     * 60 天没用的词在这里从 librime 用户词典删除（负数 = 墓碑），学习加成随之消失。
+     * 60 天没用的词从 librime 用户词典删除（负数 = 墓碑），学习加成随之消失；
+     * 候选排序不再做 Board 层二次降级，衰减交给 librime 动态权重。
      * 词库本身的词还在，重新选一次会重新学习。Rime 没就绪时这次不扫，下次输入框再试。
      */
     private fun sweepLearnedDecay() {
@@ -2453,6 +2534,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     companion object {
         const val TAG = "BoardIME"
         const val CLIPBOARD_LIMIT = 60
+        /** 开发者模式候选调试快照文件名（filesDir 下，日志详情页读取） */
+        const val CANDIDATE_DEBUG_FILE = "candidate_debug.txt"
         /** 写系统剪贴板时的标签（只在系统的剪贴板浮层里显示） */
         const val CLIPBOARD_LABEL = "Board"
 

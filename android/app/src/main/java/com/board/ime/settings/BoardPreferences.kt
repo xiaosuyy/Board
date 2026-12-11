@@ -7,7 +7,6 @@ import com.board.ime.engine.rime.RimeFuzzyGroup
 import com.board.ime.engine.rime.ShuangpinScheme
 import com.board.ime.sync.SyncContent
 import com.board.ime.sync.SyncContentGate
-import com.board.ime.update.UpdateDownloadSource
 
 /**
  * 键盘设置。
@@ -37,7 +36,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
         get() {
             val saved = prefs.getString(KEY_MODE, null)
             if (saved != null) return InputMode.fromName(saved)
-            return if (isUpgradeInstall()) InputMode.ENGLISH else DEFAULT_MODE_FRESH_INSTALL
+            // 首次读取即落盘默认值：之后升级/重装判定变化也不会悄悄切语言
+            val initial = if (isUpgradeInstall()) InputMode.ENGLISH else DEFAULT_MODE_FRESH_INSTALL
+            prefs.edit().putString(KEY_MODE, initial.name).apply()
+            return initial
         }
         set(value) = prefs.edit().putString(KEY_MODE, value.name).apply()
 
@@ -83,28 +85,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
         get() = prefs.getBoolean(KEY_VIBRATE, true)
         set(value) = prefs.edit().putBoolean(KEY_VIBRATE, value).apply()
 
-    /**
-     * 键盘抬升：键盘整体上抬，加大**底部留白**。
-     *
-     * - 开启（默认）：底部留白用 `kb_keyboard_padding_bottom`
-     *   （30.67dp；1080×1920 @480dpi 实测 = 92px，与微信输入法一致）；
-     * - 关闭：底部留白回到与顶部留白相同（8dp = 24px），即「没抬升」的原样。
-     *
-     * 只影响底部留白，不动键高 / 顶部留白 / 行距。
-     */
-    var keyboardLiftEnabled: Boolean
-        get() = prefs.getBoolean(KEY_KEYBOARD_LIFT, true)
-        set(value) = prefs.edit().putBoolean(KEY_KEYBOARD_LIFT, value).apply()
-
     /** 中文引擎：Rime 或占位引擎 */
     var engineKind: EngineKind
         get() = EngineKind.fromName(prefs.getString(KEY_ENGINE, null))
         set(value) = prefs.edit().putString(KEY_ENGINE, value.name).apply()
-
-    /** 键盘布局：自动 / 铺满 / 悬浮 */
-    var layoutMode: LayoutMode
-        get() = LayoutMode.fromName(prefs.getString(KEY_LAYOUT, null))
-        set(value) = prefs.edit().putString(KEY_LAYOUT, value.name).apply()
 
     /** 候选词字号 */
     var candidateTextSize: CandidateTextSize
@@ -179,14 +163,26 @@ class BoardPreferences(context: Context) : SyncContentGate {
         set(value) = prefs.edit().putString(KEY_SHUANGPIN, value.name).apply()
 
     /**
-     * 模糊音 / 简拼 / 纠错分组（12 组单独开关）。
+     * 模糊音总开关：开 = 12 组全开（含简拼 / 拼写容错 / 按键容错），
+     * 关 = 全部关闭。默认开。
      *
-     * 存的是 [RimeFuzzyGroup.key] 集合；从未设置过时返回内置默认（与随包方案一致）。
+     * 旧版是 12 组单独开关（[KEY_RIME_FUZZY_GROUPS] 存 key 集合）：
+     * 首次读取时按旧设置迁移——旧版开过任意一组视为开，全关视为关，
+     * 从未设置过视为开。
      */
-    var rimeFuzzyGroups: Set<String>
-        get() = prefs.getStringSet(KEY_RIME_FUZZY_GROUPS, null)?.toSet()
-            ?: RimeFuzzyGroup.defaults()
-        set(value) = prefs.edit().putStringSet(KEY_RIME_FUZZY_GROUPS, value.toSet()).apply()
+    var fuzzyEnabled: Boolean
+        get() {
+            if (prefs.contains(KEY_FUZZY_ENABLED)) {
+                return prefs.getBoolean(KEY_FUZZY_ENABLED, true)
+            }
+            val legacy = prefs.getStringSet(KEY_RIME_FUZZY_GROUPS, null)
+            return legacy == null || legacy.isNotEmpty()
+        }
+        set(value) = prefs.edit().putBoolean(KEY_FUZZY_ENABLED, value).apply()
+
+    /** 当前生效的拼写运算分组（由 [fuzzyEnabled] 总开关决定） */
+    val rimeFuzzyGroups: Set<String>
+        get() = if (fuzzyEnabled) RimeFuzzyGroup.all() else emptySet()
 
     /** 敏感剪贴板内容（验证码 / 密码）是否不写入历史 */
     var skipSensitiveClipboard: Boolean
@@ -205,10 +201,23 @@ class BoardPreferences(context: Context) : SyncContentGate {
     /**
      * 长按空格触发语音输入的时长（毫秒）。默认 400ms。
      * 只存一个整数；绝不涉及语音内容或识别文本。
+     *
+     * 读写都规范化到 [VoiceLongPressDelay] 的档位（350 / 400 / 450 / 500）：
+     * 设置页显示值、落盘值、输入法读到的值三者永远一致；
+     * 旧版本存的零碎值（如 373）首次读取时就地改写成最近档位。
      */
     var voiceLongPressDelayMs: Int
-        get() = prefs.getInt(KEY_VOICE_LONG_PRESS_MS, 400)
-        set(value) = prefs.edit().putInt(KEY_VOICE_LONG_PRESS_MS, value).apply()
+        get() {
+            val raw = prefs.getInt(KEY_VOICE_LONG_PRESS_MS, VoiceLongPressDelay.DEFAULT_MS)
+            val canonical = VoiceLongPressDelay.canonical(raw)
+            if (canonical != raw) {
+                prefs.edit().putInt(KEY_VOICE_LONG_PRESS_MS, canonical).apply()
+            }
+            return canonical
+        }
+        set(value) = prefs.edit()
+            .putInt(KEY_VOICE_LONG_PRESS_MS, VoiceLongPressDelay.canonical(value))
+            .apply()
 
     /**
      * 翻译语言选择（只记住选过哪个语言）。
@@ -229,11 +238,6 @@ class BoardPreferences(context: Context) : SyncContentGate {
         get() = prefs.getBoolean(KEY_DEVELOPER, false)
         set(value) = prefs.edit().putBoolean(KEY_DEVELOPER, value).apply()
 
-    /** 更新包下载通道：GitHub 直连 / gh-proxy 加速（只影响下载地址，检查更新始终直连） */
-    var updateDownloadSource: UpdateDownloadSource
-        get() = UpdateDownloadSource.fromStorage(prefs.getString(KEY_UPDATE_SOURCE, null))
-        set(value) = prefs.edit().putString(KEY_UPDATE_SOURCE, value.storageValue).apply()
-
     /**
      * 工具栏 / 更多 的工具布局（逗号分隔的 storageKey）。
      *
@@ -247,6 +251,11 @@ class BoardPreferences(context: Context) : SyncContentGate {
     var moreTools: String?
         get() = prefs.getString(KEY_MORE_TOOLS, null)
         set(value) = prefs.edit().putString(KEY_MORE_TOOLS, value).apply()
+
+    /** 工具栏默认布局迁移（外面只留剪贴板）是否已执行 */
+    var toolbarDefaultV2: Boolean
+        get() = prefs.getBoolean(KEY_TOOLBAR_DEFAULT_V2, false)
+        set(value) = prefs.edit().putBoolean(KEY_TOOLBAR_DEFAULT_V2, value).apply()
 
     /**
      * 表情面板的最近使用（只存 emoji 字符本身）。
@@ -349,9 +358,7 @@ class BoardPreferences(context: Context) : SyncContentGate {
         const val KEY_SOUND_STYLE = "sound_style"
         const val KEY_VIBRATE = "vibrate_enabled"
         const val KEY_ENGINE = "engine_kind"
-        const val KEY_LAYOUT = "layout_mode"
         /** 键盘抬升（底部留白 92px / 24px） */
-        const val KEY_KEYBOARD_LIFT = "keyboard_lift_enabled"
         const val KEY_CANDIDATE_SIZE = "candidate_text_size"
         /** 候选栏英文释义开关（默认关闭） */
         const val KEY_CANDIDATE_ENGLISH_GLOSS = "candidate_english_gloss_enabled"
@@ -368,6 +375,7 @@ class BoardPreferences(context: Context) : SyncContentGate {
         const val KEY_TRADITIONAL_OUTPUT = "traditional_output"
         const val KEY_SHUANGPIN = "shuangpin_scheme"
         const val KEY_RIME_FUZZY_GROUPS = "rime_fuzzy_groups"
+        const val KEY_FUZZY_ENABLED = "fuzzy_enabled"
         const val KEY_SKIP_SENSITIVE = "skip_sensitive_clipboard"
         const val KEY_VOICE_PRIVACY_ACK = "voice_privacy_acknowledged"
         const val KEY_VOICE_LONG_PRESS_MS = "voice_long_press_ms"
@@ -377,6 +385,7 @@ class BoardPreferences(context: Context) : SyncContentGate {
         const val KEY_UPDATE_SOURCE = "update_download_source"
         const val KEY_TOOLBAR_TOOLS = "toolbar_tools"
         const val KEY_MORE_TOOLS = "more_tools"
+        const val KEY_TOOLBAR_DEFAULT_V2 = "toolbar_default_v2"
         const val KEY_RECENT_EMOJIS = "recent_emojis"
         const val KEY_RECENT_SYMBOLS = "recent_symbols"
         const val EMOJI_SEPARATOR = '\u001F'
@@ -385,5 +394,19 @@ class BoardPreferences(context: Context) : SyncContentGate {
 
         /** Cloud Library 本机隐藏（只存 hash；不存正文/路径/URL） */
         const val KEY_HIDDEN_LIBRARY = "hidden_library_hashes"
+    }
+}
+
+/** 长按触发语音时长的唯一档位定义（设置页滑块与落盘规范化共用）。 */
+object VoiceLongPressDelay {
+    const val MIN_MS = 350
+    const val MAX_MS = 500
+    const val STEP_MS = 50
+    const val DEFAULT_MS = 400
+
+    /** 夹到 [MIN_MS, MAX_MS] 并吸附到最近的 [STEP_MS] 档位。 */
+    fun canonical(ms: Int): Int {
+        val clamped = ms.coerceIn(MIN_MS, MAX_MS)
+        return MIN_MS + ((clamped - MIN_MS + STEP_MS / 2) / STEP_MS) * STEP_MS
     }
 }

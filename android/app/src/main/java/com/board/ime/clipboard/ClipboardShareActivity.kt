@@ -31,8 +31,12 @@ class ClipboardShareActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val outcome = withContext(Dispatchers.IO) { runCatching { receive(intent) } }
             // 分享进来的内容等同于「复制了新内容」→ 走剪贴板自动同步通道
-            if (outcome.getOrNull() == ClipboardCaptureResult.INSERTED ||
-                outcome.getOrNull() == ClipboardCaptureResult.UPDATED
+            // autoSync=OFF 时只本地保存，绝不触发同步
+            val autoSync = runCatching {
+                com.board.ime.sync.SyncEngineHolder.get(this@ClipboardShareActivity).loadConfig().autoSync
+            }.getOrDefault(false)
+            if (autoSync && (outcome.getOrNull() == ClipboardCaptureResult.INSERTED ||
+                outcome.getOrNull() == ClipboardCaptureResult.UPDATED)
             ) {
                 runCatching {
                     com.board.ime.sync.SyncEngineHolder.get(this@ClipboardShareActivity).requestClipboardSync()
@@ -84,21 +88,25 @@ class ClipboardShareActivity : AppCompatActivity() {
             return ClipboardCaptureResult.SKIPPED_EMPTY
         }
 
+        val autoSync = runCatching {
+            com.board.ime.sync.SyncEngineHolder.get(this@ClipboardShareActivity).loadConfig().autoSync
+        }.getOrDefault(false)
+
         // 1) 优先：content:// URI（大文本不必经过 Intent 字符串）
         val uri = intent.parcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: intent.data
         if (uri != null && uri.scheme?.startsWith("content") == true) {
             val text = readUri(uri)
             if (!text.isNullOrEmpty()) {
                 Log.i(TAG, "分享导入（URI）：${text.length} 字")
-                return repository.importText(text)
+                return repository.importText(text, enqueuePush = autoSync)
             }
         }
 
         // 2) 退回：EXTRA_TEXT（对方只给了字符串）
-        val extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        val extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.take(MAX_SHARE_CHARS)?.toString()
         if (!extra.isNullOrBlank()) {
             Log.i(TAG, "分享导入（EXTRA_TEXT）：${extra.length} 字")
-            return repository.importText(extra)
+            return repository.importText(extra, enqueuePush = autoSync)
         }
         return ClipboardCaptureResult.SKIPPED_EMPTY
     }
@@ -122,7 +130,20 @@ class ClipboardShareActivity : AppCompatActivity() {
     }
 
     private fun readUri(uri: Uri): String? = runCatching {
-        contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
+        contentResolver.openInputStream(uri)?.use { input ->
+            // 有界读：最多 MAX_SHARE_BYTES，防超大流 OOM
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_SHARE_BYTES) return@use null
+                out.write(buffer, 0, read)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
     }.onFailure { Log.w(TAG, "读取分享内容失败：${it.message}") }.getOrNull()
 
     /** 兼容 Android 13+ 的类型化 getParcelableExtra */
@@ -138,6 +159,10 @@ class ClipboardShareActivity : AppCompatActivity() {
 
     private companion object {
         const val TAG = "BoardClipboardShare"
+
+        /** 分享文本上限：16 MiB / 16M 字符 */
+        const val MAX_SHARE_BYTES = 16 * 1024 * 1024
+        const val MAX_SHARE_CHARS = 16 * 1024 * 1024
 
         /** 对方没给 MIME 时的兜底扩展名 */
         val IMAGE_EXTENSIONS = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")

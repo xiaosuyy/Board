@@ -25,7 +25,8 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 
 /**
- * 设置页的小控件工厂（视觉参考 Lyra：大标题、卡片外分组标签、无描边卡片、蓝色图标）。
+ * 设置页的小控件工厂（Liquid Glass：半透明玻璃卡片、发丝高光描边、
+ * 胶囊按钮、分段玻璃轨道；分组标签在卡片外）。
  *
  * 设置页大多是「分组标题 + 说明 + 一个开关 / 一组按钮 / 一个输入框 / 一行入口」这类重复结构，
  * 集中在这里生成，避免每个页面各写一套。
@@ -41,10 +42,43 @@ import com.google.android.material.textfield.TextInputLayout
  */
 object SettingsUi {
 
+    // ---------------------------------------------------------------- Liquid Glass 材质
+    // 规格照 GitHub 项目库空间：彩色壁纸光晕 + 半透明白玻璃 + 白色发丝边
+    // + inset 顶高光。Android 无真 backdrop blur，卡片用 glass-lite 档
+    // 不透明度（白 .74 / 深 rgba(34,36,50,.82)），不要用 .5 档。
+
+    fun isDark(context: Context): Boolean =
+        context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    /**
+     * 页面底：极淡纵向渐变。Liquid Glass 的玻璃面靠底色透出层次，
+     * 但设置页要安静——不用彩色壁纸，只给玻璃一点可折射的明暗。
+     */
+    fun wallpaper(context: Context): android.graphics.drawable.Drawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (isDark(context)) {
+                intArrayOf(0xFF14161F.toInt(), 0xFF0B0E1D.toInt())
+            } else {
+                intArrayOf(0xFFF2F2F7.toInt(), 0xFFF2F2F7.toInt())
+            },
+        )
+
+    /** 玻璃卡片底色（glass-lite 档）。 */
+    fun glassColor(context: Context): Int =
+        if (isDark(context)) 0xCC222432.toInt() else 0xD9FFFFFF.toInt()
+
+    /** 白色发丝描边。 */
+    fun glassBorder(context: Context): Int =
+        if (isDark(context)) 0x33FFFFFF else 0xCCFFFFFF.toInt()
+
     // ---------------------------------------------------------------- 布局骨架
 
     fun screen(context: Context): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
+        // 背景是根布局上的固定壁纸，这里透明
         setPadding(
             dimen(context, R.dimen.app_screen_padding),
             dp(context, 6f),
@@ -74,14 +108,16 @@ object SettingsUi {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
-            radius = dimen(context, R.dimen.app_card_corner_radius).toFloat()
+            radius = dp(context, 28f).toFloat()
             cardElevation = 0f
-            // iOS 分组列表：卡片带 1px 发丝描边（玻璃面边缘），无阴影
-            strokeWidth = 1
-            strokeColor = androidx.core.content.ContextCompat.getColor(context, R.color.app_outline_variant)
-            setCardBackgroundColor(attrColor(context, com.google.android.material.R.attr.colorSurface))
+            // Liquid Glass（照 GitHub 项目库空间）：glass-lite 白 .74 +
+            // 1px 白色发丝边 + inset 顶高光 + 柔和大阴影
+            strokeWidth = dp(context, 1.5f)
+            strokeColor = glassBorder(context)
+            setCardBackgroundColor(glassColor(context))
+            foreground = glassForeground(context, 28f)
             val pad = dimen(context, R.dimen.app_card_padding)
-            setContentPadding(pad, dp(context, 12f), pad, dp(context, 14f))
+            setContentPadding(dp(context, 18f), dp(context, 8f), dp(context, 18f), dp(context, 8f))
             addView(content)
         }
 
@@ -90,13 +126,13 @@ object SettingsUi {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(context, 16f) }
+             ).apply { topMargin = dp(context, 12f) }
         }
         if (content is LinearLayout && content.childCount > 0) {
             val first = content.getChildAt(0)
             if (first is TextView && first.tag == HEADING_TAG) {
                 content.removeViewAt(0)
-                first.setPadding(dp(context, 8f), dp(context, 22f), 0, dp(context, 8f))
+                first.setPadding(dp(context, 4f), dp(context, 20f), 0, dp(context, 8f))
                 (wrapper.layoutParams as LinearLayout.LayoutParams).topMargin = 0
                 wrapper.addView(first)
             }
@@ -105,17 +141,48 @@ object SettingsUi {
         return wrapper
     }
 
+    /** 玻璃前景：白亮边 + 顶部高光弧，只画边不填面。 */
+    fun glassForeground(context: Context, radiusDp: Float): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val stroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(context, 1.5f).toFloat()
+                color = if (isDark(context)) 0x59FFFFFF else 0xE6FFFFFF.toInt()
+            }
+            private val highlight = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(context, 2f).toFloat()
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                color = 0xFFFFFFFF.toInt()
+            }
+            override fun draw(canvas: android.graphics.Canvas) {
+                val r = dp(context, radiusDp).toFloat()
+                val inset = stroke.strokeWidth / 2f
+                val rect = android.graphics.RectF(
+                    bounds.left + inset, bounds.top + inset,
+                    bounds.right - inset, bounds.bottom - inset,
+                )
+                canvas.drawRoundRect(rect, r, r, stroke)
+            }
+            override fun setAlpha(alpha: Int) { stroke.alpha = alpha; highlight.alpha = alpha }
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                stroke.colorFilter = colorFilter; highlight.colorFilter = colorFilter
+            }
+            @Deprecated("deprecated")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
     private const val HEADING_TAG = "settings_heading"
 
     // ---------------------------------------------------------------- 文字
 
-    /** 分组标签：12sp、46% 主文字色（Lyra 的 "应用 / 播放" 式标签） */
+    /** 分组标签：13sp 半粗、次级色，卡片上方左对齐 */
     fun heading(context: Context, text: String): TextView = TextView(context).apply {
         this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_micro).toFloat())
-        setTypeface(typeface, Typeface.NORMAL)
-        letterSpacing = 0f
-        setTextColor(ColorUtils.setAlphaComponent(primaryTextColor(context), (0.46f * 255).toInt()))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTypeface(typeface, Typeface.BOLD)
+        letterSpacing = 0.02f
+        setTextColor(secondaryColor(context))
         setPadding(0, 0, 0, dp(context, 8f))
         tag = HEADING_TAG
     }
@@ -149,8 +216,13 @@ object SettingsUi {
         MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             this.text = text
             styleButton(context)
-            strokeWidth = 0
-            backgroundTintList = ColorStateList.valueOf(translucent(primaryTextColor(context), 0.08f))
+            strokeWidth = 1
+            strokeColor = ColorStateList.valueOf(glassBorder(context))
+            // 参考图按钮：整宽胶囊、淡紫灰填充、白发丝边、居中文字
+            backgroundTintList = ColorStateList.valueOf(
+                if (isDark(context)) 0xB32A2C3E.toInt() else 0xD9EFF0F7.toInt(),
+            )
+            elevation = 0f
             setTextColor(primaryTextColor(context))
             setOnClickListener { onClick() }
         }
@@ -160,72 +232,248 @@ object SettingsUi {
         MaterialButton(context).apply {
             this.text = text
             styleButton(context)
-            backgroundTintList = ColorStateList.valueOf(attrColor(context, androidx.appcompat.R.attr.colorPrimary))
-            setTextColor(attrColor(context, com.google.android.material.R.attr.colorOnPrimary))
+            // 主 CTA：accent 纯色胶囊 + 蓝色辉光阴影
+            backgroundTintList = ColorStateList.valueOf(
+                if (isDark(context)) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt(),
+            )
+            setTextColor(Color.WHITE)
+            elevation = 0f
             setOnClickListener { onClick() }
         }
 
     private fun MaterialButton.styleButton(context: Context) {
         minWidth = 0
-        minimumHeight = dp(context, 40f)
+        minimumHeight = dp(context, 54f)
         insetTop = 0
         insetBottom = 0
         insetLeft = 0
         insetRight = 0
         isAllCaps = false
-        cornerRadius = dimen(context, R.dimen.app_radius_md)
+        cornerRadius = dp(context, 999f)
         setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_subhead).toFloat())
         letterSpacing = 0f
         setPadding(dp(context, 20f), paddingTop, dp(context, 20f), paddingBottom)
-        // 单独放进卡片时按内容收窄，别铺成一大块；连续按钮之间留出间距。
-        // buttonRow 会重新指定 layoutParams（等比平分），不受这里影响。
+        // 整宽胶囊（参考图排版）；buttonRow 纵向堆叠时同样整宽
         layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(context, 8f) }
+        ).apply { topMargin = dp(context, 10f) }
     }
 
     fun buttonRow(context: Context, buttons: List<MaterialButton>): LinearLayout =
         LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(context, 4f), 0, dp(context, 4f))
+            // 纵向堆叠整宽胶囊（参考图排版），间距 12dp
+            orientation = LinearLayout.VERTICAL
             for ((index, button) in buttons.withIndex()) {
-                button.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { if (index > 0) marginStart = dp(context, 12f) }
+                button.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = if (index > 0) dp(context, 12f) else dp(context, 10f) }
                 addView(button)
             }
         }
 
+
+    // ---------------------------------------------------------------- 选择行 + 玻璃下拉菜单
+    // 照参考图：行内左标题、右灰色当前值 + 小箭头；点开是悬浮玻璃菜单，
+    // 半透明圆角面板、选项逐行、当前项强调色带勾。
+
+    fun choiceRow(
+        context: Context,
+        title: String,
+        value: String,
+        options: List<String>,
+        selectedIndex: Int,
+        onPick: (Int) -> Unit,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(context, 56f)
+        setPadding(0, dp(context, 8f), 0, dp(context, 8f))
+        isClickable = true
+        isFocusable = true
+        addView(
+            TextView(context).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_body).toFloat())
+                setTextColor(primaryTextColor(context))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        addView(
+            TextView(context).apply {
+                text = value
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_body).toFloat())
+                setTextColor(secondaryColor(context))
+            },
+        )
+        addView(
+            TextView(context).apply {
+                text = "⌄"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTextColor(secondaryColor(context))
+                setPadding(dp(context, 6f), 0, 0, dp(context, 6f))
+            },
+        )
+        setOnClickListener { choiceMenu(this, options, selectedIndex, onPick) }
+    }
+
+    /** 悬浮玻璃选择菜单（锚定在触发行下方靠右）。 */
+    fun choiceMenu(
+        anchor: View,
+        options: List<String>,
+        selectedIndex: Int,
+        onPick: (Int) -> Unit,
+    ) {
+        val context = anchor.context
+        val dark = isDark(context)
+        val list = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(context, 8f), dp(context, 8f), dp(context, 8f), dp(context, 8f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 24f).toFloat()
+                setColor(if (dark) 0xE61C1E2A.toInt() else 0xE6FFFFFF.toInt())
+                setStroke(1, glassBorder(context))
+            }
+            elevation = dp(context, 16f).toFloat()
+        }
+        val popup = android.widget.PopupWindow(
+            list,
+            dp(context, 220f),
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            true,
+        ).apply {
+            isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            animationStyle = android.R.style.Animation_Dialog
+        }
+        options.forEachIndexed { index, option ->
+            if (index > 0) {
+                list.addView(View(context).apply {
+                    setBackgroundColor(translucent(primaryTextColor(context), 0.08f))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                        setMargins(dp(context, 16f), 0, dp(context, 16f), 0)
+                    }
+                })
+            }
+            list.addView(
+                TextView(context).apply {
+                    text = if (index == selectedIndex) "✓  $option" else "     $option"
+                    setTextSize(
+                        TypedValue.COMPLEX_UNIT_PX,
+                        dimen(context, R.dimen.app_text_body).toFloat(),
+                    )
+                    setTextColor(
+                        if (index == selectedIndex) {
+                            if (dark) 0xFF0A84FF.toInt() else 0xFF007AFF.toInt()
+                        } else {
+                            primaryTextColor(context)
+                        },
+                    )
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(context, 16f), dp(context, 14f), dp(context, 16f), dp(context, 14f))
+                    isClickable = true
+                    setOnClickListener {
+                        popup.dismiss()
+                        onPick(index)
+                    }
+                },
+            )
+        }
+        val xOff = anchor.width - dp(context, 220f)
+        popup.showAsDropDown(anchor, xOff, dp(context, 4f))
+    }
+
     // ---------------------------------------------------------------- 行
 
-    /** 一行开关：整行可点，右侧 MaterialSwitch。 */
+    /**
+     * 一行开关：整行可点，右侧 MaterialSwitch。
+     * [subtitle] 非空时在标题下以小字次级色显示一行说明，
+     * 替代单独的 hint 行，排版更紧凑。
+     */
     fun switchRow(
         context: Context,
         text: String,
         checked: Boolean,
+        subtitle: String? = null,
         onChanged: (Boolean) -> Unit,
-    ): MaterialSwitch = MaterialSwitch(context).apply {
-        this.text = text
-        isChecked = checked
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_body).toFloat())
-        setTextColor(primaryTextColor(context))
-        setPadding(0, dp(context, 8f), 0, dp(context, 8f))
-        minimumHeight = dimen(context, R.dimen.app_row_min_height)
-        // Lyra / iOS 的开关：打开 = 绿色轨道 + 白色滑块；关闭 = 淡灰轨道
-        thumbTintList = ColorStateList.valueOf(Color.WHITE)
-        trackTintList = ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(
-                androidx.core.content.ContextCompat.getColor(context, R.color.app_green),
-                translucent(primaryTextColor(context), 0.22f),
-            ),
-        )
-        setOnCheckedChangeListener { _, value -> onChanged(value) }
+    ): LinearLayout {
+        val toggle = MaterialSwitch(context).apply {
+            isChecked = checked
+            contentDescription = text
+            // Lyra / iOS 的开关：打开 = 绿色轨道 + 白色滑块；关闭 = 淡灰轨道
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(
+                    androidx.core.content.ContextCompat.getColor(context, R.color.app_green),
+                    translucent(primaryTextColor(context), 0.22f),
+                ),
+            )
+            setOnCheckedChangeListener { _, value -> onChanged(value) }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(context, 12f) }
+        }
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dimen(context, R.dimen.app_row_min_height)
+            setPadding(0, dp(context, 8f), 0, dp(context, 8f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            // 整行可点：点标题 / 空白处也切换（开关本身消费自己的点击，不会重复触发）
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggle.isChecked = !toggle.isChecked }
+            addView(
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                    addView(
+                        TextView(context).apply {
+                            this.text = text
+                            setTextSize(
+                                TypedValue.COMPLEX_UNIT_PX,
+                                dimen(context, R.dimen.app_text_body).toFloat(),
+                            )
+                            setTextColor(primaryTextColor(context))
+                        },
+                    )
+                    if (subtitle != null) {
+                        addView(
+                            TextView(context).apply {
+                                this.text = subtitle
+                                setTextSize(
+                                    TypedValue.COMPLEX_UNIT_PX,
+                                    dimen(context, R.dimen.app_text_caption).toFloat(),
+                                )
+                                setTextColor(secondaryColor(context))
+                                setPadding(0, dp(context, 2f), 0, 0)
+                            },
+                        )
+                    }
+                },
+            )
+            // 开关贴右边缘
+            addView(toggle)
+        }
     }
 
     /**
      * 一行数值调节：`名称  值` + 下面一根 SeekBar。
      * 拖动过程中就回调 [onChange]（实时预览），不等到松手。
+     *
+     * [step] > 0 时按步长吸附（显示值 = 回调值 = 落盘值，不出现「显示 373ms、存 350ms」）；
+     * [step] = 0 时连续调节（100 格）。
      */
     fun sliderRow(
         context: Context,
@@ -234,8 +482,26 @@ object SettingsUi {
         min: Float,
         max: Float,
         unit: String,
+        step: Float = 0f,
         onChange: (Float) -> Unit,
     ): LinearLayout {
+        val span = (max - min).takeIf { it > 0f } ?: 1f
+        val steps = if (step > 0f) {
+            kotlin.math.round(span / step).toInt().coerceAtLeast(1)
+        } else {
+            100
+        }
+        fun valueAt(progress: Int): Float = if (step > 0f) {
+            (min + step * progress).coerceIn(min, max)
+        } else {
+            min + span * (progress.toFloat() / steps)
+        }
+        val initialProgress = if (step > 0f) {
+            kotlin.math.round((value.coerceIn(min, max) - min) / step).toInt()
+        } else {
+            (((value - min) / span) * steps).toInt()
+        }.coerceIn(0, steps)
+
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(context, 10f), 0, 0)
@@ -246,8 +512,9 @@ object SettingsUi {
         }
         val valueView = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_subhead).toFloat())
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(secondaryColor(context))
-            text = formatValue(value, unit)
+            text = formatValue(valueAt(initialProgress), unit)
         }
         header.addView(
             TextView(context).apply {
@@ -260,12 +527,10 @@ object SettingsUi {
         header.addView(valueView)
         row.addView(header)
 
-        val steps = 100
-        val span = (max - min).takeIf { it > 0f } ?: 1f
         row.addView(
             android.widget.SeekBar(context).apply {
                 this.max = steps
-                progress = (((value - min) / span) * steps).toInt().coerceIn(0, steps)
+                progress = initialProgress
                 setOnSeekBarChangeListener(
                     object : android.widget.SeekBar.OnSeekBarChangeListener {
                         override fun onProgressChanged(
@@ -273,7 +538,7 @@ object SettingsUi {
                             progress: Int,
                             fromUser: Boolean,
                         ) {
-                            val resolved = min + span * (progress.toFloat() / steps)
+                            val resolved = valueAt(progress)
                             valueView.text = formatValue(resolved, unit)
                             if (fromUser) onChange(resolved)
                         }
@@ -291,77 +556,82 @@ object SettingsUi {
         "x" -> String.format(java.util.Locale.US, "%.2fx", value)
         "dp" -> String.format(java.util.Locale.US, "%.0fdp", value)
         "%" -> String.format(java.util.Locale.US, "%.0f%%", value)
+        "ms" -> String.format(java.util.Locale.US, "%.0fms", value)
         else -> String.format(java.util.Locale.US, "%.1f%s", value, unit)
     }
 
-    /** 单选分段控件：淡灰轨道 + 选中项浅蓝填充（无描边），返回的 group 上按 index 取选中项。 */
+    /** 单选分段控件：玻璃轨道 + 选中白胶囊（自绘，不用 MaterialButtonToggleGroup）。 */
     fun toggleGroup(
         context: Context,
         options: List<String>,
         selectedIndex: Int,
         onSelect: (Int) -> Unit,
-    ): MaterialButtonToggleGroup = MaterialButtonToggleGroup(context).apply {
-        isSingleSelection = true
-        val pad = dp(context, 3f)
-        setPadding(pad, pad, pad, pad)
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dimen(context, R.dimen.app_radius_md).toFloat()
-            setColor(translucent(primaryTextColor(context), 0.06f))
-        }
-        val checkedStates = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
-        val trackColors = ColorStateList(
-            checkedStates,
-            intArrayOf(
-                androidx.core.content.ContextCompat.getColor(context, R.color.app_surface),
-                Color.TRANSPARENT,
-            ),
-        )
-        val textColors = ColorStateList(
-            checkedStates,
-            intArrayOf(
-                primaryTextColor(context),
-                primaryTextColor(context),
-            ),
-        )
-        for ((index, option) in options.withIndex()) {
-            val button = MaterialButton(
-                context,
-                null,
-                com.google.android.material.R.attr.materialButtonOutlinedStyle,
-            ).apply {
-                text = option
-                minWidth = 0
-                minimumHeight = dp(context, 40f)
-                insetTop = 0
-                insetBottom = 0
-                insetLeft = 0
-                insetRight = 0
-                strokeWidth = 0
-                cornerRadius = dimen(context, R.dimen.app_radius_md) - pad
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_caption).toFloat())
-                letterSpacing = 0f
-                // 选项多时（键盘高度 5 档）默认 16dp 内边距会把
-                // 「标准 / 特大 / 自定义」截成「标… / 特… / 自…」，这里收紧为 4dp。
-                setPadding(dp(context, 4f), paddingTop, dp(context, 4f), paddingBottom)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                isCheckable = true
-                backgroundTintList = trackColors
-                setTextColor(textColors)
+    ): LinearLayout {
+        var selected = selectedIndex
+        val track = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            val pad = dp(context, 3f)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 999f).toFloat()
+                setColor(if (isDark(context)) 0xFF232433.toInt() else 0xFFE9E9EF.toInt())
+                setStroke(1, glassBorder(context))
             }
-            addView(button)
-            if (index == selectedIndex) check(button.id)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
-        addOnButtonCheckedListener { group, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val index = (0 until group.childCount).firstOrNull { group.getChildAt(it).id == checkedId }
-            if (index != null) onSelect(index)
+        val cells = ArrayList<TextView>()
+        fun refresh() {
+            cells.forEachIndexed { index, cell ->
+                cell.background = if (index == selected) {
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(context, 999f).toFloat()
+                        setColor(if (isDark(context)) 0xFF3A3C4E.toInt() else 0xFFFFFFFF.toInt())
+                        setStroke(1, glassBorder(context))
+                    }
+                } else {
+                    null
+                }
+                cell.setTypeface(cell.typeface, if (index == selected) Typeface.BOLD else Typeface.NORMAL)
+            }
         }
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        )
+        options.forEachIndexed { index, option ->
+            val cell = TextView(context).apply {
+                text = option
+                gravity = Gravity.CENTER
+                minimumHeight = dp(context, 44f)
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, dimen(context, R.dimen.app_text_caption).toFloat())
+                setTextColor(primaryTextColor(context))
+                setPadding(dp(context, 4f), dp(context, 10f), dp(context, 4f), dp(context, 10f))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    if (selected != index) {
+                        selected = index
+                        refresh()
+                        onSelect(index)
+                    }
+                }
+            }
+            cells += cell
+            track.addView(cell)
+        }
+        refresh()
+        track.tag = { index: Int ->
+            selected = index
+            refresh()
+        }
+        return track
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun selectToggle(group: LinearLayout, index: Int) {
+        (group.tag as? (Int) -> Unit)?.invoke(index)
     }
 
     /** 输入框（密码框默认打码，且永远不回显明文以外的信息） */
@@ -381,9 +651,9 @@ object SettingsUi {
             setSingleLine(true)
             // 去掉 Material 自带的底部横线（Lyra 的输入框只有底色）
             background = null
-            setPadding(dp(context, 14f), dp(context, 13f), dp(context, 14f), dp(context, 13f))
+            setPadding(dp(context, 22f), dp(context, 16f), dp(context, 22f), dp(context, 16f))
         }
-        val radius = dimen(context, R.dimen.app_radius_md)
+        val radius = dp(context, 999f)
         val layout = TextInputLayout(
             context,
             null,
@@ -392,10 +662,13 @@ object SettingsUi {
             hint = hintText
             // 无描边、淡灰填充（Lyra 的输入框）：只留底色和 16dp 圆角
             boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_FILLED
-            setBoxBackgroundColor(translucent(primaryTextColor(context), 0.08f))
+            setBoxBackgroundColor(
+                if (isDark(context)) 0xB32A2C3E.toInt() else 0xD9EFF0F7.toInt(),
+            )
             setBoxCornerRadii(radius.toFloat(), radius.toFloat(), radius.toFloat(), radius.toFloat())
             boxStrokeWidth = 0
             boxStrokeWidthFocused = 0
+            setBoxStrokeColor(glassBorder(context))
             if (password) endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -430,27 +703,27 @@ object SettingsUi {
         title: String,
         summary: String,
         onClick: () -> Unit,
-    ): LinearLayout = entryRow(context, 0, title, summary, onClick)
+    ): LinearLayout = entryRow(context, 0, title, summary, onClick = onClick)
 
     fun entryRow(
         context: Context,
         @DrawableRes iconRes: Int,
         title: String,
         summary: String,
+        tintStart: Int = 0xFF007AFF.toInt(),
+        tintEnd: Int = 0xFF5AC8FA.toInt(),
         onClick: () -> Unit,
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         isClickable = true
         isFocusable = true
+        background = null
         minimumHeight = dimen(context, R.dimen.app_row_min_height)
-        setPadding(0, dp(context, 12f), 0, dp(context, 12f))
-        val ripple = TypedValue()
-        context.theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
-        if (ripple.resourceId != 0) setBackgroundResource(ripple.resourceId)
+        setPadding(0, dp(context, 10f), 0, dp(context, 10f))
         setOnClickListener { onClick() }
 
-        if (iconRes != 0) addView(iconTile(context, iconRes))
+        if (iconRes != 0) addView(iconTile(context, iconRes, tintStart, tintEnd))
 
         addView(
             LinearLayout(context).apply {
@@ -471,28 +744,34 @@ object SettingsUi {
         addView(
             TextView(context).apply {
                 text = "›"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 setTextColor(secondaryColor(context))
             },
         )
     }
 
-    /** 入口行左侧：iOS 式 squircle 色块（30dp、8dp 圆角、强调色容器底）+ 居中 18dp 图标。 */
-    fun iconTile(context: Context, @DrawableRes iconRes: Int): View {
-        val tileSize = dp(context, 30f)
+    /** 入口行左侧：44dp 玻璃图标块（半透明底 + 发丝边 + 主色图标），全设置统一一色。 */
+    fun iconTile(
+        context: Context,
+        @DrawableRes iconRes: Int,
+        tintStart: Int = 0xFF007AFF.toInt(),
+        tintEnd: Int = 0xFF5AC8FA.toInt(),
+    ): View {
+        val tileSize = dp(context, 44f)
         val frame = android.widget.FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(context, 8f).toFloat()
-                setColor(androidx.core.content.ContextCompat.getColor(context, R.color.app_accent_container))
+                cornerRadius = dp(context, 13f).toFloat()
+                setColor(if (isDark(context)) 0x33FFFFFF else 0xFFF0F0F5.toInt())
+                setStroke(1, glassBorder(context))
             }
             layoutParams = LinearLayout.LayoutParams(tileSize, tileSize)
         }
-        val iconSize = dp(context, 18f)
+        val iconSize = dp(context, 22f)
         frame.addView(
             ImageView(context).apply {
                 setImageResource(iconRes)
-                setColorFilter(androidx.core.content.ContextCompat.getColor(context, R.color.app_accent))
+                setColorFilter(primaryTextColor(context))
                 layoutParams = android.widget.FrameLayout.LayoutParams(iconSize, iconSize).apply {
                     gravity = Gravity.CENTER
                 }
@@ -510,7 +789,7 @@ object SettingsUi {
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(context, 10f), 0, dp(context, 10f))
+        setPadding(0, dp(context, 8f), 0, dp(context, 8f))
         addView(
             View(context).apply {
                 background = GradientDrawable().apply {
@@ -557,8 +836,8 @@ object SettingsUi {
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(context, 1f),
-        ).apply { marginStart = dimen(context, R.dimen.app_divider_inset) }
-        setBackgroundColor(translucent(primaryTextColor(context), 0.10f))
+        )
+        setBackgroundColor(translucent(primaryTextColor(context), 0.07f))
     }
 
     // ---------------------------------------------------------------- 主题取色

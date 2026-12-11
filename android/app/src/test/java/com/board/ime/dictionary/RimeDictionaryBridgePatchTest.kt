@@ -1,5 +1,6 @@
 package com.board.ime.dictionary
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,7 +28,7 @@ class RimeDictionaryBridgePatchTest {
         assertTrue("写出补丁失败", RimeDictionaryBridge.applySchemaPatch(dir, listOf(source)))
         val text = java.io.File(dir, "luna_pinyin_simp.custom.yaml").readText()
 
-        assertTrue("必须与 UI 候选上限一致", text.contains("menu/page_size: 200"))
+        assertTrue("必须与 UI 候选上限一致", text.contains("menu/page_size: 100"))
         assertTrue("必须显式开启用户词典学习", text.contains("\"translator/enable_user_dict\": true"))
         // 用户导入的大词库必须为负，排在基础常用词之后（board_modern 是内置补充词库，
         // 语义与 board_common 同类，允许同权竞争，不在此约束内）。
@@ -64,6 +65,26 @@ class RimeDictionaryBridgePatchTest {
         assertTrue("主 translator 需要开启纠错", text.contains("\"translator/enable_correction\": true"))
         assertTrue("board_common 需要开启纠错", text.contains("board_common:\n    dictionary: board_common\n    enable_correction: true"))
         assertTrue("board_modern 需要开启纠错", text.contains("board_modern:\n    dictionary: board_modern\n    enable_correction: true"))
+    }
+
+    @Test
+    fun `patch sets spelling hints so candidate comments are generated`() {
+        val dir = java.nio.file.Files.createTempDirectory("board-rime-patch-hints").toFile()
+        RimeDictionaryBridge.applySchemaPatch(dir, emptyList())
+        val text = java.io.File(dir, "luna_pinyin_simp.custom.yaml").readText()
+
+        // librime: 编码长度 > spelling_hints（默认 0）时 comment 永不生成，
+        // 精确优先重排就拿不到候选真实编码。三个词源都必须给足。
+        assertTrue("主 translator 需要 spelling_hints", text.contains("\"translator/spelling_hints\": 30"))
+        assertEquals(
+            "board_common / board_modern / board_ext 都需要 spelling_hints",
+            3,
+            text.split("    spelling_hints: 30").size - 1,
+        )
+        // 跨词库纯按词频融合：initial_quality 统一为 0，扩展词库压到 -1
+        assertTrue("主 translator initial_quality 归零", text.contains("\"translator/initial_quality\": 0"))
+        assertTrue("扩展词库已挂载", text.contains("script_translator@board_ext"))
+        assertTrue("扩展词库不取负质量（否则进不了候选页）", !text.contains("initial_quality: -1"))
     }
 
     @Test

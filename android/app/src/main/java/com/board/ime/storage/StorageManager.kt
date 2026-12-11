@@ -171,7 +171,9 @@ class StorageManager(
         val reclaimable = ArrayList<ReclaimableFile>()
 
         // 1) 词库：未被任何 dictionary_source 引用的数据源文件 / Rime 工作文件 / .bak
-        val sources = runCatching { sourceDao?.all() }.getOrNull().orEmpty()
+        // DAO 读失败/未接入 = 不知道引用关系，fail-closed：词库文件一律不判可回收
+        val sourcesOrNull = sourceDao?.let { dao -> runCatching { dao.all() }.getOrNull() }
+        val sources = sourcesOrNull.orEmpty()
         val referenced = sources.map { File(it.path).absolutePath }.toSet()
         // 当前**有效**的 Rime 工作文件名：按精确名字比对。
         // 不能用 `sourceId-` 前缀判断 —— 旧的双前缀遗留文件（a-b-xxx.dict.yaml）
@@ -180,7 +182,7 @@ class StorageManager(
             .map { com.board.ime.dictionary.RimeDictionaryBridge.rimeDictName(it) }
             .toSet()
 
-        listSafely(importedDir).forEach { entry ->
+        if (sourcesOrNull != null) listSafely(importedDir).forEach { entry ->
             if (entry.isDirectory) {
                 // 数据源目录：里面没有 GB 级文件是正常的（未下载过只是空目录）
                 listSafely(entry).forEach { file ->
@@ -214,11 +216,11 @@ class StorageManager(
         }
 
         // 2) 剪贴板：记录已软删除 / 记录不存在 → 正文文件可清
-        val liveClipboard = runCatching { clipboardDao?.allFilePaths() }.getOrNull().orEmpty()
-            .map { File(it).absolutePath }.toSet()
-        val deletedClipboard = runCatching { clipboardDao?.deletedFilePaths() }.getOrNull().orEmpty()
-            .map { File(it).absolutePath }.toSet()
-        listSafely(clipboardDir).forEach { bucket ->
+        val liveOrNull = clipboardDao?.let { dao -> runCatching { dao.allFilePaths() }.getOrNull() }
+        val deletedOrNull = clipboardDao?.let { dao -> runCatching { dao.deletedFilePaths() }.getOrNull() }
+        val liveClipboard = liveOrNull.orEmpty().map { File(it).absolutePath }.toSet()
+        val deletedClipboard = deletedOrNull.orEmpty().map { File(it).absolutePath }.toSet()
+        if (liveOrNull != null && deletedOrNull != null) listSafely(clipboardDir).forEach { bucket ->
             listSafely(bucket).forEach { file ->
                 val path = file.absolutePath
                 when {

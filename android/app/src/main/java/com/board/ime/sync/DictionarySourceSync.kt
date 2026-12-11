@@ -74,7 +74,7 @@ class DictionarySourceSync(
 
         companion object {
             fun from(json: JSONObject): Manifest? {
-                val id = json.optString("sourceId").ifBlank { return null }
+                val id = DictionarySourceSync.sanitizeSourceId(json.optString("sourceId")) ?: return null
                 return Manifest(
                     sourceId = id,
                     name = json.optString("name").ifBlank { id },
@@ -117,7 +117,11 @@ class DictionarySourceSync(
     ): Report {
         localDir.mkdirs()
 
-        val index = loadIndex()
+        // 清单读取失败（非 404）绝不能当空清单继续：否则回写会抹掉其他设备词库
+        val index = loadIndex() ?: return Report(
+            failed = 1,
+            firstError = "读取云端词库清单失败，已中止同步（未改动云端）",
+        )
         val remote = LinkedHashMap<String, Manifest>()
         index.forEach { remote[it.sourceId] = it }
 
@@ -293,7 +297,7 @@ class DictionarySourceSync(
         manifest: Manifest,
         onProgress: (String, Float?) -> Unit,
     ): DictionarySource? {
-        val dir = File(localDir, manifest.sourceId).apply { mkdirs() }
+        val dir = File(localDir, sanitizeSourceId(manifest.sourceId) ?: "board").apply { mkdirs() }
         val tmp = File(dir, FILE_DATA + ".tmp")
         val targetName = safeFileName(manifest)
         val target = File(dir, targetName)
@@ -393,9 +397,15 @@ class DictionarySourceSync(
             return SweepReport(error = "无法列出云端目录（HTTP ${listing.httpCode}）")
         }
         val dirs = listing.value.orEmpty()
+        // 其他设备词库只在 index.json 里、本机未必有：清单读不到就中止，绝不误删
+        val index = loadIndex() ?: return SweepReport(
+            scanned = dirs.size,
+            error = "无法读取云端词库清单，已中止孤儿清理（未删除任何目录）",
+        )
         val live = sources.allByType(DictionarySourceType.IMPORTED)
             .map { it.hash.lowercase() }
-            .toSet()
+            .toSet() + index.map { it.sourceId.lowercase() } +
+            index.map { it.sha256.lowercase() }
         var report = SweepReport(scanned = dirs.size)
         dirs.filter { it.lowercase() !in live }.forEach { orphan ->
             report = report.copy(orphans = report.orphans + 1)
@@ -476,10 +486,18 @@ class DictionarySourceSync(
             }
         }
 
-        // 重写云端清单：只保留合并后的数据源，避免别的设备又把删掉的目录拉回来
+        // 重写云端清单：保留其他设备条目，只移除本次合并删掉的 id 并并入本地
+        // 清单读取失败（非 404）则不回写，避免抹掉其他设备词库
         runCatching {
+            val existingIndex = loadIndex()
+                ?: throw IllegalStateException("index load failed")
+            val merged = LinkedHashMap<String, Manifest>()
+            existingIndex.forEach { if (it.sourceId !in removedIds) merged[it.sourceId] = it }
+            sources.allByType(DictionarySourceType.IMPORTED).forEach {
+                val m = Manifest.of(it); merged[m.sourceId] = m
+            }
             val array = JSONArray()
-            sources.allByType(DictionarySourceType.IMPORTED).forEach { array.put(Manifest.of(it).toJson()) }
+            merged.values.forEach { array.put(it.toJson()) }
             val indexJson = JSONObject().apply {
                 put("version", INDEX_VERSION)
                 put("updatedAt", System.currentTimeMillis())
@@ -496,7 +514,8 @@ class DictionarySourceSync(
     }
     // ---------------------------------------------------------------- 清单
 
-    private suspend fun loadIndex(): List<Manifest> {
+    /** @return null = 读取/解析失败（与 404 首次同步的空清单严格区分，调用方必须中止回写） */
+    private suspend fun loadIndex(): List<Manifest>? {
         val response = client.getText(INDEX_PATH)
         if (response.error == WebDavError.NOT_FOUND) {
             SyncLog.event(SyncEvent.DOWNLOAD, "云端还没有词库清单（首次同步）")
@@ -504,9 +523,17 @@ class DictionarySourceSync(
         }
         if (!response.isOk) {
             Log.w(TAG, "读取词库清单失败：${response.error}")
-            return emptyList()
+            return null
         }
-        return parseIndex(response.value.orEmpty())
+        return parseIndexOrNull(response.value.orEmpty())
+    }
+
+    private fun parseIndexOrNull(json: String): List<Manifest>? = try {
+        val array = JSONObject(json).optJSONArray("sources") ?: return null
+        (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(Manifest::from) }
+    } catch (throwable: Throwable) {
+        Log.w(TAG, "词库清单解析失败，中止同步")
+        null
     }
 
     /** 解析清单；任何字段缺失都安全跳过，不让一份坏清单毁掉同步 */
@@ -562,8 +589,14 @@ class DictionarySourceSync(
         private const val INDEX_VERSION = 1
         private const val CONTENT_TYPE_JSON = "application/json"
 
-        fun manifestPath(sourceId: String): String = "$DICT_ROOT/$sourceId/$FILE_MANIFEST"
+        fun sanitizeSourceId(value: String?): String? =
+            value?.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                ?.take(128)?.takeIf { it.isNotEmpty() }
 
-        fun dataPath(sourceId: String): String = "$DICT_ROOT/$sourceId/$FILE_DATA"
+        fun manifestPath(sourceId: String): String =
+            "$DICT_ROOT/${sanitizeSourceId(sourceId) ?: "board"}/$FILE_MANIFEST"
+
+        fun dataPath(sourceId: String): String =
+            "$DICT_ROOT/${sanitizeSourceId(sourceId) ?: "board"}/$FILE_DATA"
     }
 }

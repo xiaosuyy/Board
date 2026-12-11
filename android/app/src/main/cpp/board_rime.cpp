@@ -281,7 +281,10 @@ Java_com_board_ime_engine_rime_RimeNative_nativeGetPreedit(JNIEnv* env, jobject 
   return result;
 }
 
-// 当前候选（只取第一页），始终返回数组（可能为空）
+// 当前候选（只取第一页），始终返回数组（可能为空）。
+// 每项格式为 "text\u0001comment"：comment 是候选的真实编码（拼音），
+// 供上层区分「与输入完全一致的候选」和「纠错 / 模糊音派生候选」做重排；
+// comment 可能为空（整句候选等），此时分隔符后为空串。
 JNIEXPORT jobjectArray JNICALL
 Java_com_board_ime_engine_rime_RimeNative_nativeGetCandidates(JNIEnv* env, jobject /*thiz*/,
                                                             jlong session) {
@@ -301,7 +304,12 @@ Java_com_board_ime_engine_rime_RimeNative_nativeGetCandidates(JNIEnv* env, jobje
     for (int i = 0; i < count; ++i) {
       const char* text = context.menu.candidates != nullptr ? context.menu.candidates[i].text
                                                            : nullptr;
-      jstring item = ToJString(env, text);
+      const char* comment =
+          context.menu.candidates != nullptr ? context.menu.candidates[i].comment : nullptr;
+      std::string combined = text != nullptr ? text : "";
+      combined.push_back('\x01');
+      if (comment != nullptr) combined += comment;
+      jstring item = ToJString(env, combined.c_str());
       if (item == nullptr) {
         item = env->NewStringUTF("");
       }

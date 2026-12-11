@@ -99,6 +99,52 @@ object EnglishLexicon {
             .toList()
     }
 
+    /** 词表里是否有这个词（小写） */
+    fun contains(word: String): Boolean = rank.containsKey(word)
+
+    /**
+     * 拼写纠错候选：与 [word] 编辑距离为 1（替换 / 插入 / 删除 / 相邻换位）
+     * 的词表词，按词频名次排序。输入本身是词表词或太短时返回空——
+     * 大厂通则：正确拼写不纠错，短词纠错噪音大。
+     */
+    fun correct(word: String, limit: Int): List<String> {
+        if (word.length < 3 || limit <= 0 || contains(word)) return emptyList()
+        return words.asSequence()
+            .filter { kotlin.math.abs(it.length - word.length) <= 1 && isEditDistanceOne(word, it) }
+            .sortedWith(compareBy({ rank[it] ?: Int.MAX_VALUE }, { it.length }, { it }))
+            .take(limit)
+            .toList()
+    }
+
+    /** 编辑距离恰好为 1（含相邻换位，teh→the） */
+    private fun isEditDistanceOne(a: String, b: String): Boolean {
+        if (a == b) return false
+        val (short, long) = if (a.length <= b.length) a to b else b to a
+        if (long.length - short.length > 1) return false
+        if (short.length == long.length) {
+            val diff = short.indices.filter { short[it] != long[it] }
+            return when (diff.size) {
+                1 -> true
+                2 -> diff[1] == diff[0] + 1 &&
+                    short[diff[0]] == long[diff[1]] && short[diff[1]] == long[diff[0]]
+                else -> false
+            }
+        }
+        var i = 0
+        var j = 0
+        var skipped = false
+        while (i < short.length && j < long.length) {
+            if (short[i] == long[j]) {
+                i++; j++
+            } else {
+                if (skipped) return false
+                skipped = true
+                j++
+            }
+        }
+        return true
+    }
+
     /** 供 Room 词库做首次种子数据：word -> 初始词频（越靠前越高） */
     val seedEntries: List<Pair<String, Int>> by lazy {
         val total = words.size

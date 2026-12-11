@@ -13,10 +13,8 @@ enum class AppearanceColor(val label: String, val hint: String) {
     KEYBOARD_BACKGROUND("键盘背景", "键盘最底层"),
     KEY_BACKGROUND("按键背景", "普通按键"),
     KEY_TEXT("按键文字", "字母与数字"),
-    CANDIDATE_BAR("候选栏背景", "候选词所在的一条"),
     CANDIDATE_TEXT("候选文字", "候选词本身"),
     CANDIDATE_SELECTED("选中候选", "当前高亮的那一个"),
-    TOOLBAR("工具栏", "顶部工具栏背景"),
     ;
 
     companion object {
@@ -84,11 +82,6 @@ data class AppearanceConfig(
         return value.coerceIn(target.minDp, target.maxDp)
     }
 
-    val hasAnyOverride: Boolean
-        get() = colors.isNotEmpty() || radii.isNotEmpty() ||
-            keyboardBackgroundAlpha != DEFAULT_KEYBOARD_BACKGROUND_ALPHA ||
-            keyboardBlurStrength != DEFAULT_KEYBOARD_BLUR_STRENGTH
-
     companion object {
         val DEFAULT = AppearanceConfig()
         const val UNSET_RADIUS = -1f
@@ -105,7 +98,7 @@ data class AppearanceConfig(
         const val MIN_KEYBOARD_BACKGROUND_ALPHA = 0.2f
         const val MAX_KEYBOARD_BACKGROUND_ALPHA = 1f
 
-        /** 键盘背景毛玻璃：默认关闭（保持现有视觉） */
+        /** 键盘背景毛玻璃：不单独设置，由不透明度推出（1 - alpha）；此为未推出时的兜底值 */
         const val DEFAULT_KEYBOARD_BLUR_STRENGTH = 0f
         const val MIN_KEYBOARD_BLUR_STRENGTH = 0f
         const val MAX_KEYBOARD_BLUR_STRENGTH = 1f

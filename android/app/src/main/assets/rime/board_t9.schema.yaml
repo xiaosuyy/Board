@@ -68,7 +68,7 @@ translator:
   enable_user_dict: true
 
 menu:
-  page_size: 200
+  page_size: 100
 
 custom_phrase:
   dictionary: ""

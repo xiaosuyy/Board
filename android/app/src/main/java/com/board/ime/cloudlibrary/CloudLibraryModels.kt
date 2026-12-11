@@ -64,7 +64,7 @@ object CloudLibrary {
         "$FOLDER/$INDEX_PREFIX${sanitizeToken(deviceId)}.json"
 
     fun binaryPathFor(hash: String?, extension: String?): String =
-        "$FOLDER/${if (hash.isNullOrEmpty()) "board" else hash}${normalizeExtension(extension)}"
+        "$FOLDER/${sanitizeHashOrNull(hash) ?: hash?.filter { it.isLetterOrDigit() || it == '-' || it == '_' }?.take(128)?.ifEmpty { "board" } ?: "board"}${normalizeExtension(extension)}"
 
     /** 日志用：设备 id 前缀（不记完整 token） */
     fun shortDevice(deviceId: String?): String {

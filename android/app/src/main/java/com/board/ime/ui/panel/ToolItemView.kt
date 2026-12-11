@@ -34,6 +34,9 @@ internal class ToolItemView @JvmOverloads constructor(
     var onDragMove: ((Int, Float, Float) -> Unit)? = null
     var onDragEnd: ((Int, Float, Float) -> Unit)? = null
 
+    /** 拖动被系统取消（ACTION_CANCEL / OUTSIDE）：只清理状态，**不提交**排序 / 移动 */
+    var onDragCancel: ((Int) -> Unit)? = null
+
     private val painter = PanelIconPainter(resources)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -164,11 +167,12 @@ internal class ToolItemView @JvmOverloads constructor(
 
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
                 handler.removeCallbacks(longPress)
+                pressed = false
                 if (dragging) {
-                    onDragEnd?.invoke(0, event.rawX, event.rawY)
+                    // 取消不是放下：走 onDragCancel 只清理，不提交排序 / 移动
+                    onDragCancel?.invoke(0)
                     return true
                 }
-                pressed = false
                 invalidate()
             }
         }

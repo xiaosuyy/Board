@@ -65,7 +65,8 @@ class BoardSettingsActivity : AppCompatActivity() {
         statusRows.clear()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(background())
+            // 固定壁纸（照 GitHub 项目库空间）：玻璃卡片靠它折射出层次
+            background = SettingsUi.wallpaper(this@BoardSettingsActivity)
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -120,6 +121,36 @@ class BoardSettingsActivity : AppCompatActivity() {
 
         val content = scroll.getChildAt(0) as LinearLayout
 
+        content.addView(
+            android.widget.EditText(this).apply {
+                setSingleLine(true)
+                gravity = Gravity.CENTER_VERTICAL
+                val searchIcon = androidx.core.content.ContextCompat.getDrawable(
+                    this@BoardSettingsActivity, R.drawable.ic_board_search,
+                )?.mutate()
+                searchIcon?.setTint(settingsSecondary())
+                searchIcon?.setBounds(0, 0, dp(20f), dp(20f))
+                setCompoundDrawables(searchIcon, null, null, null)
+                compoundDrawablePadding = dp(10f)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = dp(999f).toFloat()
+                    setColor(SettingsUi.glassColor(this@BoardSettingsActivity))
+                    setStroke(1, SettingsUi.glassBorder(this@BoardSettingsActivity))
+                }
+                setPadding(dp(20f), dp(15f), dp(20f), dp(15f))
+                setTextSize(
+                    android.util.TypedValue.COMPLEX_UNIT_PX,
+                    resources.getDimension(R.dimen.app_text_body),
+                )
+                setTextColor(settingsPrimary())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(16f) }
+            },
+        )
+
         // ---- 重要状态（只显示状态，不显示账号 / 服务器 / 日志）----
         val statusCard = SettingsUi.card(this)
         statusCard.addView(SettingsUi.heading(this, "状态"))
@@ -129,6 +160,7 @@ class BoardSettingsActivity : AppCompatActivity() {
             statusRows[name] = row
             statusCard.addView(row)
         }
+        statusCard.background = null
         statusCard.setOnClickListener { showInputMethodPicker() }
         content.addView(SettingsUi.cardView(this, statusCard))
 
@@ -143,40 +175,49 @@ class BoardSettingsActivity : AppCompatActivity() {
             "数据与同步" to listOf(
                 SettingsSection.CLIPBOARD,
                 SettingsSection.LIBRARY,
+                SettingsSection.ACCOUNT,
             ),
-            "服务与高级" to listOf(
+            "服务" to listOf(
                 SettingsSection.TRANSLATION,
                 SettingsSection.VOICE,
+            ),
+            "高级与关于" to listOf(
                 SettingsSection.ADVANCED,
+                SettingsSection.ABOUT,
             ),
         )
         for ((title, sections) in groups) {
-            val menu = SettingsUi.card(this)
-            menu.addView(SettingsUi.heading(this, title))
-            sections.forEachIndexed { index, section ->
-                if (index > 0) menu.addView(SettingsUi.divider(this))
-                menu.addView(
-                    SettingsUi.entryRow(this, section.icon, section.title, section.summary) {
+            // 分组标签在卡外；每行独立悬浮玻璃卡、12dp 间距（非连体分隔线）
+            content.addView(
+                SettingsUi.heading(this, title).apply {
+                    setPadding(dp(6f), dp(24f), 0, dp(8f))
+                },
+            )
+            sections.forEach { section ->
+                val rowCard = SettingsUi.card(this)
+                rowCard.addView(
+                    SettingsUi.entryRow(
+                        this, section.icon, section.title, section.summary,
+                        section.tintStart, section.tintEnd,
+                    ) {
                         openSection(section)
                     },
                 )
+                val entryCard = SettingsUi.cardView(this, rowCard)
+                (entryCard.getChildAt(entryCard.childCount - 1)
+                    as? com.google.android.material.card.MaterialCardView)?.apply {
+                    isClickable = true
+                    isFocusable = true
+                    rippleColor = android.content.res.ColorStateList.valueOf(0x1A000000)
+                    setOnClickListener { openSection(section) }
+                }
+                content.addView(
+                    entryCard.apply {
+                        (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12f)
+                    },
+                )
             }
-            content.addView(SettingsUi.cardView(this, menu))
         }
-
-        // ---- 关于 ----
-        val about = SettingsUi.card(this)
-        about.addView(
-            SettingsUi.entryRow(
-                this,
-                R.drawable.ic_board_info,
-                "关于",
-                "项目介绍、版本与更新",
-            ) {
-                openSection(SettingsSection.ABOUT)
-            },
-        )
-        content.addView(SettingsUi.cardView(this, about))
 
         // ---- 开发者模式才出现的日志入口 ----
         if (preferences.developerMode) {
@@ -271,7 +312,7 @@ class BoardSettingsActivity : AppCompatActivity() {
             runCatching {
                 when {
                     !RimeRuntime.isNativeAvailable -> "不可用"
-                    rimeReady -> RimeRuntime.currentSchema().ifBlank { RimeRuntime.DEFAULT_SCHEMA }
+                    rimeReady -> preferences.shuangpin.label
                     else -> "未初始化（打开键盘后自动初始化）"
                 }
             }.getOrDefault("不可用"),

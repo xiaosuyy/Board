@@ -18,8 +18,9 @@ class ClipboardContentStore(val rootDir: File) {
 
     /** 一条内容对应的文件（不保证存在） */
     fun fileFor(hash: String): File {
-        val bucket = hash.take(2).ifBlank { "00" }
-        return File(File(rootDir, bucket), "$hash.txt")
+        val safe = SyncClipboardMapper.safeHash(hash)
+        val bucket = safe.take(2).ifBlank { "00" }
+        return File(File(rootDir, bucket), "$safe.txt")
     }
 
     /**

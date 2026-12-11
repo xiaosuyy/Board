@@ -324,7 +324,7 @@ class VoiceInputSession(
         when (state) {
             VoiceState.LISTENING, VoiceState.PROCESSING -> controller.stop()
             VoiceState.RESULT -> commitPending()
-            else -> start()
+            else -> { autoCommit = false; start() }
         }
     }
 
@@ -361,6 +361,7 @@ class VoiceInputSession(
      * 再按当前光标位置 commitText；提交后清空并退出语音状态（重复点击不会重复输入）。
      */
     private fun commitPending() {
+        autoCommit = false
         val text = pendingText
         if (text.isEmpty()) return
         pendingText = ""
@@ -372,6 +373,7 @@ class VoiceInputSession(
 
     /** 用户点返回：不提交任何文字，直接退出 */
     fun cancel() {
+        autoCommit = false
         pendingText = ""
         controller.cancel()
         state = VoiceState.IDLE
@@ -379,6 +381,7 @@ class VoiceInputSession(
     }
 
     fun release() {
+        autoCommit = false
         state = VoiceState.IDLE
         controller.release()
     }
@@ -397,6 +400,7 @@ class VoiceInputSession(
 
     private fun start() {
         if (!controller.isAvailable()) {
+            autoCommit = false
             // 面板**留在原地**并把原因写清楚：只弹一条瞬时 Toast 用户会以为“点了没反应”
             // （真机上 Board 的 Toast 还可能被系统抑制，所以面板才是唯一可靠的提示面）
             state = VoiceState.IDLE
@@ -405,6 +409,7 @@ class VoiceInputSession(
             return
         }
         if (!hasMicPermission()) {
+            autoCommit = false
             // 输入法自己弹不了运行时权限：交给无界面的 MicPermissionActivity 弹系统授权框，
             // 用户允许后再点一次语音即可（不能只显示文案、什么都不做）。
             host.requestMicPermission()
@@ -443,12 +448,14 @@ class VoiceInputSession(
             }
 
             VoiceState.ERROR -> {
+                autoCommit = false
                 // 失败也留在面板里：只显示原因 + 左侧返回，不依赖 Toast、不自动关闭
                 host.showVoicePanel()
                 host.updateVoicePanel(VoiceState.ERROR, text)
             }
 
             VoiceState.IDLE -> {
+                autoCommit = false
                 state = VoiceState.IDLE
                 host.hideVoicePanel()
             }
