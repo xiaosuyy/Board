@@ -48,6 +48,7 @@ data class ToolLayout(
 
     /** 把工具从「更多」移到工具栏（默认追加到最右 = 列表末尾）；满了则原样返回 null */
     fun moveToToolbar(tool: ToolId, index: Int = toolbar.size): ToolLayout? {
+        if (tool in toolbar) return this
         if (toolbar.size >= MAX_TOOLBAR) return null
         val nextToolbar = toolbar.toMutableList().apply { add(index.coerceIn(0, size), tool) }
         return ToolLayout(nextToolbar, more - tool)
@@ -56,7 +57,9 @@ data class ToolLayout(
     /** 把工具从工具栏移到「更多」（追加到末尾） */
     fun moveToMore(tool: ToolId, index: Int = more.size): ToolLayout {
         if (tool !in toolbar) return this
-        val nextMore = more.toMutableList().apply { add(index.coerceIn(0, size), tool) }
+        // 先从 more 摘掉再插入：布局异常（两边都有）时不产生重复条目
+        val nextMore = (more - tool).toMutableList()
+            .apply { add(index.coerceIn(0, size), tool) }
         return ToolLayout(toolbar - tool, nextMore)
     }
 

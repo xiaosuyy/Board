@@ -72,13 +72,29 @@ data class AppearanceConfig(
      * （越透明越模糊），保证外观页「半透明自动毛玻璃」的说明真实成立。
      */
     val effectiveBlurStrength: Float
-        get() = maxOf(keyboardBlurStrength, 1f - keyboardBackgroundAlpha)
+        get() {
+            // 坏值（NaN/Infinity，同步或手改 prefs 可能写入）不能透传：
+            // NaN 参与 maxOf/coerceIn 仍是 NaN，下游模糊半径会变 NaN
+            val alpha = if (keyboardBackgroundAlpha.isFinite()) {
+                keyboardBackgroundAlpha.coerceIn(0f, 1f)
+            } else {
+                DEFAULT_KEYBOARD_BACKGROUND_ALPHA
+            }
+            val blur = if (keyboardBlurStrength.isFinite()) {
+                keyboardBlurStrength.coerceIn(0f, 1f)
+            } else {
+                DEFAULT_KEYBOARD_BLUR_STRENGTH
+            }
+            return maxOf(blur, 1f - alpha)
+        }
 
     fun color(target: AppearanceColor): Int? = colors[target]
 
     /** 取圆角（dp）；没有设置时返回 [fallbackDp]，并夹在允许范围内 */
     fun radiusDp(target: AppearanceRadius, fallbackDp: Float): Float {
         val value = radii[target] ?: return fallbackDp
+        // NaN 的 coerceIn 仍是 NaN，会让圆角变 NaN（绘制异常/键帽消失）
+        if (!value.isFinite()) return fallbackDp
         return value.coerceIn(target.minDp, target.maxDp)
     }
 

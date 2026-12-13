@@ -2,6 +2,7 @@ package com.board.ime.ui.panel
 
 import android.graphics.Color
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
@@ -87,6 +88,43 @@ class CandidateGridPanel @JvmOverloads constructor(
 
     private val preferences by lazy { BoardPreferences(context.applicationContext) }
 
+    /**
+     * 首个候选高亮（设置开关，默认开）：关时展开网格首格无遮罩底、
+     * 无特殊字体颜色，与候选栏一致。监听偏好即时生效。
+     */
+    private var firstHighlight = true
+
+    private val highlightListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == preferences.firstCandidateHighlightKey) {
+            val enabled = preferences.firstCandidateHighlightEnabled
+            if (firstHighlight != enabled) {
+                firstHighlight = enabled
+                lastKey = null
+                if (renderGate.onRenderRequested(visibility == VISIBLE)) {
+                    renderInternal(lastCandidates, lastComposing, lastSegmentChips, lastMode)
+                }
+            }
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        preferences.registerListener(highlightListener)
+        val enabled = preferences.firstCandidateHighlightEnabled
+        if (firstHighlight != enabled) {
+            firstHighlight = enabled
+            lastKey = null
+            if (renderGate.onRenderRequested(visibility == VISIBLE)) {
+                renderInternal(lastCandidates, lastComposing, lastSegmentChips, lastMode)
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        preferences.unregisterListener(highlightListener)
+        super.onDetachedFromWindow()
+    }
+
     private var lastKey: String? = null
 
     /** 隐藏期间攒下的待渲染标记（见 [CandidateGridRenderGate]） */
@@ -155,6 +193,7 @@ class CandidateGridPanel @JvmOverloads constructor(
         scroll.isVerticalScrollBarEnabled = false
         scroll.overScrollMode = OVER_SCROLL_NEVER
         addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        firstHighlight = preferences.firstCandidateHighlightEnabled
         applyTheme(theme)
     }
 
@@ -481,8 +520,9 @@ class CandidateGridPanel @JvmOverloads constructor(
     }
 
     private fun bindCell(cell: TextView, index: Int, candidate: Candidate) {
-        // 首格高亮排除 hint（提示文字不是候选）与禁用格，与候选栏一致
-        val highlighted = index == 0 && !candidate.isHint && candidate.enabled
+        // 首格高亮排除 hint（提示文字不是候选）与禁用格，与候选栏一致；
+        // 首选高亮开关关时首格与其它格完全同色、无遮罩底
+        val highlighted = index == 0 && !candidate.isHint && candidate.enabled && firstHighlight
         val gloss = candidate.englishGloss?.takeIf {
             CandidateItemMetrics.showsEnglishLine(it)
         }

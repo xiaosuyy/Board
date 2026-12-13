@@ -44,11 +44,18 @@ class RimeEngine(
     var blockedWords: Set<String> = emptySet()
         set(value) {
             field = value
-            // 更新立即失效已生成候选，避免已显示的屏蔽候选仍可点选
-            if (candidatesCache.isNotEmpty()) {
-                val kept = candidatesCache.indices.filter { !isBlocked(candidatesCache[it].text) }
-                candidatesCache = kept.map { candidatesCache[it] }
-                rimeIndexCache = kept.mapNotNull { rimeIndexCache.getOrNull(it) }
+            // 更新立即失效已生成候选，避免已显示的屏蔽候选仍可点选。
+            // 两份缓存必须同长同序过滤：旧实现 mapNotNull 在下标缓存
+            // 偏短时静默丢下标，之后点选会映射到别的候选。
+            if (candidatesCache.isNotEmpty() || rimeIndexCache.isNotEmpty()) {
+                val kept = candidatesCache.indices.filter {
+                    !isBlocked(candidatesCache[it].text) &&
+                        rimeIndexCache.getOrNull(it) != null
+                }
+                val oldCandidates = candidatesCache
+                val oldIndices = rimeIndexCache
+                candidatesCache = kept.map { oldCandidates[it] }
+                rimeIndexCache = kept.map { oldIndices[it] }
             }
         }
 
@@ -237,10 +244,9 @@ class RimeEngine(
                 RimeNative.nativeGetCommit(session)
                 refresh(session)
                 val idx = candidatesCache.indexOfFirst { it.text == text }
-                if (idx >= 0) {
-                    val rimeIdx = rimeIndexCache.getOrNull(idx)
-                    if (rimeIdx != null) selectAndDrain(session, rimeIdx)
-                }
+                // selectAndDrain 收的是候选缓存下标（内部再映射 Rime 下标），
+                // 传 rimeIdx 会二次映射：重排后学到别的词、下标越界则不学
+                if (idx >= 0) selectAndDrain(session, idx)
                 RimeNative.nativeClearComposition(session)
                 RimeNative.nativeGetCommit(session)
                 refresh(session)
@@ -368,7 +374,9 @@ class RimeEngine(
         if (learningGateClosed) return emptyList()
         if ((currentMode != InputMode.NUMBER && currentMode != InputMode.NUMBER_PAD) || composing.isEmpty()) return emptyList()
         val words = numericCustomPhrases[composing] ?: return emptyList()
-        return words.filter { !isBlocked(it) }.map { Candidate(text = it) }
+        // 空词条 / 重复词条不进候选栏（空候选点选会提交空串清组词）
+        return words.filter { it.isNotBlank() && !isBlocked(it) }
+            .distinct().map { Candidate(text = it) }
     }
 
     // ------------------------------------------------------------ 内部实现
@@ -445,16 +453,38 @@ class RimeEngine(
 
         // 空格/标点选首选：密码框按原样上屏；无联想框照常选首选上屏，
         // selectAndDrain 内走不记学习的手动路径。
-        val text = if (preferCandidate && !passwordEditor && candidatesCache.isNotEmpty()) {
+        val composingBeforeSelect = composingCache
+        val selectedText = if (preferCandidate && !passwordEditor &&
+            candidatesCache.isNotEmpty()
+        ) {
             selectAndDrain(session, 0)
+        } else {
+            null
+        }
+        val text = if (!selectedText.isNullOrEmpty()) {
+            selectedText
+        } else if (selectedText != null && composingCache.isNotEmpty()) {
+            // select 无提交且组词还在（如数字层 @ 候选）：按组词原样
+            // 上屏 + 后缀，不能把这次空格 / 标点整个吞掉
+            val raw = composingCache
+            RimeNative.nativeClearComposition(session)
+            RimeNative.nativeGetCommit(session)
+            refresh(session)
+            raw
+        } else if (selectedText != null) {
+            // select 已清组词却没给文本：至少把选词前的组词原样上屏
+            composingBeforeSelect
         } else {
             // 日语回车确认：上屏当前平假名（composingCache 已是假名）；
             // 双拼：preedit 是全拼（编辑区显示的内容），回车按显示的全拼上屏，去掉音节间空格。
-            val raw = if (currentMode == InputMode.JAPANESE) {
-                composingCache
-            } else {
-                val preedit = RimeNative.nativeGetPreedit(session).orEmpty()
-                (preedit.ifEmpty { RimeNative.nativeGetInput(session).orEmpty() })
+            val preedit = RimeNative.nativeGetPreedit(session).orEmpty()
+            val raw = when {
+                currentMode == InputMode.JAPANESE -> composingCache
+                // 九键回车：编辑区显示的是首选候选，回车确认它，
+                // 不能把数字编码（64426）当正文上屏
+                preedit.isNotEmpty() && preedit.all { it.isDigit() } &&
+                    candidatesCache.isNotEmpty() -> candidatesCache[0].text
+                else -> (preedit.ifEmpty { RimeNative.nativeGetInput(session).orEmpty() })
                     .replace(" ", "")
             }
             RimeNative.nativeClearComposition(session)

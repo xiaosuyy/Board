@@ -302,7 +302,9 @@ class AssociationStore(
         val file = personalFile ?: return true
         synchronized(saveLock) {
             // 快照在锁内取、写文件在锁外（saveLock 只串行化写本身）
+            var snapshotSeq = 0L
             val snapshot: List<String> = synchronized(lock) {
+                snapshotSeq = seq
                 val rows = ArrayList<Pair<Long, String>>(personalPairs)
                 for ((prevKey, bucket) in personal) {
                     for ((nextKey, entry) in bucket) {
@@ -313,7 +315,8 @@ class AssociationStore(
                 rows.sortBy { it.first }
                 rows.map { it.second }
             }
-            dirty = false
+            // dirty 在写成功后才清：写前清掉，期间 learn 标的脏会被
+            // 覆盖，hasUnsavedChanges 误报已落盘（防抖写仍会兜底）
             return try {
                 file.parentFile?.mkdirs()
                 val parent = file.parentFile ?: File(".")
@@ -337,6 +340,8 @@ class AssociationStore(
                     if (tmp.exists()) tmp.delete()
                 }
                 lastSaveError = null
+                // 写期间又有 learn 时仍是脏的（其防抖写会随后落盘）
+                dirty = synchronized(lock) { seq != snapshotSeq }
                 true
             } catch (throwable: Throwable) {
                 dirty = true

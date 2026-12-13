@@ -30,11 +30,12 @@ object LearnedWordBridge {
             val word = columns[0].trim()
             val code = columns[1].trim()
             if (word.isEmpty()) return@forEach
-            val frequency = columns.getOrNull(2)
+            // Long 解析再钳制：超大负数墓碑不能因溢出解析失败变成 0 次活记录
+            val frequency = (columns.getOrNull(2)
                 ?.trim()
                 ?.removePrefix("c=")
                 ?.trim()
-                ?.toIntOrNull() ?: 0
+                ?.toLongOrNull() ?: 0L).coerceIn(-1_000_000L, 1_000_000L).toInt()
             records += SyncWordRecord(
                 word = word,
                 code = code.takeIf { it.isNotEmpty() },
@@ -53,11 +54,15 @@ object LearnedWordBridge {
      */
     fun toUserDictText(records: List<SyncWordRecord>): String = buildString {
         records.forEach { record ->
-            if (record.word.isEmpty()) return@forEach
-            val count = if (record.deleted) -maxOf(1, kotlin.math.abs(record.frequency))
-            else maxOf(0, record.frequency)
-            append(record.word).append('\t')
-            append(record.code.orEmpty()).append('\t')
+            // 远端记录不可信：tab/换行会注入额外行（包括伪造墓碑），必须清掉
+            val word = record.word.replace(Regex("[\t\r\n]"), "").trim()
+            val code = record.code.orEmpty().replace(Regex("[\t\r\n]"), "").trim()
+            if (word.isEmpty() || code.isEmpty()) return@forEach
+            val freq = record.frequency.coerceIn(-1_000_000, 1_000_000)
+            val count = if (record.deleted) -maxOf(1, kotlin.math.abs(freq))
+            else maxOf(0, freq)
+            append(word).append('\t')
+            append(code).append('\t')
             append(count).append('\n')
         }
     }
@@ -70,7 +75,7 @@ object LearnedWordBridge {
     fun applyToRime(records: List<SyncWordRecord>): Int {
         if (records.isEmpty()) return 0
         val dir = RimeRuntime.userDataDir() ?: return -1
-        val file = java.io.File(dir, IMPORT_FILE)
+        val file = java.io.File(dir, IMPORT_FILE + "." + System.nanoTime())
         return try {
             file.writeText(toUserDictText(records))
             val count = RimeRuntime.importUserDict(file)

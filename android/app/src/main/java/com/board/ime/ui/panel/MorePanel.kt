@@ -411,6 +411,8 @@ class MorePanel @JvmOverloads constructor(
         settleAnimator?.cancel()
         itemViews.forEachIndexed { i, view ->
             view.animate().cancel()
+            // 上一轮取消动画可能停在半途：新拖动前偏移归零，不带残留让位
+            view.translationX = 0f
             view.setDragging(i == index)
             view.translationY = 0f
             if (i == index) {

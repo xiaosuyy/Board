@@ -28,15 +28,26 @@ object EnglishLexiconLoader {
                 .open(ASSET_NAME)
                 .bufferedReader(Charsets.UTF_8)
                 .use { reader -> reader.readLines() }
+            // 词表过小 install 会拒绝（保持兜底）：这也算加载失败，
+            // 不能把 loaded 钉死，同进程服务重建时要能重试
+            if (list.size < MIN_WORDS) {
+                loaded.set(false)
+                Log.w(TAG, "英文词频表条数异常（${list.size}），使用内置兜底词表")
+                return false
+            }
             EnglishLexicon.install(list)
             Log.i(TAG, "英文词频表已加载：${EnglishLexicon.size} 词（$ASSET_NAME）")
             true
         } catch (throwable: Throwable) {
-            // 加载失败保持内置兜底词表，不影响输入
+            // 加载失败保持内置兜底词表，不影响输入；允许下次重试
+            loaded.set(false)
             Log.w(TAG, "英文词频表加载失败，使用内置兜底词表：${throwable.message}")
             false
         }
     }
 
     private const val TAG = "BoardEnLexicon"
+
+    /** 与 EnglishLexicon 的最小安装规模一致 */
+    private const val MIN_WORDS = 500
 }

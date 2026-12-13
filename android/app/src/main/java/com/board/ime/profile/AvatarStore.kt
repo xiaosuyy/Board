@@ -3,6 +3,8 @@ package com.board.ime.profile
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.Base64
 import com.board.ime.settings.BoardPreferences
@@ -36,19 +38,31 @@ object AvatarStore {
 
     fun updatedAt(context: Context): Long = BoardPreferences(context).avatarUpdatedAt
 
-    fun hasAvatar(context: Context): Boolean = updatedAt(context) > 0L && file(context).isFile
+    fun hasAvatar(context: Context): Boolean =
+        updatedAt(context) > 0L && file(context).let { it.isFile && it.length() > 0L }
 
-    /** 读头像；没有则返回 null。文件未变化时直接命中内存缓存。 */
+    /**
+     * 读头像；没有则返回 null。文件未变化时直接命中内存缓存。
+     * 与 [hasAvatar] 同一口径：更新时间 <= 0（从未设置/已删除墓碑）或
+     * 文件为空都算没有头像——旧实现此时仍把残留文件画出来，账号页
+     * 显示「无头像、无清除按钮」，工具栏却还顶着旧头像。
+     */
     fun loadBitmap(context: Context): Bitmap? {
         val f = file(context)
-        if (!f.isFile) {
+        val stamp = updatedAt(context)
+        if (stamp <= 0L || !f.isFile || f.length() == 0L) {
             cached = null
             cachedStamp = -1L
             return null
         }
-        val stamp = updatedAt(context).takeIf { it > 0L } ?: f.lastModified()
-        cached?.takeIf { stamp == cachedStamp }?.let { return it }
-        val bitmap = runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() ?: return null
+        cached?.takeIf { stamp == cachedStamp && !it.isRecycled }?.let { return it }
+        val bitmap = runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()
+        if (bitmap == null) {
+            // 文件损坏：清缓存，避免下次仍按旧 stamp 命中已失效的图
+            cached = null
+            cachedStamp = -1L
+            return null
+        }
         cached = bitmap
         cachedStamp = stamp
         return bitmap
@@ -68,22 +82,46 @@ object AvatarStore {
         val decoded = resolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, options)
         } ?: return false
-        write(context, centerSquare(decoded, TARGET_PX), System.currentTimeMillis())
+        // 相册原图常带 EXIF 方向（竖拍照片像素横存）：不转正头像会侧躺
+        val orientation = runCatching {
+            resolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+        write(
+            context,
+            centerSquare(applyExifOrientation(decoded, orientation), TARGET_PX),
+            System.currentTimeMillis(),
+        )
     }.getOrDefault(false)
 
     /** 同步下来时使用：按远端时间戳落盘，不覆盖更新时间。 */
     fun saveFromBase64(context: Context, base64: String, updatedAt: Long): Boolean = runCatching {
-        if (base64.isBlank()) return false
+        // 时间戳 <= 0 不是有效头像（与 hasAvatar/loadBitmap 口径一致）
+        if (base64.isBlank() || updatedAt <= 0L) return false
         val bytes = Base64.decode(base64, Base64.DEFAULT)
         if (bytes.isEmpty()) return false
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
+        // 先读尺寸再采样解码：云端数据不可信，整图直解大图会 OOM
+        //（saveFromUri 一直有采样，这里此前没有）
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, TARGET_PX)
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            ?: return false
         write(context, centerSquare(decoded, TARGET_PX), updatedAt)
     }.getOrDefault(false)
 
     /** 上传用：整张 JPEG 的 base64（无换行）。 */
     fun encodeBase64(context: Context): String? = runCatching {
+        // 与 hasAvatar 同口径：已删除（墓碑时间）后残留文件不许再上传复活
+        if (!hasAvatar(context)) return null
         val f = file(context)
-        if (!f.isFile || f.length() == 0L) return null
         Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
     }.getOrNull()
 
@@ -99,13 +137,24 @@ object AvatarStore {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, "$FILE_NAME.tmp")
         // 先写临时文件再改名：同步 / 选择过程中被读取时不会看到半张图
-        FileOutputStream(tmp).use { out ->
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) return false
-        }
-        if (target.exists() && !target.delete()) return false
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
+        val compressed = runCatching {
+            FileOutputStream(tmp).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+            }
+        }.getOrDefault(false)
+        if (!compressed || tmp.length() == 0L) {
             tmp.delete()
+            return false
+        }
+        // 直接 rename 覆盖旧图（同目录原子替换）：旧实现先删旧图再改名，
+        // 改名/复制失败时旧头像已没了、更新时间却没变，状态自相矛盾
+        if (!tmp.renameTo(target)) {
+            val copied = runCatching {
+                tmp.copyTo(target, overwrite = true)
+                target.length() > 0L
+            }.getOrDefault(false)
+            tmp.delete()
+            if (!copied) return false
         }
         BoardPreferences(context).avatarUpdatedAt = updatedAt
         invalidate()
@@ -115,6 +164,30 @@ object AvatarStore {
     private fun invalidate() {
         cached = null
         cachedStamp = -1L
+    }
+
+    /** 按 EXIF 方向转正（含镜像）；普通方向原样返回 */
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
     }
 
     private fun sampleSize(width: Int, height: Int, target: Int): Int {

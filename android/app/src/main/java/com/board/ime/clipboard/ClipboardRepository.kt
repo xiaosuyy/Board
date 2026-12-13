@@ -98,6 +98,9 @@ class ClipboardRepository(
     /** 串行化抓取：系统的剪贴板回调可能连续触发多次 */
     private val captureLock = Mutex()
 
+    /** 串行化推送队列的删旧+入队，避免并发时留下两条或误删对方的新任务 */
+    private val pushLock = Mutex()
+
     /**
      * 图片 PNG 仓库：**由文字仓库的父目录派生**（`<files>/clipboard-images`），
      * 因此**不需要改动任何调用点的构造函数**。
@@ -147,7 +150,7 @@ class ClipboardRepository(
         limit: Int = DEFAULT_LIMIT,
         remoteOnly: Boolean = false,
     ): Flow<List<ClipboardSummary>> {
-        val keyword = query.trim()
+        val keyword = query.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         return when {
             keyword.isEmpty() && remoteOnly -> dao.observeRemoteCurrent(limit)
             keyword.isEmpty() -> dao.observeActive(limit)
@@ -396,10 +399,6 @@ class ClipboardRepository(
         if (text.isBlank()) return null
         val hash = remoteHash?.takeIf { it.isNotBlank() } ?: ClipboardHasher.hash(text)
 
-        // 先登记抑制：写入后系统剪贴板回调不该再触发上传
-        suppressCapture(hash)
-        lastRemoteHash = hash
-
         captureLock.withLock {
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(hash)
@@ -416,9 +415,16 @@ class ClipboardRepository(
                     )
                     return null
                 }
+                // 墓碑判定通过、确实要落库后才登记回环抑制：
+                // 被墓碑挡住时 Board 不会写系统剪贴板，提前登记会让用户
+                // 之后真复制同一内容也被当成同步回环永久抑制
+                suppressCapture(hash)
+                lastRemoteHash = hash
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 return dao.findSummaryById(existing.id)
             }
+            suppressCapture(hash)
+            lastRemoteHash = hash
             val stored = store(text, hash)
             val id = dao.insert(
                 ClipboardItem(
@@ -575,10 +581,6 @@ class ClipboardRepository(
         val processed = ClipboardImageCodec.processRaw(remoteBytes) ?: return null
         val localHash = processed.hash
 
-        // 先登记抑制：写入后系统剪贴板回调不该再触发上传
-        suppressCapture(localHash)
-        lastRemoteHash = localHash
-
         return captureLock.withLock {
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(remoteHash)
@@ -595,10 +597,14 @@ class ClipboardRepository(
                     )
                     return@withLock RemoteImageApplied(null, localHash)
                 }
+                suppressCapture(localHash)
+                lastRemoteHash = localHash
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 return@withLock RemoteImageApplied(dao.findSummaryById(existing.id), localHash)
             }
             val file = store.write(remoteHash, processed.bytes) ?: return@withLock null
+            suppressCapture(localHash)
+            lastRemoteHash = localHash
             val id = dao.insert(
                 ClipboardItem(
                     content = "",
@@ -680,7 +686,15 @@ class ClipboardRepository(
         val removed = dao.deleteExpired(cutoff, protectedHash, protectFiles)
         if (removed <= 0) return@runCatching 0
 
-        paths.forEach { path -> if (path.isNotEmpty()) runCatching { File(path).delete() } }
+        // 删文件前复核引用：同文件可能被另一条存活记录共享（同 hash 重复行），
+        // 或条目在取路径与删除之间被 touch 复活——仍被引用的绝不删
+        val stillReferenced = runCatching { dao.allFilePaths().toSet() }
+            .getOrDefault(paths.toSet())
+        paths.forEach { path ->
+            if (path.isNotEmpty() && path !in stillReferenced) {
+                runCatching { File(path).delete() }
+            }
+        }
 
         val store = imageStore
         if (store != null) {
@@ -722,6 +736,9 @@ class ClipboardRepository(
 
     /** 本机成功上传后，本地这条就是「服务器当前内容」 */
     suspend fun markRemoteCurrentById(id: Long) {
+        // 条目已删/不存在时不先清掉现有云端标记（清了就找不回来）
+        val target = dao.findSummaryById(id)
+        if (target == null || target.isDeleted) return
         dao.clearRemoteCurrent()
         dao.setRemoteCurrent(id)
         SyncLog.event(SyncEvent.UPLOAD, "本机已上传，标记为云端当前内容 id=$id")
@@ -754,6 +771,13 @@ class ClipboardRepository(
         require(text.isNotEmpty()) { "剪贴板内容为空" }
         val now = System.currentTimeMillis()
         val hash = ClipboardHasher.hash(text)
+        // 同内容只留一条：重复 addLocal 旧实现每次新建一行（同 hash 多行
+        // 还会让文件引用/去重判断互相打架）
+        dao.findSummaryByHash(hash)?.let { existing ->
+            dao.touchAndRestore(id = existing.id, updatedAt = now)
+            enqueueClipboardPush(existing.id)
+            return existing.id
+        }
         val stored = store(text, hash)
         val id = dao.insert(
             ClipboardItem(
@@ -795,16 +819,18 @@ class ClipboardRepository(
      */
     suspend fun enqueueClipboardPush(itemId: Long) {
         val queue = syncOperationDao ?: return
-        queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.PENDING)
-        // 旧 FAILED 同样被新内容取代：留着会在重试时把旧剪贴板推回去覆盖新状态
-        queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.FAILED)
-        queue.enqueue(
-            SyncOperation(
-                entityType = SyncEntityType.CLIPBOARD,
-                entityId = itemId.toString(),
-                operation = SyncOperationAction.UPDATE,
-            ),
-        )
+        pushLock.withLock {
+            queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.PENDING)
+            // 旧 FAILED 同样被新内容取代：留着会在重试时把旧剪贴板推回去覆盖新状态
+            queue.deleteByTypeAndStatus(SyncEntityType.CLIPBOARD, SyncOperationStatus.FAILED)
+            queue.enqueue(
+                SyncOperation(
+                    entityType = SyncEntityType.CLIPBOARD,
+                    entityId = itemId.toString(),
+                    operation = SyncOperationAction.UPDATE,
+                ),
+            )
+        }
     }
 
     // ---------------------------------------------------------------- 操作
@@ -865,7 +891,10 @@ class ClipboardRepository(
         val removed = dao.purgeDeleted()
         val store = contentStore
         if (store != null) {
-            paths.forEach { store.delete(it) }
+            // 同一文件可能仍被存活记录引用（同 hash 重复行）：只删无人引用的
+            val referenced = runCatching { dao.allFilePaths().toSet() }
+                .getOrDefault(paths.toSet())
+            paths.forEach { if (it !in referenced) store.delete(it) }
         }
         // 顺手回收没有记录引用的孤儿文件
         if (store != null) {
@@ -992,11 +1021,14 @@ class ClipboardRepository(
             text
         }
         val compact = head.replace(WHITESPACE, " ").trim()
-        return if (compact.length <= PREVIEW_MAX_LENGTH) {
-            compact
-        } else {
-            compact.take(PREVIEW_MAX_LENGTH) + "…"
+        if (compact.length <= PREVIEW_MAX_LENGTH) return compact
+        var end = PREVIEW_MAX_LENGTH
+        if (Character.isHighSurrogate(compact[end - 1]) &&
+            Character.isLowSurrogate(compact[end])
+        ) {
+            end--
         }
+        return compact.take(end) + "…"
     }
 
     companion object {

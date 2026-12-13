@@ -419,7 +419,10 @@ class PhrasesPanel @JvmOverloads constructor(
                     // rawY 是主手指的屏幕坐标；多指时按 pointer 偏移校正
                     val rawY = event.rawY +
                         (event.getY(pointerIndex) - event.getY(0))
-                    wrapperView?.translationY = rawY - downRawY
+                    // 夹在列表范围内：拖出面板很远时条目不飞出屏幕找不回来
+                    val maxTravel = (list.height).toFloat().coerceAtLeast(0f)
+                    wrapperView?.translationY =
+                        (rawY - downRawY).coerceIn(-maxTravel, maxTravel)
                     true
                 }
 

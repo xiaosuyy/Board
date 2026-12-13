@@ -109,6 +109,9 @@ private class EmojiGridView(context: Context) : View(context) {
     private var items: List<String> = emptyList()
     private var pressedIndex = -1
 
+    /** 列数按宽度自适应：窄窗（悬浮/分屏）少列保格宽，emoji 不互相压叠 */
+    private var columns = COLUMNS
+
     private val cellHeight = (CELL_HEIGHT_DP * resources.displayMetrics.density).toInt()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
@@ -150,7 +153,12 @@ private class EmojiGridView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        val rows = (items.size + COLUMNS - 1) / COLUMNS
+        if (width > 0) {
+            val minCell = (MIN_CELL_DP * resources.displayMetrics.density).toInt()
+                .coerceAtLeast(1)
+            columns = (width / minCell).coerceIn(MIN_COLUMNS, COLUMNS)
+        }
+        val rows = (items.size + columns - 1) / columns
         setMeasuredDimension(
             width,
             resolveSize(rows * cellHeight, heightMeasureSpec),
@@ -161,17 +169,17 @@ private class EmojiGridView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (items.isEmpty() || width <= 0) return
 
-        val cellWidth = width.toFloat() / COLUMNS
+        val cellWidth = width.toFloat() / columns
         val clip = canvas.clipBounds
-        val rows = (items.size + COLUMNS - 1) / COLUMNS
+        val rows = (items.size + columns - 1) / columns
         val firstRow = (clip.top / cellHeight).coerceAtLeast(0)
         val lastRow = ((clip.bottom + cellHeight - 1) / cellHeight).coerceAtMost(rows)
         val radius = theme.radiusSmall
 
         for (row in firstRow until lastRow) {
             val top = (row * cellHeight).toFloat()
-            for (column in 0 until COLUMNS) {
-                val index = row * COLUMNS + column
+            for (column in 0 until columns) {
+                val index = row * columns + column
                 if (index >= items.size) break
                 if (index == pressedIndex) {
                     canvas.drawRoundRect(
@@ -240,15 +248,17 @@ private class EmojiGridView(context: Context) : View(context) {
 
     private fun indexAt(x: Float, y: Float): Int {
         if (x < 0 || y < 0 || x >= width || y >= height) return -1
-        val cellWidth = width.toFloat() / COLUMNS
-        val column = (x / cellWidth).toInt()
+        val cellWidth = width.toFloat() / columns
+        val column = (x / cellWidth).toInt().coerceAtMost(columns - 1)
         val row = (y / cellHeight).toInt()
-        val index = row * COLUMNS + column
+        val index = row * columns + column
         return if (index in items.indices) index else -1
     }
 
     private companion object {
         const val COLUMNS = 8
+        const val MIN_COLUMNS = 4
+        const val MIN_CELL_DP = 40
         const val CELL_HEIGHT_DP = 46
         const val EMOJI_TEXT_SCALE = 1.35f
     }

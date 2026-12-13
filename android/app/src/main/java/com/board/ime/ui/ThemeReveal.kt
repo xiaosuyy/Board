@@ -108,7 +108,11 @@ object ThemeReveal {
 
     /** 圆心钳制到源 bounds 内；无按下点（-1）或越界时回退中心/边缘，不让圆心飞出画面 */
     internal fun clampCenter(center: Float, size: Int): Float =
-        if (center == -1f || size <= 0) size / 2f else center.coerceIn(0f, size.toFloat())
+        if (!center.isFinite() || center == -1f || size <= 0) {
+            size / 2f
+        } else {
+            center.coerceIn(0f, size.toFloat())
+        }
 
     private const val OVERLAY_TAG = "board_theme_reveal_overlay"
 
@@ -171,6 +175,12 @@ object ThemeReveal {
         }
         // 连点（无障碍/程序化触发能绕过覆盖层触摸拦截）：先取消上一轮，
         // 避免两层快照叠加、旧动画结束时把新覆盖层一起带走
+        // 覆盖层只能挂 FrameLayout（decor / keyboardRoot 都是）：挂进
+        // LinearLayout 等流式布局会占位把内容顶走，此时直接硬切
+        if (parent !is FrameLayout) {
+            snapshot.recycle()
+            return
+        }
         cancelExisting(parent)
         val (width, height) = destSize(snapshot.sourceWidth, snapshot.sourceHeight)
         val cx = clampCenter(centerX, width)
@@ -180,11 +190,7 @@ object ThemeReveal {
         // 固定源尺寸 + 居中：parent 与源同尺寸时与左上对齐无异；
         // 设置页重建后尺寸变化（旋转/折叠屏）时快照居中、不拉伸变形，
         // 露出的边缘直接是新主题。绝不用 MATCH_PARENT 撑大 wrap_content 的键盘根。
-        val params = if (parent is FrameLayout) {
-            FrameLayout.LayoutParams(width, height, Gravity.CENTER)
-        } else {
-            ViewGroup.LayoutParams(width, height)
-        }
+        val params = FrameLayout.LayoutParams(width, height, Gravity.CENTER)
         try {
             parent.addView(overlay, params)
         } catch (t: Throwable) {

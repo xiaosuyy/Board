@@ -22,9 +22,6 @@ class TranslationCredentialStore(context: Context) {
 
     private val appContext = context.applicationContext
 
-    private val plain: SharedPreferences =
-        appContext.getSharedPreferences(PLAIN_FILE, Context.MODE_PRIVATE)
-
     /** 加密存储是否可用（设置页要如实显示） */
     val secureStorageAvailable: Boolean
         get() = securePrefs != null
@@ -48,11 +45,18 @@ class TranslationCredentialStore(context: Context) {
     /** 加密存储不可用时的内存兜底（配置只保留在本次会话） */
     private var memorySettings: TranslationSettings? = null
 
+    /** 加密存储读/写失败过：此时才允许内存兜底（否则清除后旧内存副本会复活凭据） */
+    @Volatile
+    private var secureBroken = false
+
     /** 配置读取：两种服务商共用一份加密存储，正文永远不在这里 */
     fun load(): TranslationSettings {
-        val fallback = memorySettings
+        // 先读一次触发 secureBroken 判定，再决定是否允许内存兜底；
+        // 加密存储健康时只认它：键不存在 = 已清除，绝不拿内存旧副本复活
+        val providerRaw = read(KEY_PROVIDER)
+        val fallback = if (securePrefs == null || secureBroken) memorySettings else null
         return TranslationSettings(
-            kind = TranslationProviderKind.fromId(read(KEY_PROVIDER)) ?: fallback?.kind
+            kind = TranslationProviderKind.fromId(providerRaw) ?: fallback?.kind
                 ?: TranslationProviderKind.BAIDU,
             appId = read(KEY_APP_ID) ?: fallback?.appId.orEmpty(),
             secret = read(KEY_SECRET) ?: fallback?.secret.orEmpty(),
@@ -75,7 +79,10 @@ class TranslationCredentialStore(context: Context) {
                 .putString(KEY_API_KEY, normalized.apiKey)
                 .putString(KEY_MODEL, normalized.model)
                 .apply()
-        }.onFailure { Log.e(TAG, "写入翻译配置失败", it) }
+        }.onFailure {
+            secureBroken = true
+            Log.e(TAG, "写入翻译配置失败", it)
+        }
     }
 
     /** 只切换服务商，不动机密字段（设置页切换单选时用） */
@@ -88,6 +95,7 @@ class TranslationCredentialStore(context: Context) {
 
     fun clear() {
         memorySettings = null
+        secureBroken = false
         runCatching { securePrefs?.edit()?.clear()?.apply() }
             .onFailure { Log.e(TAG, "清空翻译配置失败", it) }
     }
@@ -97,16 +105,16 @@ class TranslationCredentialStore(context: Context) {
         return try {
             source.getString(key, null)
         } catch (throwable: Throwable) {
-            // 解密失败 / 文件损坏：丢掉这个加密文件，下次重新建一个可用的
-            Log.e(TAG, "读取翻译凭据失败，已丢弃损坏的加密存储", throwable)
-            runCatching { appContext.deleteSharedPreferences(SECURE_FILE) }
+            // 不删加密文件：瞬时 Keystore 故障删文件 = 凭据永久丢失；
+            // 且同实例的 prefs 内存缓存会在下次 apply 时把已删内容写回
+            secureBroken = true
+            Log.e(TAG, "读取翻译凭据失败，本次会话改用内存兜底", throwable)
             null
         }
     }
 
     private companion object {
         const val TAG = "BoardTranslate"
-        const val PLAIN_FILE = "board_translation"
         const val SECURE_FILE = "board_translation_secure"
         const val KEY_PROVIDER = "provider"
         const val KEY_APP_ID = "app_id"
@@ -155,6 +163,11 @@ data class TranslationSettings(
             TranslationProviderKind.OPENAI -> openAiReady
         }
 
+    /** 密钥绝不进日志：toString 脱敏 */
+    override fun toString(): String =
+        "TranslationSettings(kind=$kind, appId=${if (appId.isBlank()) "" else "***"}, " +
+            "secret=***, baseUrl=$baseUrl, apiKey=***, model=$model)"
+
     fun normalized(): TranslationSettings = copy(
         appId = appId.trim(),
         secret = secret.trim(),
@@ -171,4 +184,6 @@ data class TranslationCredentials(
 ) {
     val isComplete: Boolean
         get() = appId.isNotBlank() && secret.isNotBlank()
+
+    override fun toString(): String = "TranslationCredentials(appId=***, secret=***)"
 }

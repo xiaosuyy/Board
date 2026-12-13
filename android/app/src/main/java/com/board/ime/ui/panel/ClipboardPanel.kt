@@ -126,6 +126,8 @@ class ClipboardPanel @JvmOverloads constructor(
     private var swallowingGesture = false
     /** 全文加载 token：迟到回调不覆盖新详情 */
     private var detailToken = 0L
+    private var lastInsertAtMs = 0L
+    private var lastInsertId = -1L
     private var pendingTheme: KeyboardTheme? = null
 
     /** 最近一次真正画出来的「结构 + 内容」指纹，用来跳过无意义的整树重建 */
@@ -626,6 +628,13 @@ class ClipboardPanel @JvmOverloads constructor(
             binder.thumbHash = null
         }
         binders.clear()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // detach 时清了 binders/缩略图并置空 renderedKey：重挂主动重建，
+        // 不依赖宿主恰好再 submit 一次（否则卡片在、缩略图/增量索引不在）
+        if (renderedKey == null) render()
     }
 
     override fun onDetachedFromWindow() {
@@ -1147,6 +1156,11 @@ class ClipboardPanel @JvmOverloads constructor(
         // 编辑模式只做删除 / 清空管理：点卡片（及详情里的「插到输入框」）一律不上屏，
         // 避免用户在批量整理时误触把内容打进输入框。
         if (editMode) return
+        // 连点防重：详情「插到输入框」不关面板，双击会把全文插两遍
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lastInsertId == item.id && now - lastInsertAtMs < 300L) return
+        lastInsertId = item.id
+        lastInsertAtMs = now
         onInsert?.invoke(item)
     }
 

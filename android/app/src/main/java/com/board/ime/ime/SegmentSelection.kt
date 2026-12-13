@@ -63,16 +63,24 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         val exact = ArrayList<Pair<Candidate, Int>>()
         val seen = HashSet<String>()
         for (candidate in candidates) {
+            // 提示 / 禁用 / 空文本不是可选候选，不能进段候选栏
+            if (candidate.isHint || !candidate.enabled || candidate.text.isEmpty()) continue
             val codeSyllables = candidate.code.split(' ', '\'')
                 .map { normalize(it) }.filter { it.isNotEmpty() }
             val matches = if (codeSyllables.isNotEmpty()) {
-                // 音节数必须相等：xian 段不混入 xi an 双字词
-                (codeSyllables.size == segment.syllables.size &&
-                    codeSyllables.joinToString("") == target) ||
+                // 单音节段音节数必须相等：xian 段不混入 xi an 双字词。
+                // 合并段（xi|an 长按合并）是整块字母：先（xian）与
+                // 西安（xi an）都覆盖整块，都要放行——旧实现要求编码
+                // 音节数等于合并前段数，合并后先永远选不到。
+                (codeSyllables.joinToString("") == target &&
+                    (segment.syllables.size > 1 || codeSyllables.size == 1)) ||
                     (residual && CandidateRanking.matchesAbbreviation(target, candidate.code))
             } else if (residual) {
                 // 无编码候选（自定义词）：字数在 2..残段字母数之间估算
                 countWordChars(candidate.text) in 2..target.length
+            } else if (segment.syllables.size > 1) {
+                // 合并段无编码候选：单字（先）到段数个字（西安）都算覆盖整块
+                countWordChars(candidate.text) in 1..segment.syllables.size
             } else {
                 countWordChars(candidate.text) == segment.syllables.size
             }
@@ -90,6 +98,7 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         if (!allowFallback) return exact + fuzzyCandidates(candidates, target, seen)
         val out = ArrayList(exact)
         for (candidate in candidates) {
+            if (candidate.isHint || !candidate.enabled || candidate.text.isEmpty()) continue
             if (candidate.text in seen) continue
             val codeSyllables = candidate.code.split(' ', '\'')
                 .map { normalize(it) }.filter { it.isNotEmpty() }
@@ -113,10 +122,14 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         val segment = segments.getOrNull(focus) ?: return emptyList()
         val out = ArrayList<Pair<Candidate, Int>>()
         for (candidate in candidates) {
+            if (candidate.isHint || !candidate.enabled || candidate.text.isEmpty()) continue
             if (candidate.text in seen) continue
             val codeSyllables = candidate.code.split(' ', '\'')
                 .map { normalize(it) }.filter { it.isNotEmpty() }
-            if (codeSyllables.size != segment.syllables.size) continue
+            // 合并段的模糊候选编码音节数可与合并前段数不同（整块对齐判定）
+            if (segment.syllables.size == 1 &&
+                codeSyllables.size != segment.syllables.size
+            ) continue
             if (CandidateRanking.isFuzzyCandidate(target, candidate.code)) {
                 if (seen.add(candidate.text)) out += candidate to 1
             }
@@ -153,11 +166,13 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
      */
     fun applyChoice(text: String, consume: Int) {
         if (focus !in segments.indices) return
+        // consume 至少覆盖焦点段本身：0 / 负数会让焦点倒退回未选段打转
+        val covered = consume.coerceAtLeast(1)
         segments[focus].chosen = text
-        for (i in focus + 1 until minOf(focus + consume, segments.size)) {
+        for (i in focus + 1 until minOf(focus + covered, segments.size)) {
             segments[i].chosen = ""
         }
-        val next = (focus + consume until segments.size).firstOrNull { !segments[it].isChosen }
+        val next = (focus + covered until segments.size).firstOrNull { !segments[it].isChosen }
             ?: segments.indices.firstOrNull { !segments[it].isChosen }
         if (next != null) focus = next
     }
@@ -165,8 +180,22 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
     /** 重新选已选段：清除该段已选状态并聚焦。 */
     fun reopenSegment(index: Int) {
         if (index !in segments.indices) return
-        segments[index].chosen = null
-        focus = index
+        // 点 / 删到多段词覆盖出的空段：真正要重开的是持有文本的段，
+        // 只清空段会让词文本段仍已选、尾段却变回拼音，状态撕裂
+        var owner = index
+        if (segments[owner].chosen == "") {
+            while (owner > 0 && segments[owner - 1].chosen == "") owner--
+            if (owner > 0 && segments[owner - 1].chosen != null) owner--
+        }
+        segments[owner].chosen = null
+        // 多段词覆盖出的空已选段一并恢复，否则它们永远「已选」，
+        // 整串完成判定 / 上屏文本都会缺字
+        var i = owner + 1
+        while (i < segments.size && segments[i].chosen == "") {
+            segments[i].chosen = null
+            i++
+        }
+        focus = owner
     }
 
     /**
@@ -178,7 +207,13 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         if (focus !in segments.indices) return segments.isNotEmpty()
         val segment = segments[focus]
         if (segment.isChosen) {
-            segment.chosen = null
+            reopenSegment(focus)
+            return true
+        }
+        if (segment.syllables.isEmpty()) {
+            segments.removeAt(focus)
+            if (segments.isEmpty()) return false
+            focus = minOf(focus, segments.lastIndex)
             return true
         }
         val last = segment.syllables.last()
@@ -216,7 +251,10 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         val splitParts = when {
             segment.syllables.size > 1 -> segment.syllables.toList()
             isResidual(segment) && segment.pinyin.length > 1 ->
+                // zh/ch/sh/ng 本身就是一个声母整体，拆不出更多段：
+                // 返回单元素会让长按原地打转、永远合并不了下一段
                 residualLetterParts(segment.pinyin.lowercase())
+                    .takeIf { it.size > 1 }
             else -> null
         }
         if (splitParts != null) {

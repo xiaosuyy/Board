@@ -192,7 +192,7 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     /** 胶囊皮肤判定：带底行专属色的皮肤（粉白胶囊） */
-    private val capsuleSkin: Boolean get() = theme.bottomKeyBackground != null
+    private val capsuleSkin: Boolean get() = theme.toolbarCapsuleBackground != null
 
     private fun startKeyPressAnim(index: Int, pressed: Boolean) {
         if (!capsuleSkin || index < 0) return
@@ -713,11 +713,11 @@ class KeyboardView @JvmOverloads constructor(
 
     /** 侧壁色：键面色向深处压一档（白键→灰粉侧壁，粉底行→深粉侧壁，深色版→更深） */
     private fun capsuleSideColor(faceColor: Int, bottom: Boolean = false): Int {
-        // 深色版键面已是浅灰（整体降亮度），侧壁按键面亮度走浅色档不压黑边；
-        // 底行深色模式仍浅粉，侧壁也保持浅色档
+        // 深色键面侧壁压深约 28%：与键面、背景板都拉开一档，厚度边看得见
+        // 又不沉到与背景同色；底行深色模式仍浅粉，侧壁保持浅色档 16%
         val lum = (0.299f * Color.red(faceColor) + 0.587f * Color.green(faceColor) +
             0.114f * Color.blue(faceColor)) / 255f
-        return blendColor(faceColor, Color.BLACK, if (theme.isDark && !bottom && lum < 0.35f) 0.42f else 0.16f)
+        return blendColor(faceColor, Color.BLACK, if (theme.isDark && !bottom && lum < 0.35f) 0.28f else 0.16f)
     }
 
     /** 内容投影色（文字/图标浮起感） */

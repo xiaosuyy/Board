@@ -39,7 +39,12 @@ object CapsuleFont {
         synchronized(this) {
             cached?.let { return it }
             if (failed) return null
-            if (onReady != null) listeners[owner ?: onReady] = onReady
+            if (onReady != null) {
+                listeners[owner ?: onReady] = onReady
+            } else if (owner != null) {
+                // 明确不要回调时注销旧登记，不留悬空引用
+                listeners.remove(owner)
+            }
             if (loading) return null
             loading = true
         }
@@ -74,8 +79,15 @@ object CapsuleFont {
         fallback: Typeface,
         owner: Any? = null,
         onReady: (() -> Unit)? = null,
-    ): Typeface =
-        if (enabled) get(context, owner, onReady) ?: fallback else fallback
+    ): Typeface {
+        if (!enabled) {
+            // 切走粉白（如换白胶囊）后注销待回调：字体就绪不再回头
+            // 刷新已换主题的视图，也不长期持有已销毁的设置页预览
+            if (owner != null) synchronized(this) { listeners.remove(owner) }
+            return fallback
+        }
+        return get(context, owner, onReady) ?: fallback
+    }
 
     /** 只取已缓存字体、不触发加载不登记回调（逐格绑定等高频路径用）。 */
     fun cachedOrNull(): Typeface? = cached

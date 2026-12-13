@@ -36,9 +36,18 @@ object CapsuleSurface {
         depthDp: Float = 2.5f,
         faceOut: RectF? = null,
     ) {
-        val depth = depthDp * density
-        // 深色胶囊面已是浅灰（整体降亮度）：侧壁/投影按表面亮度走浅色档，
-        // 不因 isDark 就压黑边
+        // 退化尺寸/坏 density 直接不画：负高表面矩形会让 drawRoundRect 异常
+        if (rect.width() <= 0f || rect.height() <= 0f ||
+            !density.isFinite() || density <= 0f || !radius.isFinite()
+        ) {
+            faceOut?.set(rect)
+            return
+        }
+        val safeRadius = radius.coerceAtLeast(0f)
+        // 厚度不超过整块高度一半，矮条（如极小面板）表面不被厚度吃掉
+        val depth = (depthDp * density).coerceIn(0f, rect.height() / 2f)
+        // 深色胶囊面是带色相的深面（梅紫/蓝灰）：侧壁按表面亮度分档，
+        // 深面压 28% 与背景拉开，亮面（浅粉底行等）压 16%
         val lum = (0.299f * Color.red(color) + 0.587f * Color.green(color) +
             0.114f * Color.blue(color)) / 255f
         val darkSurface = isDark && lum < 0.35f
@@ -59,17 +68,17 @@ object CapsuleSurface {
                 rect.right + spread,
                 rect.bottom + offsetY - depth,
             )
-            canvas.drawRoundRect(shadowRect, radius, radius, paint)
+            canvas.drawRoundRect(shadowRect, safeRadius, safeRadius, paint)
         }
 
         // 底部厚度侧壁：深一号整块，表面盖住上部只露底部一截
-        paint.color = blendTowardBlack(color, if (darkSurface) 0.42f else 0.16f)
-        canvas.drawRoundRect(rect, radius, radius, paint)
+        paint.color = blendTowardBlack(color, if (darkSurface) 0.28f else 0.16f)
+        canvas.drawRoundRect(rect, safeRadius, safeRadius, paint)
 
         // 表面
         val face = faceOut ?: shadowRect
         face.set(rect.left, rect.top, rect.right, rect.bottom - depth)
-        val faceRadius = minOf(radius, face.height() / 2f)
+        val faceRadius = minOf(safeRadius, face.height() / 2f).coerceAtLeast(0f)
         paint.color = color
         canvas.drawRoundRect(face, faceRadius, faceRadius, paint)
 
@@ -92,13 +101,20 @@ object CapsuleSurface {
 
     /** 顶部条统一入口：8dp/5dp 内缩的立体白胶囊（工具栏/候选/各页眉同款） */
     fun drawTopBar(canvas: Canvas, width: Int, height: Int, color: Int, isDark: Boolean, density: Float) {
-        if (width <= 0 || height <= 0) return
-        topBarRect.set(8f * density, 5f * density, width - 8f * density, height - 5f * density)
+        if (width <= 0 || height <= 0 || !density.isFinite() || density <= 0f) return
+        // 内缩不超过宽高一半：极窄/极矮时矩形不翻转
+        val insetX = minOf(8f * density, width / 2f)
+        val insetY = minOf(5f * density, height / 2f)
+        topBarRect.set(insetX, insetY, width - insetX, height - insetY)
         draw(canvas, topBarRect, topBarRect.height() / 2f, color, isDark, density)
     }
 
     private fun blendTowardBlack(color: Int, amount: Float): Int {
         fun ch(c: Int): Int = (c * (1f - amount)).toInt().coerceIn(0, 255)
-        return Color.rgb(ch(Color.red(color)), ch(Color.green(color)), ch(Color.blue(color)))
+        // 保留原 alpha：侧壁与表面同透明度，不出现半透明面配实心边
+        return Color.argb(
+            Color.alpha(color),
+            ch(Color.red(color)), ch(Color.green(color)), ch(Color.blue(color)),
+        )
     }
 }

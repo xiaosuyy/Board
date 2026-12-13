@@ -240,7 +240,8 @@ class VoiceInputEngine(
                                 // 让最终识别尽快拿到锁
                                 if (isLive(session) && session.recording) {
                                     val text = recognize(rec, snapshot)
-                                    if (text.isNotBlank()) {
+                                    // 解码期间用户已松开：不再发 Partial 把 UI 拉回录音态
+                                    if (text.isNotBlank() && session.recording) {
                                         emit(session, VoiceRecognitionEvent.Partial(text))
                                     }
                                 }
@@ -252,7 +253,11 @@ class VoiceInputEngine(
                 }
             }
 
-            // 4) 停止收音（只释放本会话的 AudioRecord，不碰新会话的）
+            // 4) 停止收音前先排空硬件缓冲：模型加载期间 / 松开瞬间已录下
+            // 但还没被 read 到的尾音不能丢（否则短句会被判 TooShort）
+            if (session.finalize && !session.cancelled) {
+                drainBufferedAudio(ar, pcm)
+            }
             stopAndReleaseAudioRecord(session)
 
             // 5) 最终识别（仅正常结束；取消或已被新会话取代都不发结果）
@@ -378,7 +383,8 @@ class VoiceInputEngine(
             AudioFormat.ENCODING_PCM_16BIT,
         )
         // 大缓冲（至少 4 秒）：模型加载期间硬件继续累积，不丢开头
-        val size = maxOf(min * 8, sampleRate * 4)
+        // 16bit 单声道每秒 sampleRate*2 字节；4 秒 = sampleRate*8
+        val size = maxOf(min * 8, sampleRate * 8)
         AudioRecord(
             MediaRecorder.AudioSource.MIC,
             sampleRate,
@@ -386,7 +392,25 @@ class VoiceInputEngine(
             AudioFormat.ENCODING_PCM_16BIT,
             size,
         )
-    }.getOrNull()
+    }.getOrNull()?.also { record ->
+        // 构造成功但未初始化（权限被收回 / 设备忙）：释放后按失败处理，
+        // 不能把一个 read 永远报错的录音器当可用麦克风
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { record.release() }
+        }
+    }?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+
+    /** 非阻塞排空 AudioRecord 缓冲里已录下的音频（上限即录音总上限） */
+    private fun drainBufferedAudio(ar: AudioRecord, pcm: ByteArrayOutputStream) {
+        val buffer = ByteArray(sampleRate / 10 * 2)
+        while (pcm.size() < MAX_PCM_BYTES) {
+            val n = runCatching {
+                ar.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+            }.getOrDefault(-1)
+            if (n <= 0) break
+            pcm.write(buffer, 0, minOf(n, MAX_PCM_BYTES - pcm.size()))
+        }
+    }
 
     private fun stopAndReleaseAudioRecord(session: Session) {
         val ar = session.audioRecord ?: return

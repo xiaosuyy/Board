@@ -48,6 +48,10 @@ class WebDavConfigStore(context: Context) {
     /** 加密存储不可用时的内存兜底 */
     private var memoryPassword: String = ""
 
+    /** 加密存储读/写失败过：此时才允许内存兜底（否则清除后旧内存副本会复活密码） */
+    @Volatile
+    private var secureBroken = false
+
     /**
      * 读取配置。**任何异常都不能抛出去**：
      * 加密存储的解密可能在真机上失败（换机、恢复备份、Keystore 被重置等），
@@ -60,7 +64,10 @@ class WebDavConfigStore(context: Context) {
         val autoSync = runCatching { plain.getBoolean(KEY_AUTO_SYNC, false) }.getOrDefault(false)
         val allowCleartext = runCatching { plain.getBoolean(KEY_ALLOW_CLEARTEXT, false) }
             .getOrDefault(false)
-        val password = readString(securePrefs, KEY_PASSWORD) ?: memoryPassword
+        // 加密存储健康时只认它：键不存在 = 已清除，绝不拿内存旧副本复活
+        val storedPassword = readString(securePrefs, KEY_PASSWORD)
+        val password = storedPassword
+            ?: if (securePrefs == null || secureBroken) memoryPassword else ""
         return WebDavConfig(
             baseUrl = baseUrl,
             username = username,
@@ -76,9 +83,11 @@ class WebDavConfigStore(context: Context) {
         return try {
             source.getString(key, null)
         } catch (throwable: Throwable) {
-            // 解密失败 / 文件损坏：把这个加密文件丢掉，下次重新建一个可用的
-            Log.e(TAG, "读取加密配置失败，已丢弃损坏的加密存储", throwable)
-            runCatching { appContext.deleteSharedPreferences(SECURE_FILE) }
+            // 不删加密文件：瞬时 Keystore 故障删文件 = 密码永久丢失；
+            // 且同实例的 prefs 内存缓存会在下次 apply 时把已删内容写回。
+            // 注意 plain prefs 的读失败不该标记 secureBroken。
+            if (source === securePrefs) secureBroken = true
+            Log.e(TAG, "读取配置失败，本次会话改用内存兜底", throwable)
             null
         }
     }
@@ -89,8 +98,8 @@ class WebDavConfigStore(context: Context) {
             source.edit().putString(key, value).apply()
             true
         } catch (throwable: Throwable) {
+            secureBroken = true
             Log.e(TAG, "写入加密配置失败", throwable)
-            runCatching { appContext.deleteSharedPreferences(SECURE_FILE) }
             false
         }
     }
@@ -212,6 +221,7 @@ class WebDavConfigStore(context: Context) {
         runCatching { plain.edit().clear().apply() }
         runCatching { securePrefs?.edit()?.clear()?.apply() }
         memoryPassword = ""
+        secureBroken = false
     }
 
     private companion object {

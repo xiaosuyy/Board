@@ -29,9 +29,12 @@ class ClipboardContentStore(val rootDir: File) {
      */
     fun write(hash: String, content: String): File? {
         val file = fileFor(hash)
+        // 原子写：先写同目录临时文件再 rename。直接覆盖写时进程被杀/写失败
+        // 会把同 hash 已有完好文件截断甚至删掉（旧实现失败即 delete 目标文件）。
+        val tmp = File(file.parentFile, file.name + ".tmp-" + System.nanoTime())
         return try {
             file.parentFile?.mkdirs()
-            file.bufferedWriter().use { writer ->
+            tmp.bufferedWriter().use { writer ->
                 var start = 0
                 while (start < content.length) {
                     val end = minOf(start + CHUNK_CHARS, content.length)
@@ -39,10 +42,17 @@ class ClipboardContentStore(val rootDir: File) {
                     start = end
                 }
             }
+            if (!tmp.renameTo(file)) {
+                // 个别文件系统 rename 不能覆盖：退回复制，仍不先删目标
+                tmp.inputStream().use { input ->
+                    file.outputStream().use { output -> input.copyTo(output) }
+                }
+                tmp.delete()
+            }
             file
         } catch (throwable: Throwable) {
             Log.e(TAG, "写入剪贴板文件失败（hash=${hash.take(8)}）：${throwable.message}")
-            runCatching { file.delete() }
+            runCatching { tmp.delete() }
             null
         }
     }
@@ -105,7 +115,16 @@ class ClipboardContentStore(val rootDir: File) {
             rootDir.listFiles()?.forEach { bucket ->
                 if (!bucket.isDirectory) return@forEach
                 bucket.listFiles()?.forEach { file ->
-                    if (file.name !in referenced) {
+                    // 正在原子写的临时文件不回收（并发 purge 不能打断写入）
+                    if (".tmp-" in file.name &&
+                        System.currentTimeMillis() - file.lastModified() < 3_600_000L
+                    ) {
+                        return@forEach
+                    }
+                    // referenced 是 dao.allFilePaths() 的**完整路径**集合；
+                    // 旧实现拿 file.name 去比，永远不命中 → 引用中的文件也被删。
+                    // 同时兼容传文件名的调用方。
+                    if (file.absolutePath !in referenced && file.name !in referenced) {
                         if (file.delete()) removed++
                     }
                 }

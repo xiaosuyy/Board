@@ -1,6 +1,7 @@
 package com.board.ime.ui.panel
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -21,6 +22,7 @@ import android.widget.TextView
 import com.board.ime.R
 import com.board.ime.engine.Candidate
 import com.board.ime.engine.InputMode
+import com.board.ime.settings.BoardPreferences
 import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
 import kotlin.math.ceil
@@ -84,6 +86,42 @@ class CandidateBar @JvmOverloads constructor(
         minimal = value
         lastRenderedKey = null
         renderInternal()
+    }
+
+    /**
+     * 首个候选 / 联想词高亮（设置开关，默认开）：关时首个候选无选中遮罩、
+     * 无特殊字体颜色，整个候选 / 联想列统一普通色。监听偏好即时生效
+     * （设置页预览与真键盘共用本视图）。
+     */
+    private var firstHighlight = true
+
+    private val preferences by lazy { BoardPreferences(context.applicationContext) }
+
+    private val highlightListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == preferences.firstCandidateHighlightKey) {
+            val enabled = preferences.firstCandidateHighlightEnabled
+            if (firstHighlight != enabled) {
+                firstHighlight = enabled
+                lastRenderedKey = null
+                renderInternal()
+            }
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        preferences.registerListener(highlightListener)
+        val enabled = preferences.firstCandidateHighlightEnabled
+        if (firstHighlight != enabled) {
+            firstHighlight = enabled
+            lastRenderedKey = null
+            renderInternal()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        preferences.unregisterListener(highlightListener)
+        super.onDetachedFromWindow()
     }
 
     private var theme: KeyboardTheme = KeyboardTheme.from(
@@ -304,6 +342,7 @@ class CandidateBar @JvmOverloads constructor(
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT),
         )
 
+        firstHighlight = preferences.firstCandidateHighlightEnabled
         applyTheme(theme)
     }
 
@@ -473,7 +512,7 @@ class CandidateBar @JvmOverloads constructor(
         lastRenderedKey = key
 
         // 粉白胶囊：候选首次出现时整行淡入上浮（120ms）；连打更新不动画，避免闪烁。
-        if (theme.bottomKeyBackground != null && wasEmpty && list.isNotEmpty()) {
+        if (theme.toolbarCapsuleBackground != null && wasEmpty && list.isNotEmpty()) {
             row.animate().cancel()
             row.alpha = 0.35f
             row.translationY = 6f * resources.displayMetrics.density
@@ -510,7 +549,8 @@ class CandidateBar @JvmOverloads constructor(
             view.visibility = VISIBLE
             // 候选 index：与引擎给出的候选列表下标完全一致（英文释义不参与）
             view.tag = index
-            val selected = index == 0 && !candidate.isHint
+            // 首选高亮开关关：首个候选与其它候选完全同色、无遮罩底
+            val selected = index == 0 && !candidate.isHint && candidate.enabled && firstHighlight
             val chineseColor = when {
                 candidate.isHint -> theme.candidateMutedText
                 // 简洁模式：候选无选中色，首个候选也用普通文字色

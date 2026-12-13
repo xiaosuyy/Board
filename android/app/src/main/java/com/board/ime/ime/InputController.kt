@@ -755,6 +755,8 @@ class InputController(
         letterMode = normalized
         if (!passwordEditor && mode.isLetterMode && mode != normalized) {
             switchMode(normalized)
+            // 切语言提交组词时预测出的联想属于旧语言，清掉防空格误选
+            clearAssociation()
         }
     }
 
@@ -770,6 +772,8 @@ class InputController(
         }
         letterMode = next
         switchMode(next)
+        // 同 applyKeyboardKind：旧语言联想不带到新语言候选栏
+        clearAssociation()
     }
 
     /**
@@ -803,11 +807,13 @@ class InputController(
         // 分支时读到的必须是组词时的旧种类）
         keyboardKind = kind
         invalidateSnapshot()
+        // letterMode 始终跟种类走：密码框里切种类若不更新，下一个
+        // 普通框会以旧语言 + 新种类开局（如日语种类下打中文）
+        letterMode = target
         if (passwordEditor) {
             mode = InputMode.ENGLISH
             engine.mode = InputMode.ENGLISH
         } else {
-            letterMode = target
             mode = target
             engine.mode = target
         }
@@ -1079,6 +1085,12 @@ class InputController(
     /** 直接上屏的候选（日期 / 时间 / 金额 / emoji）：丢弃组词或表达式，再提交文本 */
     private fun commitDirect(action: DisplayAction.Direct) {
         clearAssociation()
+        // 快照残留的直接上屏动作可能在拆解态被点到：拆解状态必须
+        // 一并退出，否则混合串会在上屏后复活
+        segmentSelection = null
+        segmentCandidates = emptyList()
+        lastPickedSegment = null
+        reopenedSegmentRestore = null
         engine.reset()
         inputConnection?.let { connection ->
             connection.setComposingText("", CURSOR_AT_END)
@@ -1459,11 +1471,10 @@ class InputController(
         if (selection.segments.any { it.isChosen }) {
             commitSegmentMixed()
         } else {
-            // 按音节重喂：ü 还原成键位 v（引擎不认 ü 键），音节间用 ' 保留分隔，
-            // 否则 xi'an 收起后变 xian、nü 收起后组词丢失 / 错位
-            val raw = selection.segments
-                .flatMap { it.syllables }
-                .joinToString("'") { it.replace('ü', 'v').replace('Ü', 'V') }
+            // 按音节重喂走 SegmentSelection.refeedPinyin：ü 还原 v、
+            // 音节间保留隔音符、连续残段内部不加（sb'an 会把简拼
+            // 拆散，旧实现直接 join("'") 正是这个错）
+            val raw = selection.refeedPinyin()
             segmentSelection = null
             segmentCandidates = emptyList()
             lastPickedSegment = null
@@ -2426,6 +2437,13 @@ class InputController(
         const val SELECTION_RESET_GRACE_MS = 400L
         const val TAG = "BoardIme"
 
+        /** 常见印度系 virama / linker 码点（连字整簇删除用） */
+        private val VIRAMA_CODEPOINTS = setOf(
+            0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D,
+            0x0CCD, 0x0D4D, 0x0DCA, 0x1039, 0x17D2, 0x1B45, 0xA98B,
+            0xA9C0, 0xAAF6, 0xEB48, 0xEB49,
+        )
+
         /**
          * 单次 `commitText` 的最大字符数。
          *
@@ -2440,8 +2458,12 @@ class InputController(
         /** 表达式最大长度（与 SmartInput 的上限保持一致） */
         const val MAX_EXPRESSION_LENGTH = 48
 
-        /** 日期 / 时间智能候选缓存有效期 */
-        const val SMART_CACHE_TTL_MS = 60_000L
+        /**
+         * 日期 / 时间智能候选缓存有效期。只为同一次渲染内多次取候选
+         * 结果一致（显示与点选不跨分钟错位）；60s 会让 15:52 的
+         * 缓存活到 15:53 还在显示旧时间，故只留数秒。
+         */
+        const val SMART_CACHE_TTL_MS = 5_000L
 
         /**
          * 文本末尾一个字素簇的 UTF-16 长度：代理对、ZWJ 连接的表情序列、
@@ -2484,9 +2506,17 @@ class InputController(
                 val prev = points[index - 1]
                 val joinsPrev = prev == 0x200D || // ZWJ 连接前一个
                     cp == 0x200D || // 本身是 ZWJ（序列未完）也连前一个
+                    (prev == 0x0D && cp == 0x0A) || // CRLF 是一个字素
                     cp in 0x1F3FB..0x1F3FF || // 肤色修饰符
                     cp in 0xFE00..0xFE0F || // 变体选择符
+                    cp in 0xE0020..0xE007F || // 标签表情（地区旗帜序列）
                     cp == 0x20E3 || // 键帽组合
+                    prev in VIRAMA_CODEPOINTS || // 印度系连字：辅音+virama+辅音整删
+                    // 谚文字母组合：初声+中声、中声/终声接前
+                    (prev in 0x1100..0x115F && cp in 0x1160..0x11FF) ||
+                    (prev in 0x1160..0x11FF && cp in 0x11A8..0x11FF) ||
+                    (prev in 0xAC00..0xD7A3 && (prev - 0xAC00) % 28 == 0 &&
+                        cp in 0x11A8..0x11FF) ||
                     Character.getType(cp) == Character.NON_SPACING_MARK.toInt() ||
                     Character.getType(cp) == Character.COMBINING_SPACING_MARK.toInt() ||
                     Character.getType(cp) == Character.ENCLOSING_MARK.toInt()

@@ -48,7 +48,8 @@ interface SyncContentGate {
 
 /** 默认全开（主题 / 键盘设置默认关，避免覆盖另一端的外观选择） */
 class MemorySyncContentGate(
-    private val values: MutableMap<SyncContent, Boolean> = HashMap(),
+    private val values: MutableMap<SyncContent, Boolean> =
+        java.util.concurrent.ConcurrentHashMap(),
 ) : SyncContentGate {
     override fun isEnabled(content: SyncContent): Boolean =
         values[content] ?: content.defaultEnabled

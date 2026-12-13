@@ -40,7 +40,14 @@ class SettingsRepository(context: Context) {
             prefs.getFloat(key(scope, KEY_HEIGHT_FACTOR), 1f),
             1f,
         ).coerceIn(KeyboardGeometry.MIN_CUSTOM_FACTOR, KeyboardGeometry.MAX_CUSTOM_FACTOR),
-        keyGapDp = readOptionalFloat(scope, KEY_GAP),
+        // 间距同样夹在可调范围：坏值（如 999dp）会把键挤没、键盘空白
+        keyGapDp = readOptionalFloat(scope, KEY_GAP).let { gap ->
+            if (gap >= 0f) {
+                gap.coerceIn(KeyboardGeometry.MIN_GAP_DP, KeyboardGeometry.MAX_GAP_DP)
+            } else {
+                KeyboardGeometry.UNSET
+            }
+        },
         keyCornerRadiusDp = readOptionalFloat(scope, KEY_RADIUS).let { radius ->
             if (radius >= 0f) {
                 radius.coerceIn(KeyboardGeometry.MIN_RADIUS_DP, KeyboardGeometry.MAX_RADIUS_DP)
@@ -76,10 +83,19 @@ class SettingsRepository(context: Context) {
             .putString(key(scope, KEY_LEVEL), geometry.level.name)
             .putFloat(
                 key(scope, KEY_HEIGHT_FACTOR),
-                geometry.customHeightFactor
+                // NaN 的 coerceIn 仍是 NaN：落盘前先规范化，读端不用兜底猜
+                finiteOrDefault(geometry.customHeightFactor, 1f)
                     .coerceIn(KeyboardGeometry.MIN_CUSTOM_FACTOR, KeyboardGeometry.MAX_CUSTOM_FACTOR),
             )
-            .putFloat(key(scope, KEY_GAP), geometry.keyGapDp)
+            .putFloat(
+                key(scope, KEY_GAP),
+                if (geometry.hasCustomGap) {
+                    geometry.keyGapDp
+                        .coerceIn(KeyboardGeometry.MIN_GAP_DP, KeyboardGeometry.MAX_GAP_DP)
+                } else {
+                    KeyboardGeometry.UNSET
+                },
+            )
             .putFloat(
                 key(scope, KEY_RADIUS),
                 if (geometry.keyCornerRadiusDp >= 0f) {
@@ -93,7 +109,7 @@ class SettingsRepository(context: Context) {
             )
             .putFloat(
                 key(scope, KEY_FN_RATIO),
-                geometry.functionKeyWidthRatio
+                finiteOrDefault(geometry.functionKeyWidthRatio, 1f)
                     .coerceIn(KeyboardGeometry.MIN_FN_RATIO, KeyboardGeometry.MAX_FN_RATIO),
             )
             .apply()
@@ -114,7 +130,10 @@ class SettingsRepository(context: Context) {
 
     /** 配色主题（默认「标准」，即原有的白 / 黑 / 灰 + 蓝） */
     var palette: KeyboardPalette
-        get() = KeyboardPalette.fromName(prefs.getString(KEY_PALETTE, null))
+        // 类型被写坏（同步/手改）时按默认处理，不让设置页/输入法崩
+        get() = KeyboardPalette.fromName(
+            runCatching { prefs.getString(KEY_PALETTE, null) }.getOrNull(),
+        )
         set(value) = prefs.edit().putString(KEY_PALETTE, value.name).apply()
 
     fun appearance(): AppearanceConfig {
@@ -133,16 +152,18 @@ class SettingsRepository(context: Context) {
                 radii[target] = value.coerceIn(target.minDp, target.maxDp)
             }
         }
-        val backgroundAlpha = runCatching {
-            prefs.getFloat(
-                KEY_KEYBOARD_BACKGROUND_ALPHA,
-                AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA,
-            )
-        }.getOrDefault(AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA)
-            .coerceIn(
-                AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA,
-                AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA,
-            )
+        val backgroundAlpha = finiteOrDefault(
+            runCatching {
+                prefs.getFloat(
+                    KEY_KEYBOARD_BACKGROUND_ALPHA,
+                    AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA,
+                )
+            }.getOrDefault(AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA),
+            AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA,
+        ).coerceIn(
+            AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA,
+            AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA,
+        )
         // 毛玻璃强度自动跟随「键盘背景不透明度」：底色越透明，背后内容越糊。
         // 用户拖「不透明度」滑块时，背板直接呈现毛玻璃，无需单独的模糊滑块。
         val blurStrength = (1f - backgroundAlpha).coerceIn(
@@ -167,7 +188,7 @@ class SettingsRepository(context: Context) {
     /** 设置 / 清除某个圆角项（传 null 表示恢复默认） */
     fun setRadius(target: AppearanceRadius, value: Float?) {
         prefs.edit().apply {
-            if (value == null) {
+            if (value == null || !value.isFinite()) {
                 remove(radiusKey(target))
             } else {
                 putFloat(radiusKey(target), value.coerceIn(target.minDp, target.maxDp))
@@ -180,10 +201,11 @@ class SettingsRepository(context: Context) {
         prefs.edit()
             .putFloat(
                 KEY_KEYBOARD_BACKGROUND_ALPHA,
-                value.coerceIn(
-                    AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA,
-                    AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA,
-                ),
+                finiteOrDefault(value, AppearanceConfig.DEFAULT_KEYBOARD_BACKGROUND_ALPHA)
+                    .coerceIn(
+                        AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA,
+                        AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA,
+                    ),
             )
             .apply()
     }

@@ -567,7 +567,8 @@ object SettingsUi {
         selectedIndex: Int,
         onSelect: (Int) -> Unit,
     ): LinearLayout {
-        var selected = selectedIndex
+        // 越界选中项夹回范围内，避免整组无选中、点已选项无反应
+        var selected = if (options.isEmpty()) -1 else selectedIndex.coerceIn(options.indices)
         val track = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             val pad = dp(context, 3f)
@@ -597,6 +598,8 @@ object SettingsUi {
                     null
                 }
                 cell.setTypeface(cell.typeface, if (index == selected) Typeface.BOLD else Typeface.NORMAL)
+                // 无障碍选中态与视觉一致（主题/字号等分段控件）
+                cell.isSelected = index == selected
             }
         }
         options.forEachIndexed { index, option ->

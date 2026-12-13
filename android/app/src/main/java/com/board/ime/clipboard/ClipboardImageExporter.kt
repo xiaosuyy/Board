@@ -39,7 +39,8 @@ object ClipboardImageExporter {
         }
     }
 
-    private fun nameFor(hash: String): String = (hash.ifEmpty { "board" }) + ".png"
+    private fun nameFor(hash: String): String =
+        SyncClipboardMapper.safeHash(hash) + ".png"
 
     private fun saveViaMediaStore(context: Context, source: File, name: String): Boolean {
         val resolver = context.contentResolver
@@ -52,15 +53,25 @@ object ClipboardImageExporter {
         val uri: Uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, pending)
             ?: return false
         return try {
-            resolver.openOutputStream(uri)?.use { output ->
+            val stream = resolver.openOutputStream(uri)
+            if (stream == null) {
+                // 清掉 pending 半成品，否则相册里留一条永远不可见的记录
+                runCatching { resolver.delete(uri, null, null) }
+                return false
+            }
+            stream.use { output ->
                 source.inputStream().use { input -> input.copyTo(output) }
-            } ?: return false
-            resolver.update(
+            }
+            val updated = resolver.update(
                 uri,
                 ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
                 null,
                 null,
             )
+            if (updated <= 0) {
+                runCatching { resolver.delete(uri, null, null) }
+                return false
+            }
             true
         } catch (throwable: Throwable) {
             // 失败时把半成品条目删掉，不留下损坏的相册记录

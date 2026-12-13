@@ -35,6 +35,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -181,14 +182,26 @@ class SyncEngine(
         engineScope.launch {
             clipboardRequests.conflate().collect {
                 delay(DEBOUNCE_MS)
-                runCatching { syncClipboardOnly() }
+                try {
+                    syncClipboardOnly()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (throwable: Throwable) {
+                    SyncLog.warn(SyncEvent.NETWORK_ERROR, "剪贴板同步通道异常")
+                }
             }
         }
         // 常用语同步通道：**独立分组**，不会被剪贴板 / 大型词库任务长期阻塞
         engineScope.launch {
             phraseRequests.conflate().collect {
                 delay(PHRASE_DEBOUNCE_MS)
-                runCatching { syncPhrasesOnly() }
+                try {
+                    syncPhrasesOnly()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (throwable: Throwable) {
+                    SyncLog.warn(SyncEvent.NETWORK_ERROR, "常用语同步通道异常")
+                }
             }
         }
     }
@@ -342,7 +355,7 @@ class SyncEngine(
     /** 只改自动同步开关（不重写其它字段） */
     fun setAutoSync(enabled: Boolean) = setAutoSyncInternal(enabled)
 
-    /** 测连接：不写入任何内容，只确认目录可达 + 能读清单 */
+    /** 测连接：确认目录可达（不存在时会创建同步目录）+ 能读清单；不写同步数据 */
     suspend fun testConnection(config: WebDavConfig = loadConfig()): WebDavResponse<Unit> {
         if (!config.isConfigured) {
             return WebDavResponse.fail(WebDavError.NOT_CONFIGURED, message = "未填写 WebDAV 地址")
@@ -444,8 +457,16 @@ class SyncEngine(
             }
 
             // ---------- 阶段 1：剪贴板（永远优先，先结束自己的状态） ----------
-            // 同步内容开关关闭 = 不上传也不下载（含增量历史）
+            // 与 syncClipboardOnly 共用 clipboardMutex：两条通道共享 pushCount /
+            // pushedHashThisRun / manifest 读写，绝不能并发（旧内容覆盖新内容）
             val clipboardEnabled = contentGate.isEnabled(SyncContent.CLIPBOARD)
+            var downloaded = 0
+            var conflicts = 0
+            var skipped = 0
+            var tPull = System.currentTimeMillis()
+            clipboardMutex.lock()
+            try {
+            // 同步内容开关关闭 = 不上传也不下载（含增量历史）
             val push = if (clipboardEnabled) pushLocal(client) else { pushCount = 0; null }
             val tPush = System.currentTimeMillis()
             if (push != null) {
@@ -457,7 +478,7 @@ class SyncEngine(
             if (clipboardEnabled) publishClipboardLog(client)
 
             val pull = if (clipboardEnabled) pullRemote(client) else PullOutcome.Applied(0, 0, 0)
-            val tPull = System.currentTimeMillis()
+            tPull = System.currentTimeMillis()
             if (pull is PullOutcome.Failed) {
                 publishTransient(_status.value.copy(clipboard = SyncPart(SyncPartState.FAILED, pull.result.status.lastError)))
                 return@withLock pull.result
@@ -466,9 +487,9 @@ class SyncEngine(
             // B1：消费远端增量历史（只入 History，不写系统剪贴板）
             if (clipboardEnabled) pullClipboardLogs(client)
 
-            val downloaded = (pull as? PullOutcome.Applied)?.applied ?: 0
-            val conflicts = (pull as? PullOutcome.Applied)?.conflicts ?: 0
-            val skipped = (pull as? PullOutcome.Applied)?.skipped ?: 0
+            downloaded = (pull as? PullOutcome.Applied)?.applied ?: 0
+            conflicts = (pull as? PullOutcome.Applied)?.conflicts ?: 0
+            skipped = (pull as? PullOutcome.Applied)?.skipped ?: 0
             // 剪贴板阶段到此结束：大型词库再慢也不会让这一行显示「同步中」
             // 剪贴板阶段结束：只有真的推上去了才 SYNCED，否则 IDLE（不许虚报「已同步」）
             val pushedNow = pushedHashThisRun
@@ -482,6 +503,9 @@ class SyncEngine(
                 "剪贴板阶段完成 上传=$pushCount 下载=$downloaded 冲突=$conflicts 跳过=$skipped " +
                     "耗时=${tPull - tPush}ms",
             )
+            } finally {
+                clipboardMutex.unlock()
+            }
 
             // ---------- 阶段 2：导入词库（大型文件，独立状态 + 进度） ----------
             val dictionaryPart = syncDictionarySources(client, config.normalizedDir)
@@ -501,7 +525,7 @@ class SyncEngine(
             val profileSynced = syncProfile(client)
             val tProfile = System.currentTimeMillis()
 
-            val status = SyncStatus(
+            val status = _status.value.copy(
                 kind = SyncStatusKind.SUCCESS,
                 lastSyncAt = System.currentTimeMillis(),
                 lastError = null,
@@ -538,6 +562,8 @@ class SyncEngine(
                 conflicts = conflicts,
                 skipped = skipped,
             )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (throwable: Throwable) {
                 // 兜底：异常也要给 UI 一个明确结束状态
                 SyncLog.warn(
@@ -545,7 +571,7 @@ class SyncEngine(
                     "同步异常：${throwable.javaClass.simpleName}: ${throwable.message}（本地数据与任务都保留）",
                 )
                 val previous = _status.value
-                val status = SyncStatus(
+                val status = previous.copy(
                     kind = SyncStatusKind.FAILED,
                     lastSyncAt = previous.lastSyncAt,
                     lastError = "${throwable.javaClass.simpleName}: ${shorten(throwable.message.orEmpty())}",
@@ -743,6 +769,10 @@ class SyncEngine(
         var seq = 0L
         synchronized(historyGate) {
             seq = historySequence.next()
+            // 待发上限：离线时不能无限积压正文在内存（与日志保留量同量级）
+            while (historyPending.size >= ClipboardLogRecords.MAX_EVENTS) {
+                historyPending.removeAt(0)
+            }
             historyPending.add(
                 ClipboardLogEvent(
                     seq = seq,
@@ -804,9 +834,12 @@ class SyncEngine(
         // 崩溃窗口防御（seq 复用）：远端水位更高时先抬内存水位；
         // 再对「同 itemId 但内容不同」的待发事件换全新 seq。
         val remoteMax = existing.events.maxOfOrNull { it.seq } ?: 0L
-        if (remoteMax > historySequence.value) {
-            historySequence = ClipboardLogSequence(remoteMax)
-            SyncLog.warn(SyncEvent.IGNORED_TYPE, "clipboard history seq bumped to remote max=$remoteMax")
+        synchronized(historyGate) {
+            // 与 noteLocalClipboardHistoryItem 同锁替换分配器，防并发分配重复 seq
+            if (remoteMax > historySequence.value) {
+                historySequence = ClipboardLogSequence(remoteMax)
+                SyncLog.warn(SyncEvent.IGNORED_TYPE, "clipboard history seq bumped to remote max=$remoteMax")
+            }
         }
         val publish = ClipboardLogRecords.reassignReusedSequences(
             batch = batch,
@@ -866,7 +899,10 @@ class SyncEngine(
             }
             return
         }
-        val deviceIds = parseDeviceIds(response.value)
+        val deviceIds = parseDeviceIds(response.value) ?: run {
+            SyncLog.warn(SyncEvent.IGNORED_TYPE, "远端设备注册表损坏，本轮跳过增量历史")
+            return
+        }
         if (deviceIds.isEmpty()) return
 
         val me = ClipboardLogRecords.sanitizeToken(self)
@@ -899,8 +935,20 @@ class SyncEngine(
 
             val processed = ArrayList<Long>(candidates.size)
             for (event in candidates) {
+                // 远端事件不可信：类型/大小/时间不合规的一律跳过（只推进水位）
+                val nowMs = System.currentTimeMillis()
+                if (event.type != ClipboardLogRecords.TYPE_TEXT || event.seq <= 0L ||
+                    event.createdAt > nowMs + 24L * 60 * 60 * 1000 ||
+                    event.size <= 0L ||
+                    !ClipboardLogRecords.shouldRecord(event.type, event.size) ||
+                    (event.text != null &&
+                        ClipboardHasher.utf8Length(event.text) != event.size)
+                ) {
+                    processed.add(event.seq)
+                    continue
+                }
                 // 云端剪贴板日志过期（7 天）不入本地历史，只推进水位
-                if (System.currentTimeMillis() - event.createdAt > ClipboardLogRecords.RETENTION_MS) {
+                if (nowMs - event.createdAt > ClipboardLogRecords.RETENTION_MS) {
                     processed.add(event.seq)
                     continue
                 }
@@ -946,7 +994,8 @@ class SyncEngine(
         val me = ClipboardLogRecords.sanitizeToken(self)
         val response = client.getText(DEVICES_PATH)
         val ids = when {
-            response.isOk -> parseDeviceIds(response.value)
+            // 注册表损坏绝不能当空表回写，否则抹掉其他设备
+            response.isOk -> parseDeviceIds(response.value) ?: return false
             response.error == WebDavError.NOT_FOUND -> ArrayList()
             else -> {
                 SyncLog.warn(SyncEvent.IGNORED_TYPE, "设备注册表不可读，本轮跳过增量历史")
@@ -963,12 +1012,12 @@ class SyncEngine(
         return put.isOk
     }
 
-    /** 只解析设备 id；坏 JSON 一律当作空（安全忽略） */
-    private fun parseDeviceIds(json: String?): MutableList<String> {
-        val result = ArrayList<String>()
-        if (json.isNullOrEmpty()) return result
+    /** 只解析设备 id；坏 JSON 返回 null（调用方中止，绝不当空表回写） */
+    private fun parseDeviceIds(json: String?): MutableList<String>? {
+        if (json.isNullOrEmpty()) return null
         return try {
-            val array = JSONObject(json).optJSONArray("devices") ?: JSONArray()
+            val array = JSONObject(json).optJSONArray("devices") ?: return null
+            val result = ArrayList<String>()
             for (index in 0 until array.length()) {
                 val raw = array.optString(index)
                 if (raw.isBlank()) continue
@@ -977,7 +1026,7 @@ class SyncEngine(
             }
             result
         } catch (throwable: Throwable) {
-            result
+            null
         }
     }
 
@@ -1222,10 +1271,12 @@ class SyncEngine(
                     )
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (throwable: Throwable) {
             SyncLog.warn(
                 SyncEvent.NETWORK_ERROR,
-                "词库同步异常：${throwable.javaClass.simpleName}: ${throwable.message}（本地词库保留）",
+                "词库同步异常：${throwable.javaClass.simpleName}（本地词库保留）",
             )
             val failed = SyncPart(SyncPartState.FAILED, throwable.javaClass.simpleName)
             publish(_status.value.copy(dictionary = failed))
@@ -1396,12 +1447,25 @@ class SyncEngine(
                 return WordOutcome.Applied(0, 0, 0)
             }
 
-        val exportFile = File(dir, LEARNED_EXPORT_FILE)
+        val exportFile = File(dir, LEARNED_EXPORT_FILE + "." + System.nanoTime())
         // 全部 userdb 合并导出（luna/common/modern/ext/t9/jp，见 RimeRuntime）
         val count = RimeRuntime.exportUserDict(exportFile)
-        val exported = if (count > 0 && exportFile.exists()) {
-            runCatching { LearnedWordBridge.parseUserDictText(exportFile.readText()) }
-                .getOrDefault(emptyList())
+        if (count < 0 || (count > 0 && !exportFile.exists())) {
+            // 导出失败不能当「本地为空」与远端合并回写
+            exportFile.delete()
+            SyncLog.warn(SyncEvent.IGNORED_TYPE, "学习词导出失败，本次跳过学习词同步")
+            return WordOutcome.Applied(0, 0, 0)
+        }
+        val exported = if (count > 0) {
+            val parsed = runCatching {
+                LearnedWordBridge.parseUserDictText(exportFile.readText())
+            }.getOrNull()
+            if (parsed == null) {
+                exportFile.delete()
+                SyncLog.warn(SyncEvent.IGNORED_TYPE, "学习词导出文件读取失败，本次跳过")
+                return WordOutcome.Applied(0, 0, 0)
+            }
+            parsed
         } else {
             emptyList()
         }
@@ -1433,10 +1497,12 @@ class SyncEngine(
             else -> return WordOutcome.Failed(fail(response, SyncTrigger.MANUAL))
         }
 
-        if (localRecords.isEmpty() && remoteFile.words.isEmpty()) return WordOutcome.Applied(0, 0, 0)
-        val merged = SyncWordMerge.merge(localRecords, remoteFile.words)
+        // 远端只接受学习词：其它类型不能被写进 librime 用户词典
+        val remoteLearned = remoteFile.words.filter { it.type == WordType.LEARNED.name }
+        if (localRecords.isEmpty() && remoteLearned.isEmpty()) return WordOutcome.Applied(0, 0, 0)
+        val merged = SyncWordMerge.merge(localRecords, remoteLearned)
 
-        if (merged != remoteFile.words) {
+        if (merged != remoteLearned) {
             val put = client.putText(
                 FILE_LEARNED,
                 SyncWordCodec.toJson(
@@ -1455,7 +1521,7 @@ class SyncEngine(
         val imported = LearnedWordBridge.applyToRime(merged)
         SyncLog.event(
             SyncEvent.DOWNLOAD,
-            "学习词合并：本地=${localRecords.size} 远端=${remoteFile.words.size} librime导入=$imported",
+            "学习词合并：本地=${localRecords.size} 远端=${remoteLearned.size} librime导入=$imported",
         )
         // 刷新设置页里的学习词镜像
         dictionaryRepository?.refreshLearnedFromRime()
@@ -1549,8 +1615,10 @@ class SyncEngine(
             publishClipboardState(ClipboardSyncState.FAILED, error = "未配置 WebDAV")
             return SyncResult(SyncOutcome.SKIPPED, _status.value)
         }
-        if (!config.hasValidScheme) {
-            publishClipboardState(ClipboardSyncState.FAILED, error = "WebDAV 地址非法")
+        // 与完整同步同一套传输安全策略：公网 HTTP / 未开启 HTTP 时
+        // 剪贴板独立通道绝不能绕过策略明文同步
+        config.securityProblem()?.let { message ->
+            publishClipboardState(ClipboardSyncState.FAILED, error = message)
             return SyncResult(SyncOutcome.CONFIG_ERROR, _status.value)
         }
         return clipboardMutex.withLock {
@@ -1605,6 +1673,8 @@ class SyncEngine(
                     publishClipboardState(ClipboardSyncState.IDLE)
                 }
                 SyncResult(SyncOutcome.SUCCESS, _status.value, uploaded = pushCount)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (throwable: Throwable) {
                 SyncLog.warn(
                     SyncEvent.NETWORK_ERROR,
@@ -1640,7 +1710,7 @@ class SyncEngine(
         }
         SyncLog.warn(event, "$detail（触发=$trigger，本地数据与待同步任务都保留）")
 
-        val status = SyncStatus(
+        val status = _status.value.copy(
             kind = SyncStatusKind.FAILED,
             lastSyncAt = _status.value.lastSyncAt,
             lastError = detail,
@@ -1727,9 +1797,10 @@ class SyncEngine(
                 if (!ensure.isOk && ensure.error != WebDavError.CONFLICT) return@runCatching false
                 syncProfile(client)
             }.getOrElse { throwable ->
+                if (throwable is CancellationException) throw throwable
                 SyncLog.warn(
                     SyncEvent.NETWORK_ERROR,
-                    "头像同步异常：${throwable.javaClass.simpleName}: ${throwable.message}",
+                    "头像同步异常：${throwable.javaClass.simpleName}",
                 )
                 false
             }
@@ -1746,7 +1817,7 @@ class SyncEngine(
         val remote = client.getText(FILE_PROFILE)
         if (remote.isOk) {
             val json = runCatching { JSONObject(remote.value.orEmpty()) }.getOrNull()
-            val remoteAt = json?.optLong("updatedAt", 0L) ?: 0L
+            val remoteAt = SyncWordCodec.clampRemoteTime(json?.optLong("updatedAt", 0L) ?: 0L)
             val avatar = json?.optString("avatar").orEmpty()
             if (remoteAt > localAt) {
                 if (avatar.isBlank()) {
@@ -1759,6 +1830,7 @@ class SyncEngine(
                     return true
                 }
                 SyncLog.warn(SyncEvent.IGNORED_TYPE, "头像：云端图片无法解码，保留本地头像")
+                return false
             }
             if (localAt > remoteAt) return uploadProfile(client, store, localAt)
             return true
@@ -1837,6 +1909,8 @@ class SyncEngine(
             WordType.CUSTOM.name,
             WordType.PINNED.name,
             WordType.BLOCKED.name,
+            // 旧版常用语行：回写时原样保留，不能被词库同步抹掉
+            WordType.PHRASE.name,
         )
 
         /** 最近这么久内有输入，就先不导出学习词（避免打断组词） */

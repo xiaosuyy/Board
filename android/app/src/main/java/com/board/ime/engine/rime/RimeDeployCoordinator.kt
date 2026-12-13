@@ -63,24 +63,22 @@ object RimeDeployCoordinator {
 
     private class DeployContextElement(
         val token: Long,
-        private val heartbeatToken: Long,
-        private val heartbeatExternal: Boolean,
+        val heartbeatToken: Long,
+        val heartbeatExternal: Boolean,
     ) : AbstractCoroutineContextElement(Key), ThreadContextElement<ThreadDeploy?> {
         /** 部署块实际执行的 Job（进入块后填），重入判定认其子孙链 */
         @Volatile var deployJob: Job? = null
-
-        /** 部署块起始线程，同步嵌套按同线程识别 */
-        @Volatile private var deployThreadId: Long = -1L
 
         // ThreadContextElement：协程在线程间迁移（withContext(IO) 等）时
         // 标记随协程走、离开线程即还原，不再手动 set/restore 留在原线程
         // 泄漏——旧写法部署挂起期间原线程跑的无关代码会被误判重入直执，
         // 与部署并发关会话；恢复时还可能写到另一条线程上 clobber 标记。
         override fun updateThreadContext(context: CoroutineContext): ThreadDeploy? {
-            if (deployThreadId == -1L) deployThreadId = Thread.currentThread().id
+            // 线程标记必须记「当前」线程：协程迁移后仍记起始线程，
+            // 同步嵌套会被误判成子线程去抢 reentrantMutex，可能自锁
             val old = threadDeploy.get()
             threadDeploy.set(
-                ThreadDeploy(token, deployThreadId, heartbeatToken, heartbeatExternal),
+                ThreadDeploy(token, Thread.currentThread().id, heartbeatToken, heartbeatExternal),
             )
             return old
         }
@@ -197,7 +195,9 @@ object RimeDeployCoordinator {
                 return if (callerJob === deployJob) {
                     block()
                 } else {
-                    reentrantMutex.withLock { withThreadMarkSuspend(element.token) { block() } }
+                    reentrantMutex.withLock {
+                        withThreadMarkSuspend(element.token, element.heartbeatToken, element.heartbeatExternal) { block() }
+                    }
                 }
             }
         }
@@ -207,7 +207,9 @@ object RimeDeployCoordinator {
                 block()
             } else {
                 // 同步子线程：直执防父线程 join 死锁，子线程间串行
-                reentrantMutex.withLock { withThreadMark(threadMark.token) { block() } }
+                reentrantMutex.withLock {
+                    withThreadMark(threadMark.token, threadMark.heartbeatToken, threadMark.heartbeatExternal) { block() }
+                }
             }
         }
         return mutex.withLock {
@@ -234,8 +236,10 @@ object RimeDeployCoordinator {
                                 else -> 0L to false
                             }
                             if (hbToken != 0L) {
-                                runCatching {
-                                    currentListener()?.onGateHeartbeat(hbToken, external)
+                                // 与关门/开门同一把锁内通知：监听替换瞬间
+                                // 心跳不能发给已注销的旧监听而漏掉新监听
+                                synchronized(listenerLock) {
+                                    runCatching { listener?.onGateHeartbeat(hbToken, external) }
                                 }
                             }
                         }
@@ -287,9 +291,16 @@ object RimeDeployCoordinator {
     }
 
     /** 在当前线程刷新部署标记后执行，块内同步嵌套按同线程识别 */
-    private inline fun <T> withThreadMark(token: Long, block: () -> T): T {
+    private inline fun <T> withThreadMark(
+        token: Long,
+        heartbeatToken: Long = token,
+        heartbeatExternal: Boolean = true,
+        block: () -> T,
+    ): T {
         val previous = threadDeploy.get()
-        threadDeploy.set(ThreadDeploy(token, Thread.currentThread().id))
+        // 心跳目标必须透传：gate=false 的内部切换续的是调用方自有门，
+        // 重置成协调器 token 会让 heartbeat() 续错门（变 no-op）
+        threadDeploy.set(ThreadDeploy(token, Thread.currentThread().id, heartbeatToken, heartbeatExternal))
         try {
             return block()
         } finally {
@@ -299,9 +310,13 @@ object RimeDeployCoordinator {
 
     private suspend fun <T> withThreadMarkSuspend(
         token: Long,
+        heartbeatToken: Long = token,
+        heartbeatExternal: Boolean = true,
         block: suspend () -> T,
     ): T = withContext(
-        ThreadMarkElement(ThreadDeploy(token, Thread.currentThread().id)),
+        ThreadMarkElement(
+            ThreadDeploy(token, Thread.currentThread().id, heartbeatToken, heartbeatExternal),
+        ),
     ) { block() }
 
     /** [job] 是否为 [ancestor] 本身或其子孙（沿 parent 链上溯） */
@@ -352,7 +367,9 @@ object RimeDeployCoordinator {
                 block()
             } else {
                 runBlocking {
-                    reentrantMutex.withLock { withThreadMark(mark.token) { block() } }
+                    reentrantMutex.withLock {
+                        withThreadMark(mark.token, mark.heartbeatToken, mark.heartbeatExternal) { block() }
+                    }
                 }
             }
         }
@@ -367,8 +384,8 @@ object RimeDeployCoordinator {
     fun heartbeat() {
         val mark = threadDeploy.get() ?: return
         if (mark.heartbeatToken != 0L && isActiveDeploy(mark.token)) {
-            runCatching {
-                currentListener()?.onGateHeartbeat(mark.heartbeatToken, mark.heartbeatExternal)
+            synchronized(listenerLock) {
+                runCatching { listener?.onGateHeartbeat(mark.heartbeatToken, mark.heartbeatExternal) }
             }
         }
     }

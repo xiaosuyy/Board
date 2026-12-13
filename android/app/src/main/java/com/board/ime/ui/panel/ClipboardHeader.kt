@@ -69,6 +69,8 @@ class ClipboardHeader @JvmOverloads constructor(
         setBackgroundColor(Color.TRANSPARENT)
         textPaint.textSize = theme.clipboardTitleSize
         caretPaint.strokeWidth = theme.clipboardCaretWidth
+        // hit 尺寸随主题变而 View 尺寸未必变（onSizeChanged 不触发）：主动重算热区
+        rebuildBounds()
         requestLayout()
         invalidate()
     }
@@ -238,6 +240,12 @@ class ClipboardHeader @JvmOverloads constructor(
             val mid = (low + high) / 2
             if (textPaint.measureText(text, mid, text.length) > keep) low = mid + 1 else high = mid
         }
+        // 不从代理对中间截断（emoji 显示成替换字符）
+        if (low in 1 until text.length &&
+            Character.isLowSurrogate(text[low]) && Character.isHighSurrogate(text[low - 1])
+        ) {
+            low++
+        }
         return low
     }
 
@@ -270,9 +278,9 @@ class ClipboardHeader @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val slot = findSlot(event.x, event.y)
-                if (slot != pressed) {
-                    pressed = slot
+                // 只取消不获取：从空白/别的按钮滑过来松手不触发
+                if (pressed != Slot.NONE && findSlot(event.x, event.y) != pressed) {
+                    pressed = Slot.NONE
                     invalidate()
                 }
             }

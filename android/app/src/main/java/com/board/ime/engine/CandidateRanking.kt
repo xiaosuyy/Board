@@ -76,7 +76,7 @@ object CandidateRanking {
         syllables: Int,
         maxDerived: Int = Int.MAX_VALUE,
     ): List<Int> {
-        if (texts.size < 2) return texts.indices.toList()
+        if (texts.size < 2 || texts.size != comments.size) return texts.indices.toList()
         val effective = effectiveSyllables(preedit)
         if (effective < 3) return exactFirstOrder(comments, preedit, maxDerived)
         val c = classify(comments, preedit) ?: return texts.indices.toList()
@@ -104,10 +104,12 @@ object CandidateRanking {
      * 生产路径传 Int.MAX_VALUE 只降序不删词，模糊在展开格后段可见。
      */
     private fun assemble(c: Classified, maxDerived: Int): List<Int> {
+        // 负封顶（调用方算错）按 0 处理，take(负数) 会直接抛异常崩键盘
+        val cap = maxDerived.coerceAtLeast(0)
         val correction = c.buckets.getValue(Bucket.DERIVED)
         val fuzzy = c.buckets.getValue(Bucket.FUZZY)
-        val keptCorrection = correction.take(maxDerived)
-        val keptFuzzy = fuzzy.take((maxDerived - keptCorrection.size).coerceAtLeast(0))
+        val keptCorrection = correction.take(cap)
+        val keptFuzzy = fuzzy.take((cap - keptCorrection.size).coerceAtLeast(0))
         return c.buckets.getValue(Bucket.EXACT) +
             c.buckets.getValue(Bucket.ABBREV) +
             // partial 不删除只降序：前段保留原位，超出部分移到派生之后
@@ -258,11 +260,28 @@ object CandidateRanking {
         return Classified(finalBuckets, hasRealExact)
     }
 
-    /** 输入 token 能否切分对齐候选音节（每 token = 若干完整音节拼接）。 */
+    /**
+     * 输入 token 能否切分对齐候选音节（每 token = 若干完整音节拼接）。
+     * 连打全拼 xiangqu 对 xiang qu 是对齐；反过来输入已用隔音符
+     * 明确切开 xi'an，候选 xian（先）把两个 token 并成一个音节，
+     * 不是精确——旧实现只比字母串，xi'an 时先会压过西安。
+     */
     private fun syllableAlignable(toks: List<String>, codeSyllables: List<String>): Boolean {
-        if (toks == codeSyllables) return true
-        // 连打全拼 xiangqu 对 xiang qu：字母一致即对齐
-        return toks.joinToString("") == codeSyllables.joinToString("")
+        var codeIndex = 0
+        for (token in toks) {
+            var consumed = 0
+            while (consumed < token.length) {
+                if (codeIndex >= codeSyllables.size) return false
+                val syllable = codeSyllables[codeIndex]
+                if (!token.regionMatches(consumed, syllable, 0, syllable.length)) {
+                    return false
+                }
+                consumed += syllable.length
+                codeIndex++
+            }
+            if (consumed != token.length) return false
+        }
+        return codeIndex == codeSyllables.size
     }
 
     /**
@@ -713,7 +732,10 @@ object CandidateRanking {
             candidateText, totalCandidateText, composingMorae,
         )
         val candidateKanaMorae = kanaMoraCount(candidateText)
-        val candidateKanjiChars = candidateText.count { !isKana(it) }
+        // 只数汉字 / 谚文：标点、拉丁字母不是汉字词干，不能按拍估
+        // （東京。/ CDプレーヤー 的 。/CD 旧实现各算一个汉字拍数）
+        val candidateKanjiChars =
+            wordCharCount(candidateText.filterNot { isKana(it) })
         val estimated = when {
             candidateKanjiChars == 0 -> candidateKanaMorae // 纯假名：拍数精确
             candidateKanaMorae > 0 ->
@@ -1020,6 +1042,11 @@ object CandidateRanking {
                     morae += "n"
                     i++
                 }
+                // tch 促音（matcha → ma / t / cha），t 不是双写辅音
+                s[i] == 't' && i + 2 < s.length && s[i + 1] == 'c' && s[i + 2] == 'h' -> {
+                    morae += "t"
+                    i++
+                }
                 // 促音：双写辅音的第一个单独成拍
                 i + 1 < s.length && s[i] == s[i + 1] && s[i] !in "aeioun" -> {
                     morae += s[i].toString()
@@ -1053,7 +1080,8 @@ object CandidateRanking {
                 } else null
             }
             if (expectedParts > 0 && parts >= expectedParts) return null
-            val key = pos * 64 + parts
+            // parts 可超过 64（长数字串），固定乘数会与其它 pos 撞键串结果
+            val key = pos * (digits.length + 1) + parts
             if (memo.containsKey(key)) return memo[key]
             var chosen: Pair<Int, List<String>>? = null
             val maxLen = minOf(6, digits.length - pos)

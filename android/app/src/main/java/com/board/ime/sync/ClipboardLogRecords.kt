@@ -100,13 +100,17 @@ object ClipboardLogRecords {
      * 更新 `minSeq` 且**不重排 seq**（保持原有 seq 值）。
      */
     fun compact(file: ClipboardLogFile, now: Long): ClipboardLogFile {
+        // 未来时间的事件按「现在」算年龄：时钟超前不能让事件永久不被回收
         val kept = file.events
-            .filter { now - it.createdAt <= RETENTION_MS }
+            .filter { now - minOf(it.createdAt, now) <= RETENTION_MS }
             .sortedBy { it.seq }
         val trimmed = if (kept.size > MAX_EVENTS) kept.subList(kept.size - MAX_EVENTS, kept.size) else kept
         return file.copy(
             updatedAt = now,
-            minSeq = trimmed.firstOrNull()?.seq ?: file.minSeq,
+            // 全部过期时水位推进到已见最大 seq 之后，gap 检测才不失效
+            minSeq = trimmed.firstOrNull()?.seq
+                ?: file.events.maxOfOrNull { it.seq }?.plus(1)
+                ?: file.minSeq,
             events = trimmed.toList(),
         )
     }

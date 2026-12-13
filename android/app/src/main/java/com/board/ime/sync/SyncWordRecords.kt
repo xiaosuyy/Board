@@ -105,8 +105,8 @@ object SyncWordCodec {
                 deleted = tolerantBoolean(item, "deleted", default = false),
                 sourceDeviceId = item.optString("sourceDeviceId")
                     .takeIf { it.isNotEmpty() && !item.isNull("sourceDeviceId") },
-                createdAt = item.optLong("createdAt", 0L),
-                updatedAt = item.optLong("updatedAt", 0L),
+                createdAt = clampRemoteTime(item.optLong("createdAt", 0L)),
+                updatedAt = clampRemoteTime(item.optLong("updatedAt", 0L)),
             )
         }
         SyncWordFile(
@@ -125,10 +125,19 @@ object SyncWordCodec {
         return when (val value = item.opt(name)) {
             is Boolean -> value
             is Number -> value.toInt() != 0
-            is String -> DictionaryCodec.parseEnabled(value)
+            // 只认明确写法：未知字符串用默认值，绝不把 "garbage" 读成已删除
+            is String -> when (value.trim().lowercase()) {
+                "true", "1", "yes", "on", "y", "t" -> true
+                "false", "0", "no", "off", "n", "f", "" -> false
+                else -> default
+            }
             else -> default
         }
     }
+
+    /** 远端时间钳制：时钟超前的设备不能让墓碑/活记录永久胜出 */
+    fun clampRemoteTime(at: Long, now: Long = System.currentTimeMillis()): Long =
+        at.coerceIn(0L, now + 24L * 60 * 60 * 1000)
 }
 
 /**

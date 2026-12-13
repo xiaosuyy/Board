@@ -95,7 +95,8 @@ class InputControllerModeTest {
         assertEquals(InputMode.ENGLISH, controller.mode)
         controller.applyKeyboardKind(KeyboardKind.JAPANESE)
         assertEquals(InputMode.ENGLISH, controller.mode)
-        assertEquals(InputMode.CHINESE, controller.letterMode)
+        // letterMode 跟种类走（下个普通框以日语开局），密码框内仍恒英文
+        assertEquals(InputMode.JAPANESE, controller.letterMode)
         // 设置页切语言也不进中文
         controller.setLetterMode(InputMode.CHINESE)
         assertEquals(InputMode.ENGLISH, controller.mode)

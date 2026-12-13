@@ -133,8 +133,14 @@ object SyncClipboardMapper {
             hash = hash,
             text = if (isData) null else content,
             hasData = isData,
-            dataName = if (isData) item.preview else null,
-            size = bytes,
+            // dataName 必须是 /file/ 下的真实文件名；旧实现填 preview
+            // （图片是「[图片]」占位字），对端按它下载必然 404
+            dataName = when (item.contentType) {
+                ClipboardContentType.IMAGE -> dataNameForImage(hash)
+                ClipboardContentType.FILE -> dataNameFor(hash)
+                else -> null
+            },
+            size = if (isData && item.contentSize > 0) item.contentSize else bytes,
             timestamp = maxOf(item.createdAt, item.updatedAt),
         )
     }
@@ -171,7 +177,7 @@ object SyncClipboardMapper {
             TYPE_FILE -> ClipboardContentType.FILE
             else -> ClipboardContentType.UNKNOWN
         }
-        if (text.isEmpty()) return null
+        if (text.isBlank()) return null
         return ClipboardItem(
             content = text,
             contentType = contentType,

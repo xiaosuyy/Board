@@ -256,8 +256,16 @@ internal class ToolItemView @JvmOverloads constructor(
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (visibility != VISIBLE && pressed) {
+        if (visibility != VISIBLE) {
+            // 面板切走时清长按计时/拖动态：否则隐藏期间长按触发、
+            // 或重显时 dragging 残留把下一次触摸误判为拖动
+            handler.removeCallbacks(longPress)
             pressed = false
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            if (dragging) {
+                dragging = false
+                onDragCancel?.invoke(0)
+            }
             invalidate()
         }
     }

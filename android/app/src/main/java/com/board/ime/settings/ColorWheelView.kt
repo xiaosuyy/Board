@@ -51,7 +51,7 @@ class ColorWheelView @JvmOverloads constructor(
     var brightness: Float
         get() = brightnessValue
         set(value) {
-            brightnessValue = value.coerceIn(0f, 1f)
+            brightnessValue = if (value.isFinite()) value.coerceIn(0f, 1f) else 1f
             onColorChanged?.invoke(color)
             invalidate()
         }
@@ -79,7 +79,8 @@ class ColorWheelView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         centerX = w / 2f
         centerY = h / 2f
-        radius = min(w, h) / 2f - 4f * resources.displayMetrics.density
+        radius = (min(w, h) / 2f - 4f * resources.displayMetrics.density)
+            .coerceAtLeast(0f)
         val hueColors = IntArray(7) { i ->
             Color.HSVToColor(floatArrayOf(i * 60f, 1f, 1f))
         }
@@ -100,6 +101,7 @@ class ColorWheelView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (radius <= 0f) return
         canvas.drawCircle(centerX, centerY, radius, wheelPaint)
         // 明度：黑色罩（alpha = (1 - 明度)）
         dimPaint.alpha = ((1f - brightnessValue) * 255f).toInt().coerceIn(0, 255)
@@ -130,6 +132,7 @@ class ColorWheelView @JvmOverloads constructor(
     }
 
     private fun updateFromTouch(x: Float, y: Float) {
+        if (radius <= 0f) return
         val dx = (x - centerX).toDouble()
         val dy = (y - centerY).toDouble()
         val dist = sqrt(dx * dx + dy * dy)

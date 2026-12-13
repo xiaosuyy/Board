@@ -122,6 +122,8 @@ data class KeyboardTheme(
     val paletteKeyCornerRadiusPx: Float? = null,
     /** 皮肤自带可爱手写字体（粉白胶囊）：键面/候选/工具栏/底行文字使用 */
     val useHandwrittenFont: Boolean = false,
+    /** 「更多」入口专属形象（仅粉白胶囊） */
+    val useKittyMoreIcon: Boolean = false,
 ) {
     /**
      * 键盘背景板（tray）圆角：粉白胶囊皮肤背景板方角铺满（半径 0，
@@ -338,6 +340,7 @@ data class KeyboardTheme(
                 toolbarCapsuleBackground = paletteColors?.toolbarCapsuleBackground,
                 paletteKeyCornerRadiusPx = paletteColors?.keyCornerRadiusDp?.times(density),
                 useHandwrittenFont = paletteColors?.useHandwrittenFont ?: false,
+                useKittyMoreIcon = paletteColors?.useKittyMoreIcon ?: false,
             )
             return base.withOverrides(geometry, appearance, density)
         }
@@ -383,14 +386,48 @@ data class KeyboardTheme(
                 com.board.ime.settings.AppearanceColor.KEYBOARD_BACKGROUND,
             )
 
-            val resolvedKeyText = appearance.color(com.board.ime.settings.AppearanceColor.KEY_TEXT)
+            val keyTextOverride =
+                appearance.color(com.board.ime.settings.AppearanceColor.KEY_TEXT)
+            val resolvedKeyText = keyTextOverride
                 ?: keyBackgroundOverride?.let(::autoTextColor)
                 ?: keyText
+            // 胶囊皮肤候选/工具栏文字落在胶囊面（白/梅紫/蓝灰）上，不落在
+            // 键盘底色上：用户只改键盘背景时不能按新底色自动换候选字色，
+            // 否则浅色胶囊面会出现白字（改深底）或深面出现黑字（改浅底）。
             val resolvedCandidateText = appearance.color(
                 com.board.ime.settings.AppearanceColor.CANDIDATE_TEXT,
             )
-                ?: keyboardBackgroundOverride?.let(::autoTextColor)
+                ?: if (toolbarCapsuleBackground == null) {
+                    keyboardBackgroundOverride?.let(::autoTextColor)
+                } else {
+                    null
+                }
                 ?: candidateText
+            // 无胶囊面时工具栏图标 / 次要字 / 分隔线同样落在整体背景上：
+            // 只改背景不改字色时一并按新底色派生，避免深底上留深灰图标。
+            // 有胶囊面时它们落在胶囊面上，保持皮肤原色。
+            val onCustomBackground = keyboardBackgroundOverride != null &&
+                toolbarCapsuleBackground == null
+            val resolvedMutedText = if (onCustomBackground) {
+                blend(resolvedCandidateText, keyboardBackgroundOverride!!, 0.42f)
+            } else {
+                candidateMutedText
+            }
+            val resolvedIconColor = if (onCustomBackground) {
+                blend(resolvedCandidateText, keyboardBackgroundOverride!!, 0.18f)
+            } else {
+                iconColor
+            }
+            val resolvedDivider = if (onCustomBackground) {
+                blend(keyboardBackgroundOverride!!, resolvedCandidateText, 0.16f)
+            } else {
+                divider
+            }
+            val safeGapDp = geometry.keyGapDp.takeIf { it.isFinite() }
+                ?.coerceIn(
+                    com.board.ime.settings.KeyboardGeometry.MIN_GAP_DP,
+                    com.board.ime.settings.KeyboardGeometry.MAX_GAP_DP,
+                )
 
             // 键盘背景 / 工具栏背景 / 候选栏背景合并为「整体键盘背景」：
             // 三个区域同色、同透明度，中间不再有分界线。
@@ -402,30 +439,39 @@ data class KeyboardTheme(
             return copy(
                 keyboardBackground = resolvedKeyboardBackground,
                 keyBackground = keyBackgroundOverride ?: keyBackground,
-                keyPressedBackground = keyBackgroundOverride?.let { shade(it, 0.90f) }
+                keyPressedBackground = keyBackgroundOverride?.let { pressedShade(it, 0.10f) }
                     ?: keyPressedBackground,
-                functionKeyBackground = keyBackgroundOverride?.let { shade(it, 0.960f) }
+                functionKeyBackground = keyBackgroundOverride?.let { pressedShade(it, 0.04f) }
                     ?: functionKeyBackground,
-                functionKeyPressedBackground = keyBackgroundOverride?.let { shade(it, 0.88f) }
+                functionKeyPressedBackground = keyBackgroundOverride?.let { pressedShade(it, 0.12f) }
                     ?: functionKeyPressedBackground,
                 keyText = resolvedKeyText,
-                functionKeyText = resolvedKeyText,
+                // 没改键色/键字时保留皮肤自己的功能键字色（深色胶囊与字母键
+                // 字色并不相同）；旧实现无条件等于字母键字色，把皮肤差异抹掉
+                functionKeyText = if (keyTextOverride != null || keyBackgroundOverride != null) {
+                    resolvedKeyText
+                } else {
+                    functionKeyText
+                },
+                divider = resolvedDivider,
                 accent = accentOverride ?: accent,
                 accentText = accentOverride?.let(::autoTextColor) ?: accentText,
                 panelBackground = resolvedKeyboardBackground,
                 toolbarBackground = resolvedKeyboardBackground,
                 candidateText = resolvedCandidateText,
+                candidateMutedText = resolvedMutedText,
+                iconColor = resolvedIconColor,
                 candidateSelectedBackground = selectedBackgroundOverride ?: candidateSelectedBackground,
                 candidateSelectedText = selectedBackgroundOverride?.let(::autoTextColor)
                     ?: candidateSelectedText,
                 keyHeight = keyHeight * geometry.heightFactor,
-                keyGapHorizontal = if (geometry.hasCustomGap) {
-                    geometry.keyGapDp * density
+                keyGapHorizontal = if (geometry.hasCustomGap && safeGapDp != null) {
+                    safeGapDp * density
                 } else {
                     keyGapHorizontal
                 },
-                keyGapVertical = if (geometry.hasCustomGap) {
-                    geometry.keyGapDp * density
+                keyGapVertical = if (geometry.hasCustomGap && safeGapDp != null) {
+                    safeGapDp * density
                 } else {
                     keyGapVertical
                 },
@@ -437,28 +483,51 @@ data class KeyboardTheme(
             )
         }
 
-        /** 按背景亮度自动挑黑 / 白文字，避免用户改色后文字看不见 */
+        /**
+         * 按背景亮度自动挑黑 / 白文字，避免用户改色后文字看不见。
+         * 阈值取黑白对比度交叉点附近（约 0.21）；旧阈值 0.55 会让
+         * 中亮度底色（亮度 0.25~0.5）配白字，对比度只有 2~3.5:1。
+         */
         private fun autoTextColor(background: Int): Int {
             val luminance = androidx.core.graphics.ColorUtils.calculateLuminance(background)
-            return if (luminance > 0.55) {
+            return if (luminance > 0.21) {
                 android.graphics.Color.rgb(0x22, 0x22, 0x24)
             } else {
                 android.graphics.Color.rgb(0xF2, 0xF2, 0xF4)
             }
         }
 
-        /** 按键按下 / 功能键的深浅变化：只改亮度，不改变色相 */
-        private fun shade(color: Int, factor: Float): Int = android.graphics.Color.rgb(
-            (android.graphics.Color.red(color) * factor).toInt().coerceIn(0, 255),
-            (android.graphics.Color.green(color) * factor).toInt().coerceIn(0, 255),
-            (android.graphics.Color.blue(color) * factor).toInt().coerceIn(0, 255),
-        )
+        /**
+         * 自定义键色的按下 / 功能键派生：浅键压深、深键提亮（方向按
+         * 键色自身亮度，不按深浅模式——用户可以在浅色模式选深键）。
+         * 旧实现一律乘系数压深，深键按下后与底色糊成一片。
+         */
+        private fun pressedShade(color: Int, amount: Float): Int {
+            val luminance = androidx.core.graphics.ColorUtils.calculateLuminance(color)
+            return if (luminance > 0.21) {
+                blend(color, android.graphics.Color.BLACK, amount)
+            } else {
+                blend(color, android.graphics.Color.WHITE, amount)
+            }
+        }
 
-        /** 键盘背景不透明度：只改 alpha，不改变底色 RGB */
+        /** 从 [from] 向 [to] 混色（不透明）；只用于同色系派生 */
+        private fun blend(from: Int, to: Int, amount: Float): Int {
+            val t = amount.coerceIn(0f, 1f)
+            fun channel(a: Int, b: Int): Int =
+                (a + (b - a) * t).roundToInt().coerceIn(0, 255)
+            return android.graphics.Color.rgb(
+                channel(android.graphics.Color.red(from), android.graphics.Color.red(to)),
+                channel(android.graphics.Color.green(from), android.graphics.Color.green(to)),
+                channel(android.graphics.Color.blue(from), android.graphics.Color.blue(to)),
+            )
+        }
+
+        /** 键盘背景不透明度：只改 alpha，不改变底色 RGB；坏值（NaN）按不透明 */
         private fun applyBackgroundAlpha(color: Int, alpha: Float): Int =
             androidx.core.graphics.ColorUtils.setAlphaComponent(
                 color,
-                (alpha.coerceIn(0f, 1f) * 255).roundToInt(),
+                ((if (alpha.isFinite()) alpha else 1f).coerceIn(0f, 1f) * 255).roundToInt(),
             )
     }
 }

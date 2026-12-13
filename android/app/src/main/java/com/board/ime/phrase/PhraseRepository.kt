@@ -88,12 +88,16 @@ class PhraseRepository(private val dao: PhraseDao) {
         val current = active.sortedWith(
             compareBy({ it.sortOrder }, { it.updatedAt }, { it.phraseId }),
         ).map { it.phraseId }
-        if (current == orderedPhraseIds) return false
+        // 入参可能是过期列表（拖动期间新增/删除）：去重、剔除未知 id，
+        // 缺失的存活条目按当前顺序补到末尾——绝不把它们挤出排序或重复写
+        val sanitized = orderedPhraseIds.distinct().filter { it in byId } +
+            current.filter { it !in orderedPhraseIds }
+        if (current == sanitized) return false
         // 只有真正发生位置变化的条目需要更新；同一个时间戳 + 一个事务
-        val changed = orderedPhraseIds.filterIndexed { index, phraseId ->
+        val changed = sanitized.filterIndexed { index, phraseId ->
             byId[phraseId]?.sortOrder != index
         }
-        dao.applyOrder(orderedPhraseIds, changed, System.currentTimeMillis())
+        dao.applyOrder(sanitized, changed, System.currentTimeMillis())
         return true
     }
 
@@ -106,6 +110,12 @@ class PhraseRepository(private val dao: PhraseDao) {
     suspend fun mergeFromSync(remote: List<PhraseEntry>) {
         remote.forEach { incoming ->
             if (incoming.phraseId.isBlank()) return@forEach
+            // 远端数据不可信：存活条目正文为空/超长不落库（墓碑正文可空，照常传播）
+            if (incoming.deletedAt == null &&
+                (incoming.text.isBlank() || incoming.text.length > MAX_PHRASE_CHARS)
+            ) {
+                return@forEach
+            }
             val local = dao.findByPhraseId(incoming.phraseId)
             if (local == null) {
                 dao.insert(incoming.copy(id = 0L))

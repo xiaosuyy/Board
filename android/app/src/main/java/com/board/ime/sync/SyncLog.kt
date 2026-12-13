@@ -33,10 +33,11 @@ object SyncLog {
     private const val MAX_LINES = 40
 
     private val buffer = ArrayDeque<String>()
-    private val formatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+    // SimpleDateFormat 非线程安全：每次新建，避免并发日志写出乱码时间
+    private fun formatter(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun event(event: SyncEvent, detail: String) {
-        val line = "${formatter.format(Date())} ${event.tag} $detail"
+        val line = "${formatter().format(Date())} ${event.tag} $detail"
         Log.i(TAG, line)
         synchronized(buffer) {
             buffer.addFirst(line)
@@ -45,7 +46,7 @@ object SyncLog {
     }
 
     fun warn(event: SyncEvent, detail: String) {
-        val line = "${formatter.format(Date())} ${event.tag} $detail"
+        val line = "${formatter().format(Date())} ${event.tag} $detail"
         Log.w(TAG, line)
         synchronized(buffer) {
             buffer.addFirst(line)

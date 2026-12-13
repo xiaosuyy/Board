@@ -29,11 +29,20 @@ object ChineseEnglishLexiconLoader {
                 .bufferedReader(Charsets.UTF_8)
                 .use { it.readText() }
             val map = ChineseEnglishTsv.parse(text)
+            if (map.isEmpty()) {
+                // 空表不算加载成功：不钉死 loaded，服务重建时可重试，
+                // 也不把已有释义表覆盖成空
+                loaded.set(false)
+                Log.w(TAG, "本地中英释义表为空，按无释义处理")
+                return false
+            }
             ChineseEnglishLexicon.install(map)
             Log.i(TAG, "本地中英释义表已加载：${map.size} 条（$ASSET_NAME）")
             true
         } catch (throwable: Throwable) {
-            // 加载失败时保持空表：候选栏等价于不显示英文，不影响输入
+            // 加载失败时保持空表：候选栏等价于不显示英文，不影响输入；
+            // 允许下次重试，不把一次失败钉死整个进程
+            loaded.set(false)
             Log.w(TAG, "本地中英释义表加载失败，按无释义处理：${throwable.message}")
             false
         }

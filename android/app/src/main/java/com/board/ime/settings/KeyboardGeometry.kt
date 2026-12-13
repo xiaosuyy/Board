@@ -55,12 +55,20 @@ data class KeyboardGeometry(
     /** 功能键宽度倍率（1.0 = 默认，0.8~1.4） */
     val functionKeyWidthRatio: Float = 1f,
 ) {
-    /** 真正用于换算的键高倍率 */
+    /** 真正用于换算的键高倍率（坏值回退 1x，并夹在可调范围内） */
     val heightFactor: Float
-        get() = if (level == KeyboardHeightLevel.CUSTOM) customHeightFactor else level.factor
+        get() = if (level == KeyboardHeightLevel.CUSTOM) {
+            if (customHeightFactor.isFinite()) {
+                customHeightFactor.coerceIn(MIN_CUSTOM_FACTOR, MAX_CUSTOM_FACTOR)
+            } else {
+                1f
+            }
+        } else {
+            level.factor
+        }
 
-    val hasCustomGap: Boolean get() = keyGapDp >= 0f
-    val hasCustomRadius: Boolean get() = keyCornerRadiusDp >= 0f
+    val hasCustomGap: Boolean get() = keyGapDp.isFinite() && keyGapDp >= 0f
+    val hasCustomRadius: Boolean get() = keyCornerRadiusDp.isFinite() && keyCornerRadiusDp >= 0f
 
     companion object {
         const val UNSET = -1f

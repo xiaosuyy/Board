@@ -60,9 +60,11 @@ class BoardPreferences(context: Context) : SyncContentGate {
         get() = KeyboardKind.fromName(prefs.getString(KEY_KEYBOARD_KIND, null))
         set(value) = prefs.edit().putString(KEY_KEYBOARD_KIND, value.name).apply()
 
-    /** 键盘外观 */
+    /** 键盘外观（类型被写坏时按跟随系统，不崩设置页/输入法） */
     var themeMode: ThemeMode
-        get() = ThemeMode.fromName(prefs.getString(KEY_THEME_MODE, null))
+        get() = ThemeMode.fromName(
+            runCatching { prefs.getString(KEY_THEME_MODE, null) }.getOrNull(),
+        )
         set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
 
     /** 按键音效 */
@@ -306,9 +308,38 @@ class BoardPreferences(context: Context) : SyncContentGate {
         recentSymbols = (listOf(symbol) + current).take(MAX_RECENT_SYMBOLS)
     }
 
+    /**
+     * 登录头像作为「更多」图标（默认关闭）：开且有头像时，工具栏最左
+     * 「更多」画成圆形头像（粉白胶囊的形象图也让位）；关则不被头像替代。
+     */
+    var avatarAsMoreIcon: Boolean
+        get() = runCatching { prefs.getBoolean(KEY_AVATAR_AS_MORE_ICON, false) }
+            .getOrDefault(false)
+        set(value) = prefs.edit().putBoolean(KEY_AVATAR_AS_MORE_ICON, value).apply()
+
+    /** [avatarAsMoreIcon] 的存储 key（ToolbarView 监听改动即时生效用） */
+    val avatarAsMoreIconKey: String
+        get() = KEY_AVATAR_AS_MORE_ICON
+
+    /**
+     * 首个候选 / 联想词高亮（默认开，保持原有效果）：开时首个候选带选中
+     * 遮罩底 + 特殊字体颜色；关时整个候选 / 联想列无遮罩、无特殊字体
+     * 颜色，统一普通色（展开网格首格同样）。
+     */
+    var firstCandidateHighlightEnabled: Boolean
+        get() = runCatching { prefs.getBoolean(KEY_FIRST_CANDIDATE_HIGHLIGHT, true) }
+            .getOrDefault(true)
+        set(value) = prefs.edit().putBoolean(KEY_FIRST_CANDIDATE_HIGHLIGHT, value).apply()
+
+    /** [firstCandidateHighlightEnabled] 的存储 key（候选栏 / 展开网格监听即时生效用） */
+    val firstCandidateHighlightKey: String
+        get() = KEY_FIRST_CANDIDATE_HIGHLIGHT
+
     /** 头像更新时间（0 = 没有头像）。文件本体在 `files/profile/avatar.jpg`。 */
     var avatarUpdatedAt: Long
-        get() = prefs.getLong(com.board.ime.profile.AvatarStore.KEY_AVATAR_UPDATED_AT, 0L)
+        get() = runCatching {
+            prefs.getLong(com.board.ime.profile.AvatarStore.KEY_AVATAR_UPDATED_AT, 0L)
+        }.getOrDefault(0L)
         set(value) = prefs.edit()
             .putLong(com.board.ime.profile.AvatarStore.KEY_AVATAR_UPDATED_AT, value)
             .apply()
@@ -396,6 +427,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
         const val KEY_TOOLBAR_TOOLS = "toolbar_tools"
         const val KEY_MORE_TOOLS = "more_tools"
         const val KEY_TOOLBAR_DEFAULT_V2 = "toolbar_default_v2"
+        /** 登录头像作为更多图标（默认关） */
+        const val KEY_AVATAR_AS_MORE_ICON = "avatar_as_more_icon"
+        /** 首个候选 / 联想词高亮（默认开） */
+        const val KEY_FIRST_CANDIDATE_HIGHLIGHT = "first_candidate_highlight_enabled"
         const val KEY_RECENT_EMOJIS = "recent_emojis"
         const val KEY_RECENT_SYMBOLS = "recent_symbols"
         const val EMOJI_SEPARATOR = '\u001F'

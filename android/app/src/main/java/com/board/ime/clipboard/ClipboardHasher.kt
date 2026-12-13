@@ -33,7 +33,15 @@ object ClipboardHasher {
         var start = 0
         val builder = StringBuilder(CHUNK_CHARS)
         while (start < content.length) {
-            val end = minOf(start + CHUNK_CHARS, content.length)
+            var end = minOf(start + CHUNK_CHARS, content.length)
+            // 不在代理对中间切块：分开编码会把一对 emoji 变成两个替换字符，
+            // hash 与整段 UTF-8 的 SHA-256 不一致（跨端去重/协议 hash 对不上）
+            if (end < content.length && end > start &&
+                Character.isHighSurrogate(content[end - 1]) &&
+                Character.isLowSurrogate(content[end])
+            ) {
+                end--
+            }
             builder.setLength(0)
             builder.append(content, start, end)
             digest.update(builder.toString().toByteArray(Charsets.UTF_8))

@@ -116,8 +116,10 @@ internal fun baiduSign(appId: String, query: String, salt: String, secret: Strin
  * 54004 账户余额不足 …）。**表里没有的码不猜测含义**，只回显原始错误码，方便排查。
  */
 internal fun translateProviderMessage(code: String?): String {
-    if (code.isNullOrBlank()) return "翻译服务返回了错误"
-    val explain = when (code) {
+    // 错误码来自服务端响应：只回显短的字母数字码，防超长 / 控制字符进 UI 与日志
+    val safe = code?.trim()?.takeIf { it.length in 1..32 && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } }
+    if (safe == null) return "翻译服务返回了错误"
+    val explain = when (safe) {
         "52001" -> "请求超时，请重试"
         "52002" -> "服务端系统错误，请重试"
         "52003" -> "未授权用户：APPID 不正确，或「通用文本翻译」服务未开通"
@@ -132,5 +134,25 @@ internal fun translateProviderMessage(code: String?): String {
         "90107" -> "认证未通过或未生效"
         else -> null
     }
-    return if (explain == null) "翻译服务返回错误（$code）" else "$explain（$code）"
+    return if (explain == null) "翻译服务返回错误（$safe）" else "$explain（$safe）"
+}
+
+/**
+ * 有界读 HTTP 响应体：超过 [maxBytes] 返回 null。
+ * 服务端（或被劫持的连接）返回超大 body 时，无界 `body.string()`
+ * 会把输入法进程内存撑爆；译文响应本就很小，上限取保守值。
+ */
+internal fun readBodyBounded(body: okhttp3.ResponseBody?, maxBytes: Long): String? {
+    if (body == null) return ""
+    if (body.contentLength() > maxBytes) return null
+    val source = body.source()
+    val buffer = okio.Buffer()
+    var total = 0L
+    while (true) {
+        val read = source.read(buffer, 64L * 1024)
+        if (read == -1L) break
+        total += read
+        if (total > maxBytes) return null
+    }
+    return buffer.readUtf8()
 }

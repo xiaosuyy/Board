@@ -74,8 +74,28 @@ class HeuristicClipboardSensitivityDetector(
         if (OTP_DIGITS.matches(text)) return ClipboardSensitivity.SENSITIVE
 
         val lower = text.lowercase()
-        val hasKeyword = KEYWORDS.any { lower.contains(it) }
-        if (hasKeyword && DIGITS.containsMatchIn(text)) return ClipboardSensitivity.SENSITIVE
+        // 关键词与数字必须相邻（32 字内）：长文里提到「密码」且别处有数字
+        // 不该整段不入库；英文关键词按词界匹配（footprint 里的 otp 不算）
+        val keywordRanges = ArrayList<IntRange>()
+        KEYWORDS_ZH.forEach { keyword ->
+            var from = 0
+            while (true) {
+                val at = lower.indexOf(keyword, from)
+                if (at < 0) break
+                keywordRanges += at until at + keyword.length
+                from = at + keyword.length
+            }
+        }
+        KEYWORD_EN_REGEX.findAll(lower).forEach { keywordRanges += it.range }
+        if (keywordRanges.isNotEmpty()) {
+            DIGITS.findAll(text).forEach { digit ->
+                val near = keywordRanges.any { range ->
+                    digit.range.first - range.last in 1..KEYWORD_DIGIT_GAP ||
+                        range.first - digit.range.last in 1..KEYWORD_DIGIT_GAP
+                }
+                if (near) return ClipboardSensitivity.SENSITIVE
+            }
+        }
 
         return ClipboardSensitivity.NORMAL
     }
@@ -93,10 +113,11 @@ class HeuristicClipboardSensitivityDetector(
     private companion object {
         /** 纯数字 4–8 位：验证码的典型形态 */
         val OTP_DIGITS = Regex("^\\d{4,8}$")
-        val DIGITS = Regex("\\d")
-        val KEYWORDS = listOf(
-            "验证码", "校验码", "动态码", "口令", "密码",
-            "verification code", "verify code", "one-time", "otp", "password", "passcode", "pin code",
+        val DIGITS = Regex("\\d+")
+        const val KEYWORD_DIGIT_GAP = 32
+        val KEYWORDS_ZH = listOf("验证码", "校验码", "动态码", "口令", "密码")
+        val KEYWORD_EN_REGEX = Regex(
+            "\\b(verification code|verify code|one-time|otp|password|passcode|pin code)\\b",
         )
     }
 }

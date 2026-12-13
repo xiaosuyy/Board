@@ -871,6 +871,13 @@ class DictionaryRepository(
                 return@withContext 0 to enabled.size
             }
 
+            // 记录部署前产物时间：旧 table.bin 还在时不能误判「本次已生成」
+            // 而提前删临时词典（异步 worker 还没读就被删，永远建不出新表）
+            val stagedSources = targets.filter { staged.containsKey(it.id) }
+            val tablesBefore = stagedSources.associate { source ->
+                source.id to RimeDictionaryBridge.tableFile(dir, source)
+                    .takeIf { it.isFile }?.lastModified()
+            }
             // full deploy：schema 变了必须整体重建
             val started = System.currentTimeMillis()
             var deployed = RimeRuntime.deploy(fullCheck = true)
@@ -878,18 +885,18 @@ class DictionaryRepository(
             // 如果紧接着删掉临时 .dict.yaml，Rime 的 worker 去读时文件已经不在了，
             // 于是永远建不出 table.bin（表现：deploy=true 但 build/ 里什么都没有）。
             // 所以这里先**轮询等产物出现**，超时后再补一次 deploy，最后才清理临时文件。
-            val stagedSources = targets.filter { staged.containsKey(it.id) }
             var waited = 0L
-            while (waited < DEPLOY_WAIT_MS && !allTablesReady(dir, stagedSources)) {
+            while (waited < DEPLOY_WAIT_MS && !allTablesReady(dir, stagedSources, tablesBefore)) {
                 RimeDeployCoordinator.heartbeat()
                 Thread.sleep(DEPLOY_POLL_MS)
                 waited += DEPLOY_POLL_MS
             }
-            if (!allTablesReady(dir, stagedSources)) {
+            if (!allTablesReady(dir, stagedSources, tablesBefore)) {
                 Log.i(TAG, "首次部署未生成产物（已等 ${waited}ms），补一次 deploy")
                 deployed = RimeRuntime.deploy(fullCheck = true) || deployed
                 waited = 0L
-                while (waited < DEPLOY_WAIT_MS && !allTablesReady(dir, stagedSources)) {
+                while (waited < DEPLOY_WAIT_MS && !allTablesReady(dir, stagedSources, tablesBefore)) {
+                    RimeDeployCoordinator.heartbeat()
                     Thread.sleep(DEPLOY_POLL_MS)
                     waited += DEPLOY_POLL_MS
                 }
@@ -926,9 +933,16 @@ class DictionaryRepository(
     fun importedDir(): File? = userDir()?.let { File(it, "imported") }
 
     /** 所有数据源的 Rime 部署产物（table.bin）是否都已生成 */
-    private fun allTablesReady(dir: File, list: List<DictionarySource>): Boolean = list.all { source ->
+    private fun allTablesReady(
+        dir: File,
+        list: List<DictionarySource>,
+        tablesBefore: Map<Long, Long?> = emptyMap(),
+    ): Boolean = list.all { source ->
         val table = RimeDictionaryBridge.tableFile(dir, source)
-        table.isFile && table.length() > 0L
+        if (!table.isFile || table.length() <= 0L) return@all false
+        // 部署前就存在的旧产物必须被本次部署刷新过才算就绪
+        val before = tablesBefore[source.id]
+        before == null || table.lastModified() > before
     }
 
     /** 由名字派生稳定 sourceId（sha256 前 16 位） */
@@ -965,7 +979,8 @@ class DictionaryRepository(
         // 绕过本地状态重新变成普通候选，这类词整组走 Room 路径判定
         val protectedWords = dao.all()
             .filter {
-                !it.enabled || it.type == WordType.PINNED ||
+                // 屏蔽词必须保护：否则大文件里同词的普通行会绕过屏蔽重新变成候选
+                !it.enabled || it.type == WordType.BLOCKED || it.type == WordType.PINNED ||
                     it.type == WordType.PHRASE || it.type == WordType.LEARNED
             }
             .map { it.word }
@@ -1020,7 +1035,7 @@ class DictionaryRepository(
         dir.mkdirs()
         val displayName = sourceName.ifBlank { "imported_${System.currentTimeMillis()}" } + ".dict.yaml"
 
-        val tmpPlain = File(dir, "import-${System.currentTimeMillis()}.plain.tmp")
+        val tmpPlain = File(dir, "import-${System.nanoTime()}.plain.tmp")
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         var written = 0
         var skipped = 0
@@ -1029,7 +1044,10 @@ class DictionaryRepository(
             tmpPlain.bufferedWriter().use { writer ->
                 val header = buildString {
                     append("---\n")
-                    append("name: ").append(displayName.removeSuffix(".dict.yaml")).append('\n')
+                    append("name: ").append(
+                        displayName.removeSuffix(".dict.yaml")
+                            .replace(Regex("[^A-Za-z0-9_-]"), "_"),
+                    ).append('\n')
                     append("version: \"1\"\n")
                     append("sort: by_weight\n")
                     append("use_preset_vocabulary: false\n")
@@ -1199,7 +1217,8 @@ class DictionaryRepository(
                 val hash = DictionaryStore.hashOf(prepared)
                 val plainBytes = prepared.length()
                 val stored = DictionaryStore.writeCompressed(dir, hash, prepared)
-                prepared.delete()
+                // prepared 可能是 legacyYaml 本体：校验通过前绝不能删原文件
+                if (prepared.name.endsWith(".plain.tmp")) prepared.delete()
                 if (stored == null || !verifyCompressed(stored, hash)) {
                     // 校验失败：什么都不删
                     Log.w(TAG, "迁移校验失败，保留原文件：${source.name}")
@@ -1239,9 +1258,10 @@ class DictionaryRepository(
                 val name = file.name
                 val isLegacyYaml = name.endsWith(".dict.yaml") && name !in liveNames
                 val isBackup = name.endsWith(".bak")
+                // .plain.tmp 可能是正在进行的导入临时文件，绝不顺手删
                 val isUnreferencedSource = !DictionaryStore.isCompressedStore(name) &&
                     file.absolutePath !in livePaths &&
-                    (name.endsWith(".dict.txt") || name.endsWith(".plain.tmp"))
+                    name.endsWith(".dict.txt")
                 if (isLegacyYaml || isBackup || isUnreferencedSource) {
                     if (file.delete()) {
                         report = report.copy(removedLegacyFiles = report.removedLegacyFiles + 1)
@@ -1341,7 +1361,7 @@ class DictionaryRepository(
             // 文件已落盘，下次部署 / 重启会话时生效
             RimeDeployCoordinator.withDeploy(gate = !cooling) {
                 file.parentFile?.mkdirs()
-                file.writeText(content)
+                RimeDictionaryBridge.writeTextAtomic(file, content)
                 if (cooling) {
                     Log.i(TAG, "外部部署冷却中，自定义短语已写文件待生效")
                 } else {
@@ -1378,7 +1398,7 @@ class DictionaryRepository(
         tombstone: Boolean,
     ) {
         val dir = userDir() ?: return
-        val tmp = File(dir, LEARNED_IMPORT_FILE)
+        val tmp = File(dir, LEARNED_IMPORT_FILE + "." + System.nanoTime())
         try {
             val lines = entries.flatMap { entry ->
                 entry.codes.map { code ->
@@ -1415,7 +1435,7 @@ class DictionaryRepository(
         // 顺手清掉旧版本写入的英文种子词，避免污染统计（每个进程只做一次）
         removeLegacySeededWordsOnce()
         val dir = userDir() ?: return countByType(WordType.LEARNED)
-        val tmp = File(dir, LEARNED_EXPORT_FILE)
+        val tmp = File(dir, LEARNED_EXPORT_FILE + "." + System.nanoTime())
         val count = RimeRuntime.exportUserDict(tmp)
         if (count < 0) {
             // Rime 还没初始化（例如只打开了设置页）：保留上一次的镜像，不要清空
@@ -1423,11 +1443,12 @@ class DictionaryRepository(
             return countByType(WordType.LEARNED)
         }
         if (!tmp.exists()) {
-            dao.deleteByType(WordType.LEARNED)
-            return 0
+            // 导出声称成功却没文件 = 导出失败：保留上一次镜像，不要清空
+            return countByType(WordType.LEARNED)
         }
-        val text = runCatching { tmp.readText() }.getOrDefault("")
+        val text = runCatching { tmp.readText() }.getOrNull()
         tmp.delete()
+        if (text == null) return countByType(WordType.LEARNED)
 
         val outcome = DictionaryCodec.parseRimeUserDict(text)
         val byWord = LinkedHashMap<String, MutableList<ParsedWord>>()
@@ -1481,12 +1502,22 @@ class DictionaryRepository(
         // 清空前先导出词表落墓碑（导出失败时至少清本地，不阻塞）
         val dir = userDir()
         if (dir != null) {
-            val tmp = File(dir, LEARNED_EXPORT_FILE)
+            val tmp = File(dir, LEARNED_EXPORT_FILE + "." + System.nanoTime())
             val exported = runCatching { RimeRuntime.exportUserDict(tmp) }.getOrDefault(-1)
-            if (exported >= 0 && tmp.exists()) {
-                val words = DictionaryCodec.parseRimeUserDict(
-                    runCatching { tmp.readText() }.getOrDefault(""),
-                ).entries.filter { it.frequency >= 0 }.map { it.word }.distinct()
+            if (exported < 0) {
+                // 拿不到词表就落不了墓碑：此时清空只会让同步把学习词整份复活，
+                // 如实失败而不是假装清干净
+                tmp.delete()
+                return false
+            }
+            if (tmp.exists()) {
+                val text = runCatching { tmp.readText() }.getOrNull()
+                if (text == null) {
+                    tmp.delete()
+                    return false
+                }
+                val words = DictionaryCodec.parseRimeUserDict(text)
+                    .entries.filter { it.frequency >= 0 }.map { it.word }.distinct()
                 if (words.isNotEmpty()) learnedDecay?.forget(words)
             }
             tmp.delete()
@@ -1634,7 +1665,7 @@ class DictionaryRepository(
                     }
                     val word = DictionaryCodes.sanitizeWordForLine(entry.word)
                     if (word.isEmpty()) return@forEach
-                    val baseWeight = (1 + entry.frequency.coerceAtLeast(0)) *
+                    val baseWeight = (1 + entry.frequency.coerceIn(0, 1_000_000)) *
                         if (entry.type == WordType.PINNED) 10 else 1
                     entry.codes.forEach { rawCode ->
                         val code = CustomWordCodes.normalize(rawCode)

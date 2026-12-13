@@ -9,6 +9,7 @@ import com.board.ime.sync.webdav.WebDavClient
 import com.board.ime.sync.webdav.WebDavError
 import com.board.ime.sync.webdav.WebDavResponse
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -75,6 +76,10 @@ class DictionarySourceSync(
         companion object {
             fun from(json: JSONObject): Manifest? {
                 val id = DictionarySourceSync.sanitizeSourceId(json.optString("sourceId")) ?: return null
+                // sha256 必须是合法哈希：没有它下载校验会被跳过，任意内容都能落库
+                val sha = json.optString("sha256")
+                if (!com.board.ime.dictionary.DictionaryStore.isValidHash(sha)) return null
+                if (json.optLong("fileSize", 0L) <= 0L) return null
                 return Manifest(
                     sourceId = id,
                     name = json.optString("name").ifBlank { id },
@@ -126,15 +131,16 @@ class DictionarySourceSync(
         index.forEach { remote[it.sourceId] = it }
 
         var report = Report()
-        var indexDirty = false   // 清单被规范化过（把旧 id 收敛到内容寻址 id）就需要写回
         val locals = sources.allByType(DictionarySourceType.IMPORTED).filter { it.enabled }
         val localIds = HashSet<String>()
 
         // ---------- 本地 → 云端 ----------
         locals.forEach { source ->
-            val id = source.remoteId
-            localIds += id
             val manifest = Manifest.of(source)
+            // 上传目录必须与 manifest 的内容寻址 id 一致：此前用 remoteId 上传、
+            // index 里写 hash，跨设备按 hash 下载必然 404
+            val id = manifest.sourceId
+            localIds += id
             val file = File(source.path)
             if (!file.exists() || source.hash.isBlank()) {
                 report = report.copy(
@@ -157,12 +163,8 @@ class DictionarySourceSync(
             if (remoteManifest != null &&
                 remoteManifest.sha256.equals(manifest.sha256, ignoreCase = true)
             ) {
-                // 顺手把清单收敛到内容寻址的 id（下次 index.json 写回时生效）
-                if (remoteManifest.sourceId != manifest.sourceId) {
-                    remote.remove(remoteManifest.sourceId)
-                    remote[manifest.sourceId] = manifest
-                    indexDirty = true
-                }
+                // 旧 id 目录里已有数据：保留旧条目原样（数据在旧目录下），
+                // 只改 index 指向新 id 会让其他设备下载 404
                 SyncLog.event(
                     SyncEvent.SKIP_SAME_HASH,
                     "词库 ${source.name} 云端一致（sha=${SyncLog.shortHash(source.hash)}），跳过上传",
@@ -175,7 +177,7 @@ class DictionarySourceSync(
             val started = System.currentTimeMillis()
             // 线上传的永远是**未压缩**内容（协议不变）：本地若是 gz，先临时解压，传完必删
             val upload = if (com.board.ime.dictionary.DictionaryStore.isCompressedStore(file.path)) {
-                val tmp = File(localDir, "sync-upload-${id}.plain.tmp")
+                val tmp = File(localDir, "sync-upload-${id}-${System.nanoTime()}.plain.tmp")
                 if (!com.board.ime.dictionary.DictionaryStore.decompressTo(file, tmp, source.hash)) {
                     tmp.delete()
                     report = report.copy(
@@ -258,7 +260,13 @@ class DictionarySourceSync(
                 )
                 return@forEach
             }
-            val installed = runCatching { install(outcome) }.getOrDefault(false)
+            val installed = try {
+                install(outcome)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (throwable: Throwable) {
+                false
+            }
             report = report.copy(
                 downloaded = report.downloaded + 1,
                 downloadedBytes = report.downloadedBytes + manifest.fileSize,
@@ -272,7 +280,7 @@ class DictionarySourceSync(
         }
 
         // ---------- 回写清单（让其它设备能看到本次新增 / 更新） ----------
-        if (report.uploaded > 0 || indexDirty) {
+        if (report.uploaded > 0) {
             val array = JSONArray()
             remote.values.forEach { array.put(it.toJson()) }
             val indexJson = JSONObject().apply {
@@ -298,7 +306,7 @@ class DictionarySourceSync(
         onProgress: (String, Float?) -> Unit,
     ): DictionarySource? {
         val dir = File(localDir, sanitizeSourceId(manifest.sourceId) ?: "board").apply { mkdirs() }
-        val tmp = File(dir, FILE_DATA + ".tmp")
+        val tmp = File(dir, FILE_DATA + ".tmp." + System.nanoTime())
         val targetName = safeFileName(manifest)
         val target = File(dir, targetName)
         tmp.delete()
@@ -336,6 +344,13 @@ class DictionarySourceSync(
             return null
         }
 
+        // 条目数按实际文件数，不信 manifest 自报（谎报小条目可绕过自动部署上限）
+        val actualEntries = runCatching {
+            tmp.bufferedReader().useLines { lines ->
+                lines.count { it.isNotBlank() && !it.startsWith("#") }
+            }
+        }.getOrDefault(manifest.entryCount)
+
         // 校验通过 → 压成长期存储格式 `<sha256>.dict.yaml.gz`（原子替换），并删掉临时明文
         val storedFile = com.board.ime.dictionary.DictionaryStore.writeCompressed(localDir, actualHash, tmp)
         if (storedFile == null) {
@@ -347,6 +362,8 @@ class DictionarySourceSync(
 
         val now = System.currentTimeMillis()
         val existing = sources.findBySourceId(manifest.sourceId)
+            ?: sources.allByType(DictionarySourceType.IMPORTED)
+                .firstOrNull { it.hash.equals(actualHash, ignoreCase = true) }
         val row = DictionarySource(
             id = existing?.id ?: 0L,
             sourceId = manifest.sourceId,
@@ -354,9 +371,10 @@ class DictionarySourceSync(
             type = DictionarySourceType.IMPORTED,
             path = storedFile.absolutePath,
             hash = actualHash,
-            entryCount = manifest.entryCount,
+            entryCount = actualEntries,
             sizeBytes = manifest.fileSize.takeIf { it > 0 } ?: actualSize,
-            enabled = true,
+            // 保留本地启用状态：用户停用的词库不能被同步自动启用
+            enabled = existing?.enabled ?: true,
             format = "RIME_DICT",
             version = manifest.version,
             ready = false,
@@ -409,7 +427,7 @@ class DictionarySourceSync(
         var report = SweepReport(scanned = dirs.size)
         dirs.filter { it.lowercase() !in live }.forEach { orphan ->
             report = report.copy(orphans = report.orphans + 1)
-            runCatching {
+            try {
                 val data = client.delete("$DICT_ROOT/$orphan/$FILE_DATA")
                 val manifest = client.delete("$DICT_ROOT/$orphan/$FILE_MANIFEST")
                 val dir = client.delete("$DICT_ROOT/$orphan")
@@ -417,6 +435,10 @@ class DictionarySourceSync(
                     report = report.copy(removed = report.removed + 1)
                     SyncLog.event(SyncEvent.DONE, "已删除云端孤儿目录：$orphan")
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (throwable: Throwable) {
+                // 单个孤儿删失败不影响其余
             }
         }
         SyncLog.event(SyncEvent.DONE, "云端孤儿扫描：${report.summary}")
@@ -459,7 +481,8 @@ class DictionarySourceSync(
         val removedIds = ArrayList<String>()
         duplicated.forEach { (_, rows) ->
             val keep = rows.sortedWith(
-                compareByDescending<DictionarySource> { it.ready }
+                compareByDescending<DictionarySource> { it.enabled }
+                    .thenByDescending { it.ready }
                     .thenByDescending { com.board.ime.dictionary.DictionaryStore.isCompressedStore(it.path) }
                     .thenBy { it.id },
             ).first()
@@ -477,18 +500,22 @@ class DictionarySourceSync(
 
         // 云端清理：DELETE 走 urlFor，会自动带上同步目录，所以这里不要再拼 syncDir
         removedIds.forEach { id ->
-            runCatching {
+            try {
                 val data = client.delete("$DICT_ROOT/$id/$FILE_DATA")
                 val manifest = client.delete("$DICT_ROOT/$id/$FILE_MANIFEST")
                 if (data.isOk || manifest.isOk) {
                     report = report.copy(remoteDirsRemoved = report.remoteDirsRemoved + 1)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (throwable: Throwable) {
+                // 云端清理尽力而为
             }
         }
 
         // 重写云端清单：保留其他设备条目，只移除本次合并删掉的 id 并并入本地
         // 清单读取失败（非 404）则不回写，避免抹掉其他设备词库
-        runCatching {
+        try {
             val existingIndex = loadIndex()
                 ?: throw IllegalStateException("index load failed")
             val merged = LinkedHashMap<String, Manifest>()
@@ -508,6 +535,10 @@ class DictionarySourceSync(
                 indexUpdated = put.isOk,
                 error = if (put.isOk) null else "云端清单更新失败（本地合并已生效）",
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Throwable) {
+            report = report.copy(error = "云端清单更新失败（本地合并已生效）")
         }
         SyncLog.event(SyncEvent.DONE, "合并重复词库完成：${report.summary}")
         return report
@@ -530,7 +561,11 @@ class DictionarySourceSync(
 
     private fun parseIndexOrNull(json: String): List<Manifest>? = try {
         val array = JSONObject(json).optJSONArray("sources") ?: return null
-        (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(Manifest::from) }
+        // 任一条目无效就中止：静默丢弃后回写 index 会抹掉其他设备的词库
+        val parsed = (0 until array.length()).map {
+            array.optJSONObject(it)?.let(Manifest::from) ?: return null
+        }
+        parsed
     } catch (throwable: Throwable) {
         Log.w(TAG, "词库清单解析失败，中止同步")
         null

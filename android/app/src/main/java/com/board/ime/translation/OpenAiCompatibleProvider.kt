@@ -73,15 +73,17 @@ class OpenAiCompatibleProvider(
             val startedAt = System.currentTimeMillis()
             try {
                 call.execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
+                    val raw = readBodyBounded(response.body, MAX_RESPONSE_BYTES)
+                        ?: return@withContext TranslationOutcome.Failure(
+                            TranslationFailure.Unexpected("响应过大"),
+                        )
                     val elapsed = System.currentTimeMillis() - startedAt
                     if (!response.isSuccessful) {
-                        // 保留服务端原始错误说明（截断、去换行），排查才有依据；绝不记录原文
+                        // 不记录服务端错误体：它可能回显原文 / Key，只记状态码
                         Log.w(
                             TAG,
                             "translate failed provider=$displayName http=${response.code} " +
-                                "chars=${text.length} elapsedMs=$elapsed " +
-                                "remote=${remoteError(raw)}",
+                                "chars=${text.length} elapsedMs=$elapsed",
                         )
                         return@withContext TranslationOutcome.Failure(
                             TranslationFailure.Http(response.code),
@@ -106,8 +108,8 @@ class OpenAiCompatibleProvider(
                 Log.w(TAG, "translate failed provider=$displayName reason=tls")
                 TranslationOutcome.Failure(TranslationFailure.Tls)
             } catch (io: IOException) {
-                // 只记录异常类型与说明（可能含主机名，不含 Key / 原文）
-                Log.w(TAG, "translate failed provider=$displayName reason=io msg=${io.message}")
+                // 只记异常类型：message 可能带完整 URL（含路径里的令牌）
+                Log.w(TAG, "translate failed provider=$displayName reason=io kind=${io.javaClass.simpleName}")
                 if (job?.isCancelled == true) {
                     TranslationOutcome.Failure(TranslationFailure.Cancelled)
                 } else {
@@ -185,16 +187,6 @@ class OpenAiCompatibleProvider(
         "${uri.scheme}://${uri.host}:${uri.port}"
     }.getOrDefault("-")
 
-    /** 服务端错误体里的原始说明（截断到 200 字符，只用于日志） */
-    private fun remoteError(raw: String): String = runCatching {
-        val json = JSONObject(raw)
-        val error = json.optJSONObject("error")
-        val message = error?.optString("message").orEmpty().ifBlank {
-            error?.optString("type").orEmpty().ifBlank { raw }
-        }
-        message.replace('\n', ' ').take(200)
-    }.getOrDefault(raw.replace('\n', ' ').take(200))
-
     companion object {
         private const val TAG = "BoardTranslate"
 
@@ -202,6 +194,9 @@ class OpenAiCompatibleProvider(
 
         /** 按行翻译的文本远小于此；超过就本地拒绝，不发请求 */
         const val MAX_QUERY_CHARS = 4000
+
+        /** 响应体上限：译文 JSON 很小，超限视为异常响应 */
+        const val MAX_RESPONSE_BYTES = 1024L * 1024
 
         /**
          * 拼接 `chat/completions` 路径；地址不安全时返回 null。
@@ -215,6 +210,9 @@ class OpenAiCompatibleProvider(
             val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
             val host = uri.host ?: return null
+            // URL 里内嵌凭据 / 查询串 / 片段一律拒绝：凭据会落进明文配置与日志，
+            // 查询串后拼路径还会把令牌带进请求路径
+            if (uri.userInfo != null || uri.query != null || uri.fragment != null) return null
             val secure = scheme == "https" || (scheme == "http" && isLocalHost(host))
             if (!secure) return null
             return if (trimmed.endsWith("/chat/completions")) {
@@ -229,7 +227,7 @@ class OpenAiCompatibleProvider(
             if (normalized == "localhost" || normalized == "[::1]" || normalized == "::1") return true
             if (normalized.endsWith(".local")) return true
             val parts = normalized.split('.').mapNotNull { it.toIntOrNull() }
-            if (parts.size != 4) return false
+            if (parts.size != 4 || parts.any { it !in 0..255 }) return false
             return when (parts[0]) {
                 10, 127 -> true
                 192 -> parts[1] == 168
@@ -244,6 +242,8 @@ class OpenAiCompatibleProvider(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .callTimeout(75, TimeUnit.SECONDS)
+            // 原文与 Key 不跟随 https→http 降级重定向
+            .followSslRedirects(false)
             .build()
     }
 }

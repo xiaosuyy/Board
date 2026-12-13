@@ -46,10 +46,19 @@ class VoiceCredentialStore(context: Context) {
     private var memoryAppId: String = ""
     private var memoryApiKey: String = ""
 
+    /** 加密存储读/写失败过：此时才允许内存兜底（否则清除后旧内存副本会复活凭据） */
+    @Volatile
+    private var secureBroken = false
+
     fun load(): VoiceCredentials {
-        val appId = read(KEY_APP_ID) ?: memoryAppId
-        val apiKey = read(KEY_API_KEY) ?: memoryApiKey
-        return VoiceCredentials(appId.orEmpty(), apiKey.orEmpty())
+        val appId = read(KEY_APP_ID)
+        val apiKey = read(KEY_API_KEY)
+        // 加密存储健康时只认它：键不存在 = 已清除，绝不拿内存旧副本复活
+        val useMemory = securePrefs == null || secureBroken
+        return VoiceCredentials(
+            (appId ?: if (useMemory) memoryAppId else "").orEmpty(),
+            (apiKey ?: if (useMemory) memoryApiKey else "").orEmpty(),
+        )
     }
 
     fun save(credentials: VoiceCredentials) {
@@ -66,12 +75,19 @@ class VoiceCredentialStore(context: Context) {
                 .putString(KEY_APP_ID, appId)
                 .putString(KEY_API_KEY, apiKey)
                 .apply()
-        }.onFailure { Log.e(TAG, "写入语音凭据失败", it) }
+        }.onFailure {
+            // 写失败：本次会话内存兜底，不让用户刚填的凭据直接丢
+            secureBroken = true
+            memoryAppId = appId
+            memoryApiKey = apiKey
+            Log.e(TAG, "写入语音凭据失败", it)
+        }
     }
 
     fun clear() {
         memoryAppId = ""
         memoryApiKey = ""
+        secureBroken = false
         runCatching { securePrefs?.edit()?.clear()?.apply() }
             .onFailure { Log.e(TAG, "清空语音凭据失败", it) }
     }
@@ -81,8 +97,10 @@ class VoiceCredentialStore(context: Context) {
         return try {
             source.getString(key, null)
         } catch (throwable: Throwable) {
-            Log.e(TAG, "读取语音凭据失败，已丢弃损坏的加密存储", throwable)
-            runCatching { appContext.deleteSharedPreferences(SECURE_FILE) }
+            // 不删加密文件：瞬时 Keystore 故障删文件 = 凭据永久丢失；
+            // 且同实例的 prefs 内存缓存会在下次 apply 时把已删内容写回
+            secureBroken = true
+            Log.e(TAG, "读取语音凭据失败，本次会话改用内存兜底", throwable)
             null
         }
     }
@@ -102,4 +120,7 @@ data class VoiceCredentials(
 ) {
     val isComplete: Boolean
         get() = appId.isNotBlank() && apiKey.isNotBlank()
+
+    /** 凭据绝不进日志：toString 脱敏（data class 默认会打印全部字段） */
+    override fun toString(): String = "VoiceCredentials(appId=${if (appId.isBlank()) "" else "***"}, apiKey=***)"
 }

@@ -13,7 +13,10 @@ package com.board.ime.ime
  *   新动作并报告，调用方明确提示丢弃数量，不静默；
  * - 条目绑定编辑器代际，切输入框后旧条目整批作废，不跨框重放。
  */
-class SchemaGateQueue(private val capacity: Int = 200) {
+class SchemaGateQueue(capacity: Int = 200) {
+
+    /** 容量至少 1：0 / 负容量会让 limit 为负、所有动作无条件丢弃 */
+    private val capacity: Int = capacity.coerceAtLeast(1)
 
     enum class Priority(val rank: Int) {
         LOW(0), NORMAL(1), HIGH(2)
@@ -63,7 +66,9 @@ class SchemaGateQueue(private val capacity: Int = 200) {
         return false
     }
 
-    fun totalRepeatCount(): Int = entries.sumOf { it.repeatCount }
+    /** 只数 repeat 合并条目的次数：普通条目各占 1 不该挤掉长按退格额度 */
+    fun totalRepeatCount(): Int =
+        entries.filter { it.mergeKey != null }.sumOf { it.repeatCount }
 
     /** 取出队首（不校验代际，调用方重放前校验） */
     fun poll(): Entry? = if (entries.isEmpty()) null else entries.removeFirst()
@@ -132,9 +137,11 @@ class SchemaRetryBackoff(
     fun recordFailure(nowMs: Long, incidentId: Long = 0L, source: Source = Source.SCHEMA) {
         val state = states.getValue(source)
         if (incidentId != 0L && !state.recordedIncidents.add(incidentId)) return
-        state.failureCount++
-        val shift = (state.failureCount - 1).coerceAtMost(4)
-        val cooldown = (baseCooldownMs shl shift).coerceAtMost(maxCooldownMs)
+        // 计数封顶防溢出翻负后 shift 变负、冷却算出怪值
+        if (state.failureCount < MAX_FAILURE_COUNT) state.failureCount++
+        val shift = (state.failureCount - 1).coerceIn(0, 4)
+        val cooldown = (baseCooldownMs.coerceAtLeast(0) shl shift)
+            .coerceIn(0, maxCooldownMs.coerceAtLeast(0))
         state.cooldownUntilMs = nowMs + cooldown
         // 事故表只淘汰最旧的，不整表清空（含刚记的这起）
         while (state.recordedIncidents.size > MAX_RECORDED_INCIDENTS) {
@@ -175,5 +182,6 @@ class SchemaRetryBackoff(
 
     companion object {
         const val MAX_RECORDED_INCIDENTS = 64
+        private const val MAX_FAILURE_COUNT = 1_000_000
     }
 }

@@ -34,6 +34,7 @@ object DictionaryChangeNotifier {
 
     /** 数据已变化（并已按既有流程同步到 Rime）；没有活跃输入法时为空操作。 */
     fun notifyChanged() {
-        listener?.invoke()
+        // 监听方异常不能冒泡成「保存失败」：数据已经落库了
+        runCatching { listener?.invoke() }
     }
 }

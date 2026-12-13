@@ -52,7 +52,10 @@ class PhraseEditActivity : Activity() {
         )
 
         val editor = EditText(this).apply {
-            setText(existingText)
+            // 有 id 才能在旋转/进程重建时由系统恢复已输入文本，
+            // 否则 onCreate 用旧 existingText 覆盖用户改到一半的内容
+            id = EDITOR_ID
+            if (savedInstanceState == null) setText(existingText)
             hint = "输入常用语……"
             gravity = Gravity.TOP or Gravity.START
             setLines(5)
@@ -85,6 +88,8 @@ class PhraseEditActivity : Activity() {
             Button(this).apply {
                 text = "保存"
                 setOnClickListener {
+                    // 防连点：新增会插两条、编辑会重复触发同步
+                    if (!isEnabled) return@setOnClickListener
                     val text = editor.text?.toString().orEmpty()
                     if (text.trim().isEmpty()) {
                         Toast.makeText(this@PhraseEditActivity, "常用语不能为空", Toast.LENGTH_SHORT).show()
@@ -98,19 +103,37 @@ class PhraseEditActivity : Activity() {
                         ).show()
                         return@setOnClickListener
                     }
+                    // 编辑且内容没变：直接关窗（updateText 返回 false 不是失败）
+                    if (phraseId != null && text.trim() == existingText.trim()) {
+                        finish()
+                        return@setOnClickListener
+                    }
+                    isEnabled = false
                     scope.launch {
-                        val changed = if (phraseId == null) {
-                            repository.add(text) != null
-                        } else {
-                            // 编辑：保留 phraseId 与排序位置，只更新正文与 updatedAt
-                            repository.updateText(phraseId, text)
-                        }
+                        val changed = runCatching {
+                            if (phraseId == null) {
+                                repository.add(text) != null
+                            } else {
+                                // 编辑：保留 phraseId 与排序位置，只更新正文与 updatedAt
+                                repository.updateText(phraseId, text)
+                            }
+                        }.getOrDefault(false)
                         if (changed) {
                             // 本地事务已完成 → 登记一次 Phrase Push（由 SyncEngine 去抖后执行）
                             com.board.ime.sync.SyncEngineHolder.get(this@PhraseEditActivity)
                                 .requestPhraseSync()
+                            withContext(Dispatchers.Main) { finish() }
+                        } else {
+                            // 保存失败（条目已被删/落库异常）不静默关窗丢文本
+                            withContext(Dispatchers.Main) {
+                                isEnabled = true
+                                Toast.makeText(
+                                    this@PhraseEditActivity,
+                                    "保存失败，内容未丢失，请重试",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
                         }
-                        withContext(Dispatchers.Main) { finish() }
                     }
                 }
             },
@@ -160,6 +183,7 @@ class PhraseEditActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val EDITOR_ID = 0x0B0A2D01
         private const val EXTRA_PHRASE_ID = "phrase_id"
         private const val EXTRA_TEXT = "phrase_text"
 

@@ -121,9 +121,9 @@ class VoicePrivacyCard @JvmOverloads constructor(
         theme: KeyboardTheme,
         serviceLabel: String?,
         consent: Boolean,
-        title: String = if (consent) "使用系统语音识别" else "语音隐私说明",
-        body: String = "语音会交给设备提供的系统语音识别服务处理，可能联网发送给该服务。" +
-            "Board 不保存录音或识别结果。数据处理及留存以该服务提供方的政策为准。",
+        title: String = if (consent) "使用本地离线语音识别" else "语音隐私说明",
+        body: String = "语音在本机离线识别，录音不会上传到任何服务器。" +
+            "Board 不保存录音或识别结果。",
     ) {
         this.theme = theme
 

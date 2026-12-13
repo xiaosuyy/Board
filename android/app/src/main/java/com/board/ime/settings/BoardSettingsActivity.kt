@@ -142,6 +142,61 @@ class BoardSettingsActivity : AppCompatActivity() {
 
         val content = scroll.getChildAt(0) as LinearLayout
 
+        // 搜索过滤登记表：入口卡 + 所属分组标题 + 可搜文本（标题/说明/别名）。
+        // 此前搜索框只存文本不过滤，是假功能；现在输入即过滤下方入口。
+        class SearchEntry(
+            val view: android.view.View,
+            val heading: android.view.View?,
+            val text: String,
+        )
+        val searchEntries = ArrayList<SearchEntry>()
+        var statusCardView: android.view.View? = null
+        var versionView: android.view.View? = null
+        val noResultView = TextView(this).apply {
+            text = "没有匹配的设置"
+            gravity = Gravity.CENTER
+            setTextColor(settingsSecondary())
+            setPadding(0, dp(32f), 0, dp(8f))
+            visibility = android.view.View.GONE
+        }
+        fun applyHomeSearch(raw: String) {
+            val query = raw.trim()
+            pendingHomeSearch = raw
+            if (query.isEmpty()) {
+                searchEntries.forEach {
+                    it.view.visibility = android.view.View.VISIBLE
+                    it.heading?.visibility = android.view.View.VISIBLE
+                }
+                statusCardView?.visibility = android.view.View.VISIBLE
+                versionView?.visibility = android.view.View.VISIBLE
+                noResultView.visibility = android.view.View.GONE
+                return
+            }
+            var anyVisible = false
+            val headingVisible = HashSet<android.view.View>()
+            searchEntries.forEach { entry ->
+                val hit = entry.text.contains(query, ignoreCase = true)
+                entry.view.visibility =
+                    if (hit) android.view.View.VISIBLE else android.view.View.GONE
+                if (hit) {
+                    anyVisible = true
+                    entry.heading?.let { headingVisible += it }
+                }
+            }
+            searchEntries.forEach { entry ->
+                val heading = entry.heading ?: return@forEach
+                heading.visibility = if (heading in headingVisible) {
+                    android.view.View.VISIBLE
+                } else {
+                    android.view.View.GONE
+                }
+            }
+            statusCardView?.visibility = android.view.View.GONE
+            versionView?.visibility = android.view.View.GONE
+            noResultView.visibility =
+                if (anyVisible) android.view.View.GONE else android.view.View.VISIBLE
+        }
+
         content.addView(
             android.widget.EditText(this).apply {
                 homeSearch = this
@@ -171,8 +226,23 @@ class BoardSettingsActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(16f) }
+                hint = "搜索设置"
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(
+                        s: CharSequence?, start: Int, count: Int, after: Int,
+                    ) = Unit
+
+                    override fun onTextChanged(
+                        s: CharSequence?, start: Int, before: Int, count: Int,
+                    ) {
+                        applyHomeSearch(s?.toString().orEmpty())
+                    }
+
+                    override fun afterTextChanged(s: android.text.Editable?) = Unit
+                })
             },
         )
+        content.addView(noResultView)
 
         // ---- 重要状态（只显示状态，不显示账号 / 服务器 / 日志）----
         val statusCard = SettingsUi.card(this)
@@ -185,7 +255,8 @@ class BoardSettingsActivity : AppCompatActivity() {
         }
         statusCard.background = null
         statusCard.setOnClickListener { showInputMethodPicker() }
-        content.addView(SettingsUi.cardView(this, statusCard))
+        statusCardView = SettingsUi.cardView(this, statusCard)
+        content.addView(statusCardView)
 
         // ---- 一级分类：按用途分三组（每组一张卡片，标签在卡片外）----
         val groups = listOf(
@@ -211,11 +282,10 @@ class BoardSettingsActivity : AppCompatActivity() {
         )
         for ((title, sections) in groups) {
             // 分组标签在卡外；每行独立悬浮玻璃卡、12dp 间距（非连体分隔线）
-            content.addView(
-                SettingsUi.heading(this, title).apply {
-                    setPadding(dp(6f), dp(24f), 0, dp(8f))
-                },
-            )
+            val groupHeading = SettingsUi.heading(this, title).apply {
+                setPadding(dp(6f), dp(24f), 0, dp(8f))
+            }
+            content.addView(groupHeading)
             sections.forEach { section ->
                 val rowCard = SettingsUi.card(this)
                 rowCard.addView(
@@ -239,6 +309,11 @@ class BoardSettingsActivity : AppCompatActivity() {
                         (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12f)
                     },
                 )
+                searchEntries += SearchEntry(
+                    entryCard,
+                    groupHeading,
+                    title + section.title + section.summary + searchAliases(section),
+                )
             }
         }
 
@@ -256,12 +331,15 @@ class BoardSettingsActivity : AppCompatActivity() {
             }
             logEntryRow = row
             dev.addView(row)
-            content.addView(SettingsUi.cardView(this, dev))
+            val devCard = SettingsUi.cardView(this, dev)
+            content.addView(devCard)
+            searchEntries += SearchEntry(devCard, null, "开发者日志详情同步输入法运行日志")
         }
 
         // ---- 版本号：连续点 5 次开开发者模式 ----
         content.addView(
             TextView(this).apply {
+                versionView = this
                 text = "Board ${BuildConfig.VERSION_NAME}"
                 textSize = 12f
                 gravity = Gravity.CENTER
@@ -286,8 +364,22 @@ class BoardSettingsActivity : AppCompatActivity() {
                 },
             )
         }
+        // 重建恢复的搜索词立即生效（setText 在登记表建好前已发生）
+        if (pendingHomeSearch.isNotEmpty()) applyHomeSearch(pendingHomeSearch)
         SettingsUi.applySystemBarInset(root)
         return root
+    }
+
+    /** 首页搜索别名：用户按功能词找设置（主题/头像/高亮都在外观里） */
+    private fun searchAliases(section: SettingsSection): String = when (section) {
+        SettingsSection.APPEARANCE -> "主题配色粉白胶囊白胶囊深色浅色头像更多图标首个候选高亮颜色圆角字号"
+        SettingsSection.ACCOUNT -> "头像登录同步WebDAV账号"
+        SettingsSection.INPUT -> "拼音双拼模糊音联想简繁"
+        SettingsSection.KEYBOARD -> "布局九键日语键盘切换"
+        SettingsSection.CLIPBOARD -> "剪贴板常用语"
+        SettingsSection.VOICE -> "语音识别长按"
+        SettingsSection.TRANSLATION -> "翻译语言"
+        else -> ""
     }
 
     private fun onVersionTapped() {

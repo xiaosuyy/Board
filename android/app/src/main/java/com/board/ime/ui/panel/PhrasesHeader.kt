@@ -74,6 +74,13 @@ class PhrasesHeader @JvmOverloads constructor(
             setPadding(dp(14), 0, dp(14), 0)
         }
         backSlot.applyTheme(theme)
+        // toolHitSize 随主题变：同步返回键热区宽（init 时的旧值不自动更新）
+        (backSlot.layoutParams as? LayoutParams)?.let {
+            if (it.width != theme.toolHitSize) {
+                it.width = theme.toolHitSize
+                backSlot.layoutParams = it
+            }
+        }
     }
 
     override fun dispatchDraw(canvas: Canvas) {

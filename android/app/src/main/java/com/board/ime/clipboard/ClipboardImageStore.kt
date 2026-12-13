@@ -18,14 +18,22 @@ class ClipboardImageStore(val rootDir: File) {
 
     fun write(hash: String, bytes: ByteArray): File? {
         val file = fileFor(hash)
+        // 原子写（临时文件 + rename）：失败不截断/不删除同 hash 已有完好图片
+        val tmp = File(rootDir, file.name + ".tmp-" + System.nanoTime())
         return try {
             rootDir.mkdirs()
-            file.writeBytes(bytes)
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                tmp.inputStream().use { input ->
+                    file.outputStream().use { output -> input.copyTo(output) }
+                }
+                tmp.delete()
+            }
             file.setLastModified(System.currentTimeMillis())
             file
         } catch (throwable: Throwable) {
             Log.e(TAG, "写入图片失败（hash=${hash.take(8)}）：${throwable.message}")
-            runCatching { file.delete() }
+            runCatching { tmp.delete() }
             null
         }
     }

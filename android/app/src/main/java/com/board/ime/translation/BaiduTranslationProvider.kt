@@ -11,7 +11,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
-import kotlin.random.Random
+import java.security.SecureRandom
 
 /**
  * 百度翻译 · 通用文本翻译 API。
@@ -54,7 +54,7 @@ class BaiduTranslationProvider(
                 return@withContext TranslationOutcome.Failure(TranslationFailure.NotConfigured)
             }
 
-            val salt = Random.nextLong(100_000, 999_999).toString()
+            val salt = SecureRandom().nextInt(900_000).plus(100_000).toString()
             val sign = baiduSign(credentials.appId, text, salt, credentials.secret)
             val form = FormBody.Builder()
                 .add("q", text)
@@ -74,7 +74,10 @@ class BaiduTranslationProvider(
             val startedAt = System.currentTimeMillis()
             try {
                 call.execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
+                    val raw = readBodyBounded(response.body, MAX_RESPONSE_BYTES)
+                        ?: return@withContext TranslationOutcome.Failure(
+                            TranslationFailure.Unexpected("响应过大"),
+                        )
                     val elapsed = System.currentTimeMillis() - startedAt
                     if (!response.isSuccessful) {
                         Log.w(
@@ -167,11 +170,15 @@ class BaiduTranslationProvider(
          */
         const val MAX_QUERY_CHARS = 1000
 
+        /** 响应体上限：译文 JSON 很小，超限视为异常响应 */
+        const val MAX_RESPONSE_BYTES = 1024L * 1024
+
         /** 超时必须有上限：不阻塞键盘主线程，也不无限等待 */
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
+            .followSslRedirects(false)
             .build()
     }
 }

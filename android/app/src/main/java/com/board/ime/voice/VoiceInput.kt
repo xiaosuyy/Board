@@ -504,8 +504,8 @@ class VoiceInputSession(
         host.showVoicePanel()
         host.updateVoicePanel(VoiceState.LISTENING, "")
         controller.start(if (host.isChineseMode) LANGUAGE_ZH else LANGUAGE_EN)
-        // 轻微触觉反馈，明确「录音已开始」
-        host.onVoiceRecordingStarted()
+        // controller.start 可能同步发出 ERROR：只有真在录音才给「已开始」触觉反馈
+        if (state == VoiceState.LISTENING) host.onVoiceRecordingStarted()
     }
 
     private fun handleState(newState: VoiceState, text: String) {

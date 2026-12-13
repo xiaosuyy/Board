@@ -69,14 +69,15 @@ object SyncPhraseCodec {
             for (i in 0 until newArray.length()) {
                 val item = newArray.optJSONObject(i) ?: continue
                 val text = item.optString("text").ifEmpty { item.optString("word") }
-                if (text.isEmpty()) continue
+                if (text.isEmpty() || text.length > 2000) continue
+                if (item.optString("phraseId").length > 128) continue
                 records += SyncPhraseRecord(
                     phraseId = item.optString("phraseId").takeIf { it.isNotBlank() }
                         ?: legacyPhraseId(text, item.optString("code").takeIf { it.isNotBlank() }),
                     text = text,
                     sortOrder = item.optInt("sortOrder", 0),
-                    createdAt = item.optLong("createdAt", 0L),
-                    updatedAt = item.optLong("updatedAt", 0L),
+                    createdAt = SyncWordCodec.clampRemoteTime(item.optLong("createdAt", 0L)),
+                    updatedAt = SyncWordCodec.clampRemoteTime(item.optLong("updatedAt", 0L)),
                     deletedAt = optDeletedAt(item),
                     sourceDeviceId = item.optString("sourceDeviceId")
                         .takeIf { it.isNotBlank() && !item.isNull("sourceDeviceId") },
@@ -93,14 +94,14 @@ object SyncPhraseCodec {
                     continue
                 }
                 val text = item.optString("word").ifEmpty { item.optString("text") }
-                if (text.isEmpty()) continue
+                if (text.isEmpty() || text.length > 2000) continue
                 val code = item.optString("code").takeIf { it.isNotBlank() }
                 records += SyncPhraseRecord(
                     phraseId = legacyPhraseId(text, code),
                     text = text,
                     sortOrder = item.optInt("sortOrder", 0),
-                    createdAt = item.optLong("createdAt", 0L),
-                    updatedAt = item.optLong("updatedAt", 0L),
+                    createdAt = SyncWordCodec.clampRemoteTime(item.optLong("createdAt", 0L)),
+                    updatedAt = SyncWordCodec.clampRemoteTime(item.optLong("updatedAt", 0L)),
                     deletedAt = optDeletedAt(item),
                     sourceDeviceId = item.optString("sourceDeviceId")
                         .takeIf { it.isNotBlank() && !item.isNull("sourceDeviceId") },
@@ -115,11 +116,12 @@ object SyncPhraseCodec {
     private fun optDeletedAt(item: JSONObject): Long? {
         if (!item.isNull("deletedAt")) {
             val raw = item.optLong("deletedAt", 0L)
-            if (raw > 0L) return raw
+            if (raw > 0L) return SyncWordCodec.clampRemoteTime(raw)
         }
         // 旧字段：deleted=true 但没有时间戳
         return if (item.optBoolean("deleted", false)) {
-            item.optLong("updatedAt", 0L).takeIf { it > 0L } ?: 1L
+            item.optLong("updatedAt", 0L).takeIf { it > 0L }
+                ?.let { SyncWordCodec.clampRemoteTime(it) } ?: 1L
         } else {
             null
         }
@@ -177,7 +179,9 @@ object SyncPhraseMerge {
             val tombstone = if (local.deleted) local else remote
             val alive = if (local.deleted) remote else local
             // 墓碑只有在不比活数据旧的时候才生效（删完又加回来的情况由活数据胜出）
-            return if (tombstone.updatedAt >= alive.updatedAt) tombstone else alive
+            // 墓碑时间取 updatedAt / deletedAt 较新者，不能只看 updatedAt
+            val tombstoneAt = maxOf(tombstone.updatedAt, tombstone.deletedAt ?: 0L)
+            return if (tombstoneAt >= alive.updatedAt) tombstone else alive
         }
         val newer = if (local.updatedAt >= remote.updatedAt) local else remote
         val older = if (local.updatedAt >= remote.updatedAt) remote else local

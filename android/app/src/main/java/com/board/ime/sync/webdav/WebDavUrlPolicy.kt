@@ -50,6 +50,12 @@ object WebDavUrlPolicy {
     fun evaluate(rawUrl: String, allowCleartextHttp: Boolean): Verdict {
         val url = rawUrl.trim()
         val lower = url.lowercase()
+        // 地址里不许内嵌账号密码 / 查询令牌 / fragment：
+        // 它们会落进明文配置与日志，且拼路径时语义混乱
+        val uri = runCatching { java.net.URI(url) }.getOrNull()
+        if (uri == null || uri.userInfo != null || uri.query != null || uri.fragment != null) {
+            return Verdict.Blocked(MESSAGE_SCHEME)
+        }
         if (lower.startsWith("https://")) return Verdict.Https
         if (!lower.startsWith("http://")) return Verdict.Blocked(MESSAGE_SCHEME)
 

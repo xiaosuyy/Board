@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
@@ -65,6 +67,9 @@ class PanelIconPainter(private val resources: Resources) {
      */
     var roundedIcons: Boolean = false
 
+    /** 「更多」专属形象（仅粉白胶囊）；白胶囊等其它皮肤用原图标。 */
+    var kittyMoreIcon: Boolean = false
+
     /** 深色模式：「更多」形象加微光晕，白脸/红蝴蝶结在深底上不糊边；浅色不加。 */
     var darkMode: Boolean = false
 
@@ -72,6 +77,23 @@ class PanelIconPainter(private val resources: Resources) {
     private val moreBitmap: Bitmap? by lazy {
         BitmapFactory.decodeResource(resources, R.drawable.ic_board_more_kitty)
     }
+
+    /** 默认「更多」图标 B（透明底位图）；皮肤独有图标（如粉白 Kitty）优先，不被它替代。 */
+    private val defaultMoreBitmap: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.ic_board_more_b)
+    }
+
+    /** 深色模式提亮深蓝 B：整体增益 + 抬升，避免在深底上糊成黑块。 */
+    private val darkBrightenFilter = ColorMatrixColorFilter(
+        ColorMatrix(
+            floatArrayOf(
+                1.9f, 0f, 0f, 0f, 40f,
+                0f, 1.9f, 0f, 0f, 45f,
+                0f, 0f, 1.9f, 0f, 70f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        ),
+    )
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val drawRect = RectF()
     private val bitmapDst = RectF()
@@ -87,8 +109,9 @@ class PanelIconPainter(private val resources: Resources) {
     }
 
     fun draw(canvas: Canvas, rect: RectF, icon: PanelIcon, color: Int) {
-        // 「更多」形象仅粉白胶囊皮肤（roundedIcons 与胶囊皮肤同门控）；其它主题原矢量图标
-        if (icon == PanelIcon.MORE && roundedIcons && drawMoreBitmap(canvas, rect, color)) return
+        // 优先级：头像开关（ToolbarView 先行）> 皮肤独有形象（粉白 Kitty）> 默认 B 图标
+        if (icon == PanelIcon.MORE && kittyMoreIcon && drawMoreBitmap(canvas, rect, color)) return
+        if (icon == PanelIcon.MORE && drawDefaultMoreBitmap(canvas, rect, color)) return
         val drawable = obtain(icon, color) ?: return
         drawable.setBounds(
             rect.left.toInt(),
@@ -127,6 +150,41 @@ class PanelIconPainter(private val resources: Resources) {
             )
             canvas.drawBitmap(bitmap, null, halo, bitmapPaint)
             bitmapPaint.colorFilter = null
+        }
+        canvas.drawBitmap(bitmap, null, dst, bitmapPaint)
+        return true
+    }
+
+    /**
+     * 默认「更多」B 图标：宽幅标志，按宽适配（宽约图标边长 1.55 倍、高随比例约 0.89 倍），
+     * 与其它图标视觉等高且不溢出热区。浅色原图直出；深色提亮 + 淡蓝微光晕。
+     * 低 alpha 的 color 视为投影层：画同色剪影，与浮起投影一致。
+     */
+    private fun drawDefaultMoreBitmap(canvas: Canvas, rect: RectF, color: Int): Boolean {
+        val bitmap = defaultMoreBitmap ?: return false
+        val width = rect.width() * 1.55f
+        val height = width * bitmap.height / bitmap.width
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val dst = bitmapDst.apply { set(cx - width / 2f, cy - height / 2f, cx + width / 2f, cy + height / 2f) }
+        bitmapPaint.alpha = 255
+        if (Color.alpha(color) < 200) {
+            bitmapPaint.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+            canvas.drawBitmap(bitmap, null, dst, bitmapPaint)
+            bitmapPaint.colorFilter = null
+            return true
+        }
+        if (darkMode) {
+            val grow = 1.5f * resources.displayMetrics.density
+            val halo = haloRect.apply { set(dst.left - grow, dst.top - grow, dst.right + grow, dst.bottom + grow) }
+            bitmapPaint.colorFilter = PorterDuffColorFilter(
+                Color.argb(60, 140, 175, 255), PorterDuff.Mode.SRC_IN,
+            )
+            canvas.drawBitmap(bitmap, null, halo, bitmapPaint)
+            bitmapPaint.colorFilter = darkBrightenFilter
+            canvas.drawBitmap(bitmap, null, dst, bitmapPaint)
+            bitmapPaint.colorFilter = null
+            return true
         }
         canvas.drawBitmap(bitmap, null, dst, bitmapPaint)
         return true

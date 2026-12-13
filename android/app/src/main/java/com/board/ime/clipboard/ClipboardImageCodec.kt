@@ -30,6 +30,9 @@ object ClipboardImageCodec {
     private const val TAG = "BoardImageCodec"
     private const val READ_CHUNK = 64 * 1024
 
+    /** 解码像素上限（约 5000 万像素 ≈ 200MB ARGB 已是极限，正常剪贴板图远低于此） */
+    private const val MAX_PIXELS = 50_000_000L
+
     /** MIME 是否图片（ClipboardDescription / Intent type 都走这里） */
     fun isImageMime(mime: String?): Boolean =
         mime != null && mime.startsWith("image/", ignoreCase = true)
@@ -85,6 +88,11 @@ object ClipboardImageCodec {
     /** 任意图片字节（JPEG / WebP / PNG）→ PNG 字节；解码失败返回 null */
     fun toPng(raw: ByteArray): ByteArray? {
         if (raw.isEmpty()) return null
+        // 先看尺寸再解码：10MiB 压缩图可展开成上亿像素（解压炸弹）直接 OOM
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        if (bounds.outWidth.toLong() * bounds.outHeight.toLong() > MAX_PIXELS) return null
         val bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return null
         return try {
             encodePng(bitmap)
@@ -113,6 +121,8 @@ object ClipboardImageCodec {
     fun confirmPng(bytes: ByteArray?): ProcessedImage? {
         if (bytes == null || bytes.isEmpty()) return null
         if (!withinLimit(bytes.size.toLong())) return null
+        // 名为 confirm 就必须真的验 PNG 魔数，非 PNG 字节不许冒充落库/上传
+        if (!isPng(bytes)) return null
         return ProcessedImage(bytes, ClipboardHasher.hashBytes(bytes))
     }
 

@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -139,9 +140,9 @@ class OkHttpWebDavClient(
         } catch (timeout: SocketTimeoutException) {
             WebDavResponse.fail(WebDavError.TIMEOUT, message = "超时")
         } catch (io: IOException) {
-            WebDavResponse.fail(WebDavError.NETWORK, message = io.message ?: "网络不可用")
+            WebDavResponse.fail(WebDavError.NETWORK, message = "网络不可用")
         } catch (throwable: Throwable) {
-            WebDavResponse.fail(WebDavError.UNEXPECTED, message = throwable.message)
+            WebDavResponse.fail(WebDavError.UNEXPECTED, message = "同步请求异常")
         }
     }
 
@@ -196,9 +197,9 @@ class OkHttpWebDavClient(
         } catch (timeout: SocketTimeoutException) {
             WebDavResponse.fail(WebDavError.TIMEOUT, message = "超时")
         } catch (io: IOException) {
-            WebDavResponse.fail(WebDavError.NETWORK, message = io.message ?: "网络不可用")
+            WebDavResponse.fail(WebDavError.NETWORK, message = "网络不可用")
         } catch (throwable: Throwable) {
-            WebDavResponse.fail(WebDavError.UNEXPECTED, message = throwable.message)
+            WebDavResponse.fail(WebDavError.UNEXPECTED, message = "同步请求异常")
         }
     }
 
@@ -225,9 +226,9 @@ class OkHttpWebDavClient(
     } catch (timeout: SocketTimeoutException) {
         WebDavResponse.fail(WebDavError.TIMEOUT, message = "超时")
     } catch (io: IOException) {
-        WebDavResponse.fail(WebDavError.NETWORK, message = io.message ?: "网络不可用")
+        WebDavResponse.fail(WebDavError.NETWORK, message = "网络不可用")
     } catch (throwable: Throwable) {
-        WebDavResponse.fail(WebDavError.UNEXPECTED, message = throwable.message)
+        WebDavResponse.fail(WebDavError.UNEXPECTED, message = "同步请求异常")
     }
     }
 
@@ -259,12 +260,35 @@ class OkHttpWebDavClient(
         val names = LinkedHashSet<String>()
         HREF.findAll(xml).forEach { match ->
             val raw = match.groupValues[1].trim()
-            val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+                .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&apos;", "'")
+            // 真正的 percent-decode：URLDecoder 会把 '+' 变空格，文件名对不上
+            val decoded = percentDecode(raw)
             val name = decoded.trimEnd('/').substringAfterLast('/')
             if (name.isNotBlank() && name != self && !name.contains('.')) names += name
         }
         return names.toList()
     }
+    private fun percentDecode(value: String): String {
+        if (!value.contains('%')) return value
+        val bytes = java.io.ByteArrayOutputStream(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length) {
+                val hex = value.substring(i + 1, i + 3).toIntOrNull(16)
+                if (hex != null) {
+                    bytes.write(hex)
+                    i += 3
+                    continue
+                }
+            }
+            bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+            i++
+        }
+        return String(bytes.toByteArray(), Charsets.UTF_8)
+    }
+
     override suspend fun delete(path: String): WebDavResponse<Unit> {
         invalidUrl<Unit>()?.let { return it }
         return executeUnit(authed(urlFor(path)).delete().build())
@@ -325,9 +349,9 @@ class OkHttpWebDavClient(
     } catch (timeout: SocketTimeoutException) {
         WebDavResponse.fail(WebDavError.TIMEOUT, message = "超时")
     } catch (io: IOException) {
-        WebDavResponse.fail(WebDavError.NETWORK, message = io.message ?: "网络不可用")
+        WebDavResponse.fail(WebDavError.NETWORK, message = "网络不可用")
     } catch (throwable: Throwable) {
-        WebDavResponse.fail(WebDavError.UNEXPECTED, message = throwable.message)
+        WebDavResponse.fail(WebDavError.UNEXPECTED, message = "同步请求异常")
     }
 
     /** 只记方法 + 文件名 + 状态码 + 耗时，不记完整 URL / 正文（隐私） */
@@ -423,11 +447,19 @@ class OkHttpWebDavClient(
         return if (encoded.isEmpty()) base else "$base/$encoded"
     }
 
-    private fun encodeSegment(segment: String): String =
-        URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+    private fun encodeSegment(segment: String): String = when (segment) {
+        // "." / ".." 段必须编码，否则 syncDir / 远程 id 能穿越到同步目录外
+        "." -> "%2E"
+        ".." -> "%2E%2E"
+        else -> URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+    }
 
     /** 只加认证头，不替换 OkHttp 自带的 url() */
     private fun authed(url: String): Request.Builder = Request.Builder().url(url).apply {
+        // 记录原始 scheme+host：重定向守卫据此拒绝跨 host / 降级跳转，
+        // 防止 307/308 把剪贴板、词库的 PUT 正文转发到异站
+        val parsed = url.toHttpUrlOrNull()
+        if (parsed != null) tag("${parsed.scheme}|${parsed.host}")
         if (config.username.isNotEmpty() || config.password.isNotEmpty()) {
             header("Authorization", Credentials.basic(config.username, config.password))
         }
@@ -486,7 +518,18 @@ class OkHttpWebDavClient(
         /** multistatus 里的 href 提取（命名空间前缀不固定，用宽松匹配） */
         private val HREF = Regex("<[^>]*href[^>]*>([^<]+)</[^>]*href>", RegexOption.IGNORE_CASE)
 
+        /** 重定向守卫：只允许同 scheme+host 跳转（tag 由 authed 写入，跳转时保留） */
+        private val redirectGuard = okhttp3.Interceptor { chain ->
+            val request = chain.request()
+            val origin = request.tag(String::class.java)
+            if (origin != null && origin != "${request.url.scheme}|${request.url.host}") {
+                throw IOException("重定向到异站已被拒绝")
+            }
+            chain.proceed(request)
+        }
+
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .addNetworkInterceptor(redirectGuard)
             // 更短的超时：不可达的服务器要**快速失败**，而不是让 UI 一直「同步中」
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
@@ -503,6 +546,7 @@ class OkHttpWebDavClient(
          * 仍然有上限，不会「永久同步中」。
          */
         fun defaultFileClient(): OkHttpClient = OkHttpClient.Builder()
+            .addNetworkInterceptor(redirectGuard)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)

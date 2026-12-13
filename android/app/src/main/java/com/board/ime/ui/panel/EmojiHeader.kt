@@ -65,6 +65,7 @@ class EmojiHeader @JvmOverloads constructor(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             includeFontPadding = false
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = GONE
         }
 
@@ -91,6 +92,14 @@ class EmojiHeader @JvmOverloads constructor(
         queryView.setTextColor(theme.candidateText)
         backSlot.applyTheme(theme)
         searchSlot.applyTheme(theme)
+        listOf(backSlot, searchSlot).forEach { slot ->
+            (slot.layoutParams as? LayoutParams)?.let {
+                if (it.width != theme.toolHitSize) {
+                    it.width = theme.toolHitSize
+                    slot.layoutParams = it
+                }
+            }
+        }
         renderText()
     }
 

@@ -258,7 +258,10 @@ object EnglishLexicon {
         if (normalized.length < 3 || limit <= 0) return emptyList()
         synchronized(lock) {
             val contraction = contractionByStem[normalized]
-            if (contraction == null && rank.containsKey(normalized)) return emptyList()
+            // 个人词（人名 / 术语）是用户确认过的拼写，不再每键纠错它
+            if (contraction == null &&
+                (rank.containsKey(normalized) || personal.containsKey(normalized))
+            ) return emptyList()
             // 只扫长度 ±1 的词长桶 + 个人词，不再每键复制整张 10k 词表。
             val pool = LinkedHashSet<String>()
             for (length in normalized.length - 1..normalized.length + 1) {
@@ -298,6 +301,7 @@ object EnglishLexicon {
     fun learn(rawWord: String) {
         val word = rawWord.trim().lowercase().trim('\'')
         if (word.length !in 2..MAX_PERSONAL_WORD_LENGTH) return
+        if ("''" in word) return // 双撇号是误打，不是词形，学了会污染补全
         if (!word.all { it.isLetter() || it == '\'' }) return
         if (word.none { it.isLetter() }) return
         synchronized(lock) {
@@ -340,6 +344,7 @@ object EnglishLexicon {
                     if (parts.size != 2) continue
                     val word = parts[0].trim().lowercase()
                     if (word.length !in 2..MAX_PERSONAL_WORD_LENGTH) continue
+                    if ("''" in word) continue
                     if (!word.all { it.isLetter() || it == '\'' }) continue
                     val count = parts[1].trim().toLongOrNull() ?: continue
                     if (count <= 0) continue

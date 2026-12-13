@@ -23,6 +23,11 @@ data class WebDavConfig(
     val allowCleartextHttp: Boolean = false,
 ) {
 
+    /** 密码绝不进日志：toString 脱敏（data class 默认会打印全部字段） */
+    override fun toString(): String =
+        "WebDavConfig(baseUrl=$baseUrl, username=$username, password=***, " +
+            "syncDir=$syncDir, autoSync=$autoSync, allowCleartextHttp=$allowCleartextHttp)"
+
     /** 只要填了地址就算「配置过」，能否用还要看测试连接 */
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank()

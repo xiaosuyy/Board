@@ -67,19 +67,34 @@ class EmojiRepository(
      * 顺序：额外词 → 拼音精确 → 英文精确 → 符号精确 → 拼音前缀 → 英文前缀。
      */
     fun search(query: String, limit: Int = MAX_RESULTS): List<String> {
+        if (limit <= 0) return emptyList()
         load()
         val raw = query.trim()
-        if (raw.isEmpty()) return all()
+        if (raw.isEmpty()) return all().take(limit)
 
         val out = LinkedHashSet<String>()
         if (raw.any { it in CJK_RANGE }) {
             extra[raw]?.let(out::addAll)
             byZh[raw]?.forEach { out.add(entries[it].emoji) }
+            // 符号中文名（逗号/句号…）也可搜，与 SYMBOLS 注释承诺一致
+            SYMBOLS.forEach { symbol ->
+                if (raw in symbol.names) out.add(symbol.text)
+            }
             entries.forEach { entry ->
                 if (entry.zh.any { it.contains(raw) }) out.add(entry.emoji)
             }
         } else {
-            val q = raw.lowercase()
+            // 拼音/英文容忍空格与连字符：「kai xin」「red-heart」也能命中
+            val q = raw.lowercase().replace(" ", "").replace("-", "")
+            // 英文多词短语（red heart）按 CLDR 关键词整串包含匹配
+            if (' ' in raw) {
+                val phrase = raw.lowercase()
+                entries.forEach { entry ->
+                    if (entry.en.any { it.lowercase().contains(phrase) }) {
+                        out.add(entry.emoji)
+                    }
+                }
+            }
             byPinyin[q]?.let(out::addAll)
             addEnglish(out, q, prefix = false)
             addSymbols(out, q, prefix = false)

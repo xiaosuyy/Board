@@ -30,8 +30,13 @@ object DictionaryStore {
 
     private const val TAG = "BoardDictStore"
 
-    /** 长期存储的规范文件名 */
-    fun fileNameFor(hash: String): String = "$hash.dict.yaml.gz"
+    /** hash 是否为合法 SHA-256 十六进制（hash 可能来自远端清单，不校验就是路径穿越） */
+    fun isValidHash(hash: String): Boolean =
+        hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /** 长期存储的规范文件名（非法 hash 退化为固定名，绝不拼出目录外路径） */
+    fun fileNameFor(hash: String): String =
+        if (isValidHash(hash)) "${hash.lowercase()}.dict.yaml.gz" else "invalid.dict.yaml.gz"
 
     fun fileFor(importedDir: File, hash: String): File = File(importedDir, fileNameFor(hash))
 
@@ -47,14 +52,19 @@ object DictionaryStore {
      * @return 写好的 gz 文件；失败返回 null
      */
     fun writeCompressed(importedDir: File, hash: String, plain: File): File? {
-        if (!plain.isFile) return null
+        if (!plain.isFile || !isValidHash(hash)) return null
         val target = fileFor(importedDir, hash)
         if (target.isFile) {
-            // 去重：同 hash 已经存在 → 直接复用，不写第二份
-            Log.i(TAG, "同内容已在库（hash=${hash.take(12)}），复用 ${target.name}")
-            return target
+            // 去重前先验内容：上次崩溃留下的半截 gz 不能因为文件名对就被永久复用
+            if (hashOfCompressed(target)?.equals(hash, ignoreCase = true) == true) {
+                Log.i(TAG, "同内容已在库（hash=${hash.take(12)}），复用 ${target.name}")
+                return target
+            }
+            Log.w(TAG, "已存在的 ${target.name} 内容校验失败，删除后重写")
+            target.delete()
         }
-        val tmp = File(importedDir, target.name + ".tmp")
+        // 唯一临时名：并发写同一 hash 不互相踩
+        val tmp = File(importedDir, target.name + ".tmp." + System.nanoTime())
         val digest = MessageDigest.getInstance("SHA-256")
         return try {
             importedDir.mkdirs()
@@ -90,9 +100,13 @@ object DictionaryStore {
 
     /** 直接把一段文本写成规范 gz（导入路径用，文本已经在内存里） */
     fun writeCompressedText(importedDir: File, hash: String, text: String): File? {
+        if (!isValidHash(hash)) return null
         val target = fileFor(importedDir, hash)
-        if (target.isFile) return target
-        val tmp = File(importedDir, target.name + ".tmp")
+        if (target.isFile) {
+            if (hashOfCompressed(target)?.equals(hash, ignoreCase = true) == true) return target
+            target.delete()
+        }
+        val tmp = File(importedDir, target.name + ".tmp." + System.nanoTime())
         val digest = MessageDigest.getInstance("SHA-256")
         return try {
             importedDir.mkdirs()
@@ -100,7 +114,9 @@ object DictionaryStore {
                 BufferedWriter(OutputStreamWriter(raw, Charsets.UTF_8), GZIP_BUFFER).use { writer ->
                     var start = 0
                     while (start < text.length) {
-                        val end = minOf(start + CHUNK_CHARS, text.length)
+                        var end = minOf(start + CHUNK_CHARS, text.length)
+                        // 分块边界不能切开代理对，否则 emoji 变替换字符、hash 对不上
+                        if (end < text.length && text[end - 1].isHighSurrogate()) end--
                         val chunk = text.substring(start, end)
                         writer.write(chunk)
                         digest.update(chunk.toByteArray(Charsets.UTF_8))
@@ -168,12 +184,18 @@ object DictionaryStore {
         return try {
             destination.parentFile?.mkdirs()
             val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
             GZIPInputStream(BufferedInputStream(FileInputStream(file), GZIP_BUFFER), GZIP_BUFFER).use { gz ->
                 FileOutputStream(destination).use { out ->
                     val buffer = ByteArray(GZIP_BUFFER)
                     while (true) {
                         val read = gz.read(buffer)
                         if (read <= 0) break
+                        total += read
+                        // gzip 炸弹防护：解压后大小有上限，超限删半成品
+                        if (total > MAX_DECOMPRESSED_BYTES) {
+                            throw IllegalStateException("解压后超过上限")
+                        }
                         out.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                     }
@@ -199,11 +221,21 @@ object DictionaryStore {
         }
     }
 
-    /** 解压后的文本（只在必须拿到字符串时用，例如小词典/统计） */
+    /** 解压后的文本（只在必须拿到字符串时用，例如小词典/统计）；超限返回 null */
     fun readText(file: File): String? = try {
         GZIPInputStream(BufferedInputStream(FileInputStream(file), GZIP_BUFFER), GZIP_BUFFER)
             .bufferedReader()
-            .use { it.readText() }
+            .use { reader ->
+                val out = StringBuilder()
+                val buffer = CharArray(GZIP_BUFFER)
+                while (true) {
+                    val read = reader.read(buffer)
+                    if (read <= 0) break
+                    out.append(buffer, 0, read)
+                    if (out.length > MAX_DECOMPRESSED_BYTES) return null
+                }
+                out.toString()
+            }
     } catch (throwable: Throwable) {
         Log.w(TAG, "读取文本失败：${file.name} ${throwable.message}")
         null
@@ -223,6 +255,9 @@ object DictionaryStore {
         }
         return lines
     }
+
+    /** 解压后上限：与 WebDAV 流式下载上限同量级，防 gzip 炸弹填满磁盘 */
+    const val MAX_DECOMPRESSED_BYTES = 256L * 1024 * 1024
 
     private const val GZIP_BUFFER = 64 * 1024
     private const val CHUNK_CHARS = 64 * 1024

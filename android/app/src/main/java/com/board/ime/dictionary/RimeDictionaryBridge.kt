@@ -61,7 +61,10 @@ object RimeDictionaryBridge {
      * （只含小写字母 / 数字 / 下划线，符合 Rime 命名规则）。
      */
     fun logicalDictionaryName(source: DictionarySource): String {
-        val suffix = source.hash.take(12).ifBlank { source.remoteId.filter { it.isLetterOrDigit() } }
+        // hash / remoteId 可能来自远端清单：只留字母数字，防路径穿越与 YAML 注入
+        val suffix = source.hash.filter { it.isLetterOrDigit() }.take(12)
+            .ifBlank { source.remoteId.filter { it.isLetterOrDigit() }.take(24) }
+            .ifBlank { source.id.toString() }
         return "board_import_${suffix.lowercase()}"
     }
 
@@ -150,6 +153,10 @@ object RimeDictionaryBridge {
                             writer.write(normalized)
                             writer.write("\n")
                             entries++
+                            // 条目上限：gzip 炸弹 / 异常大文件不能把磁盘与部署拖死
+                            if (entries > MAX_STAGED_ENTRIES) {
+                                throw IllegalStateException("词条数超过部署上限")
+                            }
                         }
                     }
                 }
@@ -242,13 +249,19 @@ object RimeDictionaryBridge {
         if (fields.size < 2) return null
         val first = fields[0].trim()
         val second = fields[1].trim()
-        val firstIsCjk = first.any { it.code in 0x4E00..0x9FFF }
-        val secondIsCjk = second.any { it.code in 0x4E00..0x9FFF }
+        fun isCjkLike(s: String): Boolean = s.any {
+            it.code in 0x4E00..0x9FFF || it.code in 0x3400..0x4DBF ||
+                it.code in 0x3040..0x30FF || it.code in 0xAC00..0xD7AF ||
+                it.code in 0xF900..0xFAFF
+        }
+        val firstIsCjk = isCjkLike(first)
+        val secondIsCjk = isCjkLike(second)
         // 编码在前（第一个字段不是汉字、第二个是汉字）→ 交换
         val swapped = !firstIsCjk && secondIsCjk
         val text = DictionaryCodes.sanitizeWordForLine(if (swapped) second else first)
         val rawCode = if (swapped) first else second
-        if (text.isEmpty()) return null
+        if (text.isEmpty() || text.length > DictionaryCodec.MAX_WORD_LENGTH) return null
+        if (rawCode.length > 128) return null
 
         // Board 导出的带类型列文件（词条\t编码\t词频\t类型\t启用）：
         // 屏蔽词 / 学习词 / 停用词绝不能进 Rime 词典变成候选
@@ -262,7 +275,8 @@ object RimeDictionaryBridge {
             ) {
                 return null
             }
-            if (type != null && !DictionaryCodec.parseEnabled(fields.getOrNull(4))) {
+            // 启用列明确写了停用就丢弃，哪怕类型列认不出来
+            if (!DictionaryCodec.parseEnabled(fields.getOrNull(4))) {
                 return null
             }
         }
@@ -279,6 +293,8 @@ object RimeDictionaryBridge {
         } else {
             DictionaryCodec.parseWeight(fields.getOrNull(2))
         }
+        // 负权重是学习词墓碑：绝不能被补成正权重重新变成候选
+        if (rawWeight < 0) return null
         val weight = if (rawWeight > 0) {
             // 封顶到与 board_ext 同量级：导入词只补覆盖面，
             // 自带的大词频不能压过基础常用词（见 EXTRA_QUALITY 说明）
@@ -343,10 +359,12 @@ object RimeDictionaryBridge {
         // 数据源 enabled 必须被消费：停用的词库不挂 translator，
         // 重新写 patch 后它的候选就消失（而不是只改个标志位没人看）
         val sources = sources.filter { it.enabled }
+            .distinctBy { logicalDictionaryName(it) }
         val file = File(userDir, "$DEFAULT_SCHEMA.custom.yaml")
         if (file.isFile) {
-            val existing = runCatching { file.readText() }.getOrDefault("")
-            if (!existing.contains(PATCH_MARKER)) {
+            // 读失败 ≠ 没有标记：读不出来就绝不覆盖用户文件
+            val existing = runCatching { file.readText() }.getOrNull() ?: return false
+            if (!existing.lineSequence().firstOrNull().orEmpty().contains(PATCH_MARKER)) {
                 Log.w(TAG, "已存在用户自己的 ${file.name}，不覆盖（请手动加入词典引用）")
                 return false
             }
@@ -374,7 +392,7 @@ object RimeDictionaryBridge {
             appendBoardTranslators(sources, extraQuality = extraQuality)
         }
         return try {
-            file.writeText(body)
+            writeTextAtomic(file, body)
             Log.i(TAG, "已写入 schema patch：${file.name}（${sources.size} 个额外词源）")
             true
         } catch (throwable: Throwable) {
@@ -396,10 +414,11 @@ object RimeDictionaryBridge {
     ): Boolean {
         if (!scheme.isDoublePinyin) return true
         val sources = sources.filter { it.enabled }
+            .distinctBy { logicalDictionaryName(it) }
         val file = File(userDir, "${scheme.schemaId}.custom.yaml")
         if (file.isFile) {
-            val existing = runCatching { file.readText() }.getOrDefault("")
-            if (!existing.contains(PATCH_MARKER)) {
+            val existing = runCatching { file.readText() }.getOrNull() ?: return false
+            if (!existing.lineSequence().firstOrNull().orEmpty().contains(PATCH_MARKER)) {
                 Log.w(TAG, "已存在用户自己的 ${file.name}，不覆盖")
                 return false
             }
@@ -436,7 +455,7 @@ object RimeDictionaryBridge {
             appendBoardTranslators(sources, includeTranslatorList = false, extraQuality = extraQuality)
         }
         return try {
-            file.writeText(body)
+            writeTextAtomic(file, body)
             Log.i(TAG, "已写入双拼 patch：${file.name}")
             true
         } catch (throwable: Throwable) {
@@ -577,9 +596,24 @@ object RimeDictionaryBridge {
         }
     }
 
+    /** 原子写文本：临时文件 + rename，崩溃不留半截 patch 让 Rime 部署失败 */
+    internal fun writeTextAtomic(file: File, body: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp." + System.nanoTime())
+        try {
+            tmp.writeText(body)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
     /** translator 实例名（Rime 里 `table_translator@xxx` 的 xxx） */
     private fun translatorName(source: DictionarySource): String =
-        "board_extra_" + source.hash.take(12).ifBlank { source.id.toString() }
+        "board_extra_" + source.hash.filter { it.isLetterOrDigit() }.take(12)
+            .ifBlank { source.id.toString() }.lowercase()
 
     /**
      * 额外词源的候选质量（`initial_quality`），可由调用方经
@@ -599,6 +633,9 @@ object RimeDictionaryBridge {
 
     private const val BUFFER = 64 * 1024
 
+    /** 单源部署条目上限（远高于正常大词库，防异常文件） */
+    const val MAX_STAGED_ENTRIES = 2_000_000
+
     /** 文件名安全化（保留给设置页展示用） */
     fun baseName(source: DictionarySource): String {
         val raw = source.name
@@ -607,6 +644,9 @@ object RimeDictionaryBridge {
             .removeSuffix(".dict")
             .substringBeforeLast('.')
         val safe = raw.replace(Regex("[^A-Za-z0-9_-]"), "_").trim('_')
-        return safe.ifBlank { "board_${source.remoteId}" }
+        return safe.ifBlank {
+            "board_" + source.remoteId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                .ifBlank { source.id.toString() }
+        }
     }
 }

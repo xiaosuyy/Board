@@ -64,6 +64,10 @@ class BaiduVoiceTranslateEngine(
     @Volatile
     private var recording = false
 
+    /** 在飞的上传请求：取消 / 重开时真中断，不让已取消的音频继续上云 */
+    @Volatile
+    private var uploadCall: okhttp3.Call? = null
+
     private var startedAt = 0L
 
     private fun isCurrent(gen: Long): Boolean = gen == generation
@@ -78,6 +82,8 @@ class BaiduVoiceTranslateEngine(
             return
         }
         teardown()
+        runCatching { uploadCall?.cancel() }
+        uploadCall = null
         // 说哪种语言 → 译到另一种（中文模式：zh→en；英文模式：en→zh）
         val fromCode = if (language == VoiceLanguage.CHINESE) "zh" else "en"
         val toCode = if (language == VoiceLanguage.CHINESE) "en" else "zh"
@@ -101,9 +107,12 @@ class BaiduVoiceTranslateEngine(
 
     /** 结束录音 → 上传整段音频 → 得到译文 */
     override fun stop() {
-        if (!recording) return
-        val gen = generation
-        recording = false
+        // 原子认领收尾：双击 / 60 秒到点与手动停止并发时只上传一次
+        val gen = synchronized(lock) {
+            if (!recording) return
+            recording = false
+            generation
+        }
         stopRecording()
         val pcm = sessionPcm
         val audio = if (pcm == null) {
@@ -132,6 +141,8 @@ class BaiduVoiceTranslateEngine(
         // 先作废代次：上传线程迟到的结果不复活，也不串进新会话
         synchronized(lock) { generation++ }
         recording = false
+        runCatching { uploadCall?.cancel() }
+        uploadCall = null
         stopRecording()
         sessionPcm?.let { pcm -> synchronized(pcm) { pcm.reset() } }
         sessionPcm = null
@@ -184,17 +195,29 @@ class BaiduVoiceTranslateEngine(
             val buffer = ByteArray(CHUNK_BYTES)
             while (recording && isCurrent(gen)) {
                 val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
-                if (read <= 0) break
+                if (read <= 0) {
+                    // 用户停止会先把 recording 置 false；仍为 true 说明麦克风故障，
+                    // 必须上报并释放，不能让会话假活着占麦
+                    if (recording && isCurrent(gen)) {
+                        synchronized(lock) { if (isCurrent(gen)) recording = false }
+                        stopRecording()
+                        emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+                    }
+                    break
+                }
                 synchronized(pcm) {
                     if (pcm.size() + read > maxBytes) {
-                        // 官方限制：完整录音 ≤60 秒，到点自动收尾
+                        // 官方限制：完整录音 ≤60 秒，到点自动收尾上传
+                        // （只置 recording=false 而不走 stop 会让麦克风常开、UI 卡死）
                         pcm.write(buffer, 0, max(0, maxBytes - pcm.size()))
-                        if (isCurrent(gen)) recording = false
                     } else {
                         pcm.write(buffer, 0, read)
                     }
                 }
-                if (pcm.size() >= maxBytes) break
+                if (pcm.size() >= maxBytes) {
+                    if (isCurrent(gen)) Thread({ stop() }, "board-voice-autostop").start()
+                    break
+                }
             }
         }, "board-voice-record")
         synchronized(lock) { recordingThread = thread }
@@ -232,10 +255,12 @@ class BaiduVoiceTranslateEngine(
         toCode: String,
     ) {
         val started = System.currentTimeMillis()
+        var myCall: okhttp3.Call? = null
         val outcome: VoiceRecognitionEvent = try {
             val voice = Base64.encodeToString(audio, Base64.NO_WRAP)
+            audio.fill(0) // 原始 PCM 编码完立即清零，不留在堆里等 GC
             val timestamp = (System.currentTimeMillis() / 1000).toString()
-            val sign = sign(credentials.appId, timestamp, voice, credentials.secret)
+            val sign = sign(credentials.appId.trim(), timestamp, voice, credentials.secret.trim())
             val body = JSONObject()
                 .put("from", fromCode)
                 .put("to", toCode)
@@ -245,13 +270,18 @@ class BaiduVoiceTranslateEngine(
             val request = Request.Builder()
                 .url(ENDPOINT)
                 .header("Content-Type", "application/json")
-                .header("X-Appid", credentials.appId)
+                .header("X-Appid", credentials.appId.trim())
                 .header("X-Timestamp", timestamp)
                 .header("X-Sign", sign)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+            val call = client.newCall(request)
+            myCall = call
+            uploadCall = call
+            call.execute().use { response ->
+                // 响应有界读：target_tts 等字段可能很大，无界 string() 能撑爆内存
+                val raw = com.board.ime.translation.readBodyBounded(response.body, MAX_RESPONSE_BYTES)
+                    ?: return@use VoiceRecognitionEvent.Failed(VoiceFailure.Service(null))
                 if (!response.isSuccessful) {
                     Log.w(TAG, "voice error http=${response.code}")
                     VoiceRecognitionEvent.Failed(VoiceFailure.Service("HTTP ${response.code}"))
@@ -292,6 +322,7 @@ class BaiduVoiceTranslateEngine(
             Log.w(TAG, "voice error kind=${t.javaClass.simpleName}")
             VoiceRecognitionEvent.Failed(VoiceFailure.Service(null))
         } finally {
+            if (uploadCall === myCall) uploadCall = null
             Log.i(TAG, "voice upload done elapsedMs=${System.currentTimeMillis() - started}")
         }
         // 取消 / 重开后迟到的上传结果直接丢弃
@@ -325,6 +356,9 @@ class BaiduVoiceTranslateEngine(
         const val CHUNK_BYTES = 3200
         const val AUDIO_JOIN_MS = 500L
 
+        /** 上传响应上限（译文 + TTS base64，4 MiB 足够） */
+        const val MAX_RESPONSE_BYTES = 4L * 1024 * 1024
+
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
@@ -332,6 +366,8 @@ class BaiduVoiceTranslateEngine(
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS)
+            // 凭据与音频不跟随 https→http 降级重定向
+            .followSslRedirects(false)
             .build()
     }
 }

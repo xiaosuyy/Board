@@ -42,6 +42,9 @@ class LearnedWordDecay internal constructor(private val prefs: SharedPreferences
     private val lastUsedCache = HashMap<String, Long>()
     private val tombstoneCache = HashMap<String, Long>()
 
+    /** 上次解析过的 prefs 原文：没变就不重复解析整表 JSON（record 在上屏路径上） */
+    private var lastLoadedRaw = HashMap<String, String?>()
+
     private fun syncFromPrefsLocked() {
         loadMap(KEY_LAST_USED).forEach { (word, at) ->
             if (at > (lastUsedCache[word] ?: 0L)) lastUsedCache[word] = at
@@ -124,11 +127,17 @@ class LearnedWordDecay internal constructor(private val prefs: SharedPreferences
     }
 
     private fun loadMap(key: String): MutableMap<String, Long> {
-        val raw = prefs.getString(key, null) ?: return HashMap()
+        val raw = prefs.getString(key, null)
+        if (raw == lastLoadedRaw[key]) return HashMap()
+        lastLoadedRaw[key] = raw
+        if (raw == null) return HashMap()
         return runCatching {
             val json = JSONObject(raw)
             val map = HashMap<String, Long>(json.length())
-            json.keys().forEach { name -> map[name] = json.optLong(name, 0L) }
+            json.keys().forEach { name ->
+                val at = json.optLong(name, 0L)
+                if (at > 0L && name.length <= MAX_WORD_LENGTH) map[name] = at
+            }
             map
         }.getOrElse { HashMap() }
     }
@@ -150,9 +159,13 @@ class LearnedWordDecay internal constructor(private val prefs: SharedPreferences
         // 落盘前再与 prefs 合并一次，另一个实例刚写的内容不被整表覆盖
         syncFromPrefsLocked()
         lastFlushAt = now
+        val lastUsedRaw = JSONObject(lastUsed).toString()
+        val tombstonesRaw = JSONObject(tombstones).toString()
+        lastLoadedRaw[KEY_LAST_USED] = lastUsedRaw
+        lastLoadedRaw[KEY_TOMBSTONES] = tombstonesRaw
         prefs.edit()
-            .putString(KEY_LAST_USED, JSONObject(lastUsed).toString())
-            .putString(KEY_TOMBSTONES, JSONObject(tombstones).toString())
+            .putString(KEY_LAST_USED, lastUsedRaw)
+            .putString(KEY_TOMBSTONES, tombstonesRaw)
             .apply()
     }
 

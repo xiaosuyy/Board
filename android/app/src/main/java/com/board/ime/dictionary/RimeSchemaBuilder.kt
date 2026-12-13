@@ -142,7 +142,7 @@ object RimeSchemaBuilder {
             val file = File(userDir, name)
             if (!file.isFile) return@forEach
             val text = runCatching { file.readText() }.getOrNull() ?: return@forEach
-            if (!text.contains(MARKER)) return@forEach
+            if (!text.lineSequence().firstOrNull().orEmpty().contains(MARKER)) return@forEach
             val patched = text
                 .replace(
                     "\"translator/enable_correction\": true",
@@ -150,7 +150,7 @@ object RimeSchemaBuilder {
                 )
                 .replace("    enable_correction: true", "    enable_correction: false")
             if (patched != text) {
-                ok = runCatching { file.writeText(patched) }
+                ok = runCatching { RimeDictionaryBridge.writeTextAtomic(file, patched) }
                     .onFailure { Log.e(TAG, "改写 $name 纠错开关失败：${it.message}", it) }
                     .isSuccess && ok
             }
@@ -161,15 +161,16 @@ object RimeSchemaBuilder {
     private fun writeShadow(userDir: File, name: String, text: String): Boolean {
         val target = File(userDir, name)
         if (target.isFile) {
-            val existing = runCatching { target.readText() }.getOrNull().orEmpty()
-            if (!existing.contains(MARKER)) {
+            // 读失败 ≠ 没有标记：读不出来就绝不覆盖用户文件
+            val existing = runCatching { target.readText() }.getOrNull() ?: return false
+            if (!existing.lineSequence().firstOrNull().orEmpty().contains(MARKER)) {
                 Log.w(TAG, "$name 是用户自己的文件，不覆盖")
                 return false
             }
         }
         return try {
             val body = if (text.startsWith(MARKER)) text else "$MARKER\n$text"
-            target.writeText(body)
+            RimeDictionaryBridge.writeTextAtomic(target, body)
             Log.i(TAG, "已写入影子方案：$name")
             true
         } catch (throwable: Throwable) {
@@ -345,13 +346,15 @@ object RimeSchemaBuilder {
     ): Boolean {
         val phraseFile = File(userDir, "${RimeRuntime.CUSTOM_PHRASE_DICT}.txt")
         val sidecar = File(userDir, DOUBLE_CUSTOM_SIDECAR)
+        // 读失败必须中止：把 sidecar 读成空会让旧别名变永久条目，
+        // 把 custom_phrase 读成空再写回会清空用户自定义词
         val previous = if (sidecar.isFile) {
-            runCatching { sidecar.readLines() }.getOrDefault(emptyList()).toSet()
+            runCatching { sidecar.readLines() }.getOrNull()?.toSet() ?: return false
         } else {
             emptySet()
         }
         val current = if (phraseFile.isFile) {
-            runCatching { phraseFile.readLines() }.getOrDefault(emptyList())
+            runCatching { phraseFile.readLines() }.getOrNull() ?: return false
         } else {
             emptyList()
         }
@@ -361,7 +364,10 @@ object RimeSchemaBuilder {
             // 切回全拼：只清理旧追加行
             if (base != current.filter { it.isNotBlank() }) {
                 runCatching {
-                    phraseFile.writeText(base.joinToString("\n", postfix = "\n"))
+                    RimeDictionaryBridge.writeTextAtomic(
+                        phraseFile,
+                        base.joinToString("\n", postfix = "\n"),
+                    )
                 }.onFailure { Log.e(TAG, "清理双拼自定义编码失败：${it.message}", it) }
             }
             runCatching { sidecar.delete() }
@@ -395,11 +401,15 @@ object RimeSchemaBuilder {
         }
 
         return try {
-            phraseFile.writeText(
-                (base + additions).joinToString("\n", postfix = "\n"),
-            )
-            sidecar.writeText(
+            // 先写 sidecar 再写正文：崩溃在中间时下次同步能按清单清理/重算，
+            // 反过来别名行进了正文却不在清单里，会变永久条目
+            RimeDictionaryBridge.writeTextAtomic(
+                sidecar,
                 if (additions.isEmpty()) "" else additions.joinToString("\n", postfix = "\n"),
+            )
+            RimeDictionaryBridge.writeTextAtomic(
+                phraseFile,
+                (base + additions).joinToString("\n", postfix = "\n"),
             )
             Log.i(
                 TAG,
@@ -468,8 +478,21 @@ object RimeSchemaBuilder {
                 append("    - schema: ").append(options.shuangpin.schemaId).append('\n')
             }
         }
+        val file = File(userDir, "default.custom.yaml")
+        if (file.isFile) {
+            val existing = runCatching { file.readText() }.getOrNull() ?: return false
+            val firstLine = existing.lineSequence().firstOrNull().orEmpty()
+            // 随包资产的 default.custom.yaml 也是 Board 自己的文件，允许接管；
+            // 真正用户手写的文件才不覆盖
+            if (!firstLine.contains(MARKER) &&
+                !firstLine.startsWith("# default.custom.yaml")
+            ) {
+                Log.w(TAG, "default.custom.yaml 是用户自己的文件，不覆盖")
+                return false
+            }
+        }
         return try {
-            File(userDir, "default.custom.yaml").writeText(body)
+            RimeDictionaryBridge.writeTextAtomic(file, body)
             true
         } catch (throwable: Throwable) {
             Log.e(TAG, "写 default.custom.yaml 失败：${throwable.message}", throwable)

@@ -122,7 +122,10 @@ class BasicEngine(
     }
 
     override fun pickCandidate(index: Int): EngineResult {
-        if (currentMode == InputMode.CHINESE) return EngineResult.Ignored
+        // 中文 / 日语候选不归本引擎，误调不能拿英文候选顶替上屏
+        if (currentMode == InputMode.CHINESE || currentMode == InputMode.JAPANESE) {
+            return EngineResult.Ignored
+        }
         val candidate = candidates().getOrNull(index) ?: return EngineResult.Ignored
         if (!candidate.enabled) return EngineResult.Ignored
         reset()

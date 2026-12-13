@@ -287,7 +287,7 @@ interface ClipboardDao {
          * 否则超长文本会「搜不到」。
          */
         const val MATCH_COLUMNS =
-            "content LIKE '%' || :query || '%' OR searchText LIKE '%' || :query || '%'"
+            "content LIKE '%' || :query || '%' ESCAPE '\' OR searchText LIKE '%' || :query || '%' ESCAPE '\'"
     }
 }
 

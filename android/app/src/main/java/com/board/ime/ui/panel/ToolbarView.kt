@@ -69,8 +69,9 @@ class ToolbarView @JvmOverloads constructor(
     private val painter = PanelIconPainter(resources)
     private var pressed: Action? = null
 
-    /** 用户头像：设置过就替换最左侧「更多」的图标 */
+    /** 用户头像：开关打开且设置过才替换最左侧「更多」的图标（默认关） */
     private var avatar: Bitmap? = null
+    private var avatarAsMoreIcon = false
     private val avatarPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val avatarRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -81,9 +82,18 @@ class ToolbarView @JvmOverloads constructor(
 
     private val preferences by lazy { BoardPreferences(context.applicationContext) }
 
-    /** 头像换了（设置里选图 / 同步拉取）就重新读文件；未变化时命中 AvatarStore 的缓存 */
+    /**
+     * 头像换了（设置里选图 / 同步拉取）就重新读文件；未变化时命中 AvatarStore 的缓存。
+     * 「登录头像作为更多图标」开关改动同样即时重绘（设置页预览与真键盘共用本视图）。
+     */
     private val avatarListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == AvatarStore.KEY_AVATAR_UPDATED_AT) refreshAvatar()
+        when (key) {
+            AvatarStore.KEY_AVATAR_UPDATED_AT -> refreshAvatar()
+            preferences.avatarAsMoreIconKey -> {
+                avatarAsMoreIcon = preferences.avatarAsMoreIcon
+                invalidate()
+            }
+        }
     }
 
     /** 简洁模式：待机时只显示最右「收起键盘」，隐藏更多 / 切换键盘 / 工具 */
@@ -136,6 +146,7 @@ class ToolbarView @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.kittyMoreIcon = theme.useKittyMoreIcon
         painter.darkMode = theme.isDark
         setBackgroundColor(Color.TRANSPARENT)
         requestLayout()
@@ -268,9 +279,9 @@ class ToolbarView @JvmOverloads constructor(
                 Action.COLLAPSE_KEYBOARD -> PanelIcon.KEYBOARD_HIDE
                 Action.OPEN_MORE -> PanelIcon.MORE
             }
-            // 粉白胶囊皮肤：「更多」固定显示形象图（PanelIconPainter 内处理），不被头像替代；
-            // 其它主题恢复原逻辑：有头像画头像，无头像画原更多图标
-            if (action == Action.OPEN_MORE && theme.toolbarCapsuleBackground == null && avatar != null) {
+            // 「登录头像作为更多图标」开关（默认关）优先：开且有头像时头像替代
+            // （含粉白胶囊的形象图）；关则粉白显示形象图、其它主题默认 B 图标
+            if (action == Action.OPEN_MORE && avatarAsMoreIcon && avatar != null) {
                 drawAvatar(canvas, rect)
             } else {
                 // 窄屏热区收窄时形象图同步收小，不压到相邻工具/胶囊缘
@@ -432,9 +443,10 @@ class ToolbarView @JvmOverloads constructor(
                         invalidate()
                     }
                 }
-                val action = findAction(event.x, event.y)
-                if (action != pressed) {
-                    pressed = action
+                // 只取消不获取：从工具/空白处滑到结构按钮上松手不触发
+                // （与 ToolItemView/PanelIconSlot 的按下语义一致）
+                if (pressed != null && findAction(event.x, event.y) != pressed) {
+                    pressed = null
                     invalidate()
                 }
             }
@@ -486,8 +498,12 @@ class ToolbarView @JvmOverloads constructor(
         shiftOffsets = FloatArray(toolBounds.size)
         parent?.requestDisallowInterceptTouchEvent(true)
         pressedTool = -1
-        dragX = downX
-        dragY = downY
+        // 用手指当前位置起拖（长按前在 slop 内移动过时不跳回按下点）
+        // dragX/dragY 已由 ACTION_MOVE 持续更新
+        if (dragX == 0f && dragY == 0f) {
+            dragX = downX
+            dragY = downY
+        }
         performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
         invalidate()
     }
@@ -509,6 +525,14 @@ class ToolbarView @JvmOverloads constructor(
 
     private fun cancelDrag(animateReturn: Boolean = true) {
         handler.removeCallbacks(longPress)
+        if (!animateReturn) {
+            // setTools/setMinimal/detach 打断：连同已在跑的滑回动画一起清，
+            // 否则旧 returningTool/shiftOffsets 会画到新布局上
+            shiftAnimator?.cancel()
+            shiftAnimator = null
+            returningTool = null
+            shiftOffsets = FloatArray(0)
+        }
         if (dragIndex >= 0) {
             // 取消/落位后：让位偏移动画回零（落位时数据已重建，偏移回零即新位置）
             val from = shiftOffsets.copyOf()
@@ -616,12 +640,13 @@ class ToolbarView @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         preferences.registerListener(avatarListener)
+        avatarAsMoreIcon = preferences.avatarAsMoreIcon
         refreshAvatar()
     }
 
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(avatarListener)
-        cancelDrag()
+        cancelDrag(animateReturn = false)
         super.onDetachedFromWindow()
     }
 
@@ -630,7 +655,7 @@ class ToolbarView @JvmOverloads constructor(
         if (visibility != VISIBLE) {
             pressed = null
             pressedTool = -1
-            cancelDrag()
+            cancelDrag(animateReturn = false)
             invalidate()
         }
     }

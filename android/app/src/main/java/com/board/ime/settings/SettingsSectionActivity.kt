@@ -450,6 +450,9 @@ class SettingsSectionActivity : AppCompatActivity() {
         // 另一组字段后脱离页面的）不能在下次收割时把草稿复活回来
         captureDrafts()
         draftFields.clear()
+        // 配色横条位置同样跨 render 保留（回页面/改其它项不跳回开头）；
+        // paletteStripView 为空时保留已有值（重建实例靠 Bundle 恢复）
+        paletteStripView?.let { paletteStripScrollX = it.scrollX }
         val restoreScroll = currentScroll?.scrollY ?: pendingScrollY ?: 0
         pendingScrollY = null
         // 本实例截的快照若已过期还没被播放（误判重建 / 重建没发生），
@@ -878,6 +881,28 @@ class SettingsSectionActivity : AppCompatActivity() {
         val palettes = SettingsUi.card(this)
         palettes.addView(SettingsUi.heading(this, "配色主题"))
         palettes.addView(paletteStrip(resolvedTheme.isDark))
+        val hasAvatar = com.board.ime.profile.AvatarStore.hasAvatar(this)
+        palettes.addView(
+            SettingsUi.switchRow(
+                this,
+                "登录头像作为更多图标",
+                preferences.avatarAsMoreIcon,
+                subtitle = if (preferences.minimalMode) {
+                    // 简洁模式工具栏不显示「更多」，头像暂时看不到
+                    "简洁模式已开启：工具栏不显示「更多」，退出简洁模式后头像才显示"
+                } else if (hasAvatar) {
+                    "开启后工具栏「更多」显示登录头像；关闭则显示主题图标"
+                } else {
+                    // 没头像时开开关画面毫无变化，必须如实说明先去设置
+                    "尚未设置头像：开启后仍显示主题图标，先到「账号与同步」设置头像"
+                },
+            ) { enabled ->
+                preferences.avatarAsMoreIcon = enabled
+                // 工具栏（含下方预览）监听偏好改动即时重绘；预览切回
+                // 工具栏展示，否则停在候选栏时开关看起来没生效
+                appearancePreview?.showCandidates(false)
+            },
+        )
         content.addView(SettingsUi.cardView(this, palettes))
 
         // ---- 候选词：字号 + 英文释义（调哪项，预览就切到候选栏展示哪项） ----
@@ -903,6 +928,23 @@ class SettingsSectionActivity : AppCompatActivity() {
                 preferences.candidateEnglishGlossEnabled = enabled
                 appearancePreview?.showCandidates(true)
                 appearancePreview?.setSampleEnglishGloss(enabled)
+            },
+        )
+        candidates.addView(
+            SettingsUi.switchRow(
+                this,
+                "首个候选/联想词高亮",
+                preferences.firstCandidateHighlightEnabled,
+                subtitle = if (preferences.minimalMode) {
+                    // 简洁模式下候选恒无选中色，此开关暂时看不到效果
+                    "简洁模式已开启：候选栏恒无高亮（展开网格仍按此开关），退出后候选栏恢复"
+                } else {
+                    "开启时首个候选带遮罩底与特殊字体颜色；关闭则整个候选/联想列统一普通色"
+                },
+            ) { enabled ->
+                preferences.firstCandidateHighlightEnabled = enabled
+                // 预览候选栏监听偏好改动即时重绘，切到候选展示方便对照
+                appearancePreview?.showCandidates(true)
             },
         )
         content.addView(SettingsUi.cardView(this, candidates))
@@ -1015,15 +1057,21 @@ class SettingsSectionActivity : AppCompatActivity() {
                     panel = standard.panelBackground,
                     accent = standard.accent,
                     text = standard.keyText,
+                    functionText = standard.functionKeyText,
                 )
             } else {
                 PalettePreview(
                     background = colors.keyboardBackground,
                     key = colors.keyBackground,
                     functionKey = colors.bottomKeyBackground ?: colors.functionKeyBackground,
-                    panel = colors.panelBackground,
+                    // 胶囊皮肤顶部是胶囊面（白/梅紫/蓝灰），不是键盘底色；
+                    // 预览条画底色会与真键盘对不上
+                    panel = colors.toolbarCapsuleBackground ?: colors.panelBackground,
                     accent = colors.accent,
                     text = colors.keyText,
+                    // 功能键示意用底行色时字色必须跟底行走：深色粉白底行
+                    // 是浅粉，用暖白字母字色画上去完全看不见
+                    functionText = colors.bottomKeyText ?: colors.functionKeyText,
                     keyRadiusDp = colors.keyCornerRadiusDp,
                 )
             }
@@ -1097,7 +1145,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                     text = "Aa"
                     gravity = Gravity.CENTER
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f)
-                    setTextColor(preview.text)
+                    setTextColor(if (index == 0) preview.text else preview.functionText)
                     background = android.graphics.drawable.GradientDrawable().apply {
                         cornerRadius = dp(preview.keyRadiusDp?.coerceAtMost(15f) ?: 7f).toFloat()
                         setColor(if (index == 0) preview.key else preview.functionKey)
@@ -1169,6 +1217,8 @@ class SettingsSectionActivity : AppCompatActivity() {
         val panel: Int,
         val accent: Int,
         val text: Int,
+        /** 功能键/底行示意键的字色（与 [text] 可能不同，如深色粉白浅粉底行） */
+        val functionText: Int,
         /** 皮肤自带键帽圆角（dp）；null = 卡片默认小圆角 */
         val keyRadiusDp: Float? = null,
     )
@@ -1254,11 +1304,15 @@ class SettingsSectionActivity : AppCompatActivity() {
         // （AppearanceRadius.KEY）仍会覆盖这里，所以显示先取当前真正生效的值，
         // 一拖就清掉全局覆盖、改走本作用域的值，预览与真键盘随即一致。
         var legacyRadiusCleared = false
+        // 显示值必须与真键盘一致：无全局/作用域覆盖时，胶囊皮肤实际是
+        // 皮肤自带 20dp，旧显示写死默认 10dp，一拖就从 20 跳到 10 附近
+        val paletteRadius = settingsRepository.palette
+            .colors(appearanceTheme().isDark)?.keyCornerRadiusDp
         val effectiveRadius = settingsRepository.appearance().radii[AppearanceRadius.KEY]
             ?: if (geometry.hasCustomRadius) {
                 geometry.keyCornerRadiusDp
             } else {
-                KeyboardGeometry.DEFAULT_RADIUS_DP
+                paletteRadius ?: KeyboardGeometry.DEFAULT_RADIUS_DP
             }
         card.addView(
             SettingsUi.sliderRow(
@@ -1388,8 +1442,15 @@ class SettingsSectionActivity : AppCompatActivity() {
             setPadding(dp(10f), 0, 0, 0)
             isClickable = true
         }
+        // 明度滑杆引用：预设/手输 hex 改了明度时滑杆要跟上，
+        // 否则下一次碰滑杆明度会跳回旧位置
+        var brightnessSeek: android.widget.SeekBar? = null
         fun syncFromWheel(picked: Int) {
             openColorValue = picked
+            brightnessSeek?.let { seek ->
+                val target = (wheel.brightness * 100f).roundToInt().coerceIn(0, seek.max)
+                if (seek.progress != target) seek.progress = target
+            }
             preview.background = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL
                 setColor(picked)
@@ -1409,16 +1470,17 @@ class SettingsSectionActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20f), dp(8f), dp(20f), 0)
             addView(wheel)
-            addView(
-                SettingsUi.sliderRow(
-                    this@SettingsSectionActivity,
-                    "明度",
-                    FloatArray(3).also { hsv ->
-                        android.graphics.Color.colorToHSV(initial, hsv)
-                    }[2] * 100f,
-                    0f, 100f, "%",
-                ) { percent -> wheel.brightness = percent / 100f },
-            )
+            val brightnessRow = SettingsUi.sliderRow(
+                this@SettingsSectionActivity,
+                "明度",
+                FloatArray(3).also { hsv ->
+                    android.graphics.Color.colorToHSV(initial, hsv)
+                }[2] * 100f,
+                0f, 100f, "%",
+            ) { percent -> wheel.brightness = percent / 100f }
+            // sliderRow 结构：header + SeekBar
+            brightnessSeek = brightnessRow.getChildAt(1) as? android.widget.SeekBar
+            addView(brightnessRow)
             // 预设色卡：一排圆点，点一下轮盘跳过去
             val presets = LinearLayout(this@SettingsSectionActivity).apply {
                 orientation = LinearLayout.HORIZONTAL

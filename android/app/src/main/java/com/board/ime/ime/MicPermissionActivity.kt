@@ -40,9 +40,16 @@ class MicPermissionActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        val granted = grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        if (!granted) openAppDetails()
+        if (requestCode != REQUEST_CODE) {
+            finish()
+            return
+        }
+        // grantResults 为空 = 申请被系统中断，不是用户拒绝：不要误跳应用详情页
+        if (grantResults.isEmpty()) {
+            finish()
+            return
+        }
+        if (grantResults[0] != PackageManager.PERMISSION_GRANTED) openAppDetails()
         finish()
     }
 

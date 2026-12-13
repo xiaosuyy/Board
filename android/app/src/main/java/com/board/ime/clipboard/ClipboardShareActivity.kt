@@ -74,11 +74,11 @@ class ClipboardShareActivity : AppCompatActivity() {
         val imageUri = sharedImageUri(intent)
         if (imageUri != null) {
             val engine = com.board.ime.sync.SyncEngineHolder.get(this@ClipboardShareActivity)
-            if (!engine.loadConfig().autoSync) {
-                Log.i(TAG, "autoSync=OFF（暂停），忽略分享的图片")
-                return ClipboardCaptureResult.SKIPPED_EMPTY
-            }
-            val result = repository.captureImageFromUri(contentResolver, imageUri, enqueuePush = true)
+            // autoSync=OFF 只关上传、不该丢用户主动分享的图片（与文本路径一致：本地保存）
+            val autoSync = runCatching { engine.loadConfig().autoSync }.getOrDefault(false)
+            val result = repository.captureImageFromUri(
+                contentResolver, imageUri, enqueuePush = autoSync,
+            )
             if (result != null) {
                 // 只记状态，绝不记图片内容
                 Log.i(TAG, "分享导入（图片） result=$result")

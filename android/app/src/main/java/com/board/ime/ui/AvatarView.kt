@@ -29,7 +29,9 @@ class AvatarView @JvmOverloads constructor(
 
     private var avatar: Bitmap? = null
 
-    private val defaultAvatar = ResourcesCompat.getDrawable(resources, R.drawable.ic_board_default_avatar, null)
+    // mutate：drawable 可能共享 constant state，setBounds 不能串到别的头像视图
+    private val defaultAvatar =
+        ResourcesCompat.getDrawable(resources, R.drawable.ic_board_default_avatar, null)?.mutate()
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
@@ -42,7 +44,7 @@ class AvatarView @JvmOverloads constructor(
     private val shaderMatrix = Matrix()
 
     fun setAvatar(bitmap: Bitmap?) {
-        if (avatar === bitmap) return
+        if (avatar === bitmap && bitmap?.isRecycled != true) return
         avatar = bitmap
         invalidate()
     }
