@@ -154,7 +154,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         screenHeightPx: Int = resources.displayMetrics.heightPixels,
         minimal: Boolean = false,
     ) {
-        val radius = theme.radiusLarge
+        val radius = theme.trayRadiusPx
         if (floating) {
             // 悬浮键盘：四角都圆（与 BoardInputMethodService.floatingCard 一致）
             content.background = KeyboardTrayDrawable(
@@ -221,7 +221,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         candidateBar.render(sampleCandidates(), InputMode.CHINESE, "ni hao", null)
 
         keyboard.applyTheme(theme)
-        keyboard.applyMetrics(metricsFor(geometry, appearance, floating, keyboardLift, screenWidthPx, screenHeightPx))
+        keyboard.applyMetrics(metricsFor(geometry, appearance, floating, keyboardLift, screenWidthPx, screenHeightPx, theme))
 
         themed = true
         applyPanelState()
@@ -278,6 +278,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         keyboardLift: Boolean,
         screenWidthPx: Int,
         screenHeightPx: Int,
+        theme: KeyboardTheme? = null,
     ): KeyboardLayoutMetrics {
         val density = resources.displayMetrics.density
         val resolved = KeyboardLayoutCalculator.metrics(
@@ -289,7 +290,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         )
         val keyRadiusPx = appearance.radii[AppearanceRadius.KEY]?.let { radiusDp ->
             radiusDp.coerceIn(AppearanceRadius.KEY.minDp, AppearanceRadius.KEY.maxDp) * density
-        }
+        } ?: theme?.paletteKeyCornerRadiusPx?.takeIf { !geometry.hasCustomRadius }
         return if (keyRadiusPx != null) resolved.copy(cornerRadiusPx = keyRadiusPx) else resolved
     }
 

@@ -1020,10 +1020,11 @@ class SettingsSectionActivity : AppCompatActivity() {
                 PalettePreview(
                     background = colors.keyboardBackground,
                     key = colors.keyBackground,
-                    functionKey = colors.functionKeyBackground,
+                    functionKey = colors.bottomKeyBackground ?: colors.functionKeyBackground,
                     panel = colors.panelBackground,
                     accent = colors.accent,
                     text = colors.keyText,
+                    keyRadiusDp = colors.keyCornerRadiusDp,
                 )
             }
             row.addView(paletteCard(palette, preview, palette == selected))
@@ -1098,7 +1099,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f)
                     setTextColor(preview.text)
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = dp(7f).toFloat()
+                        cornerRadius = dp(preview.keyRadiusDp?.coerceAtMost(15f) ?: 7f).toFloat()
                         setColor(if (index == 0) preview.key else preview.functionKey)
                     }
                     layoutParams = LinearLayout.LayoutParams(
@@ -1168,6 +1169,8 @@ class SettingsSectionActivity : AppCompatActivity() {
         val panel: Int,
         val accent: Int,
         val text: Int,
+        /** 皮肤自带键帽圆角（dp）；null = 卡片默认小圆角 */
+        val keyRadiusDp: Float? = null,
     )
 
     /**

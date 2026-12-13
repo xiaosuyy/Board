@@ -2,7 +2,10 @@ package com.board.ime.ui.panel
 
 import android.graphics.Color
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.SpannableString
@@ -24,6 +27,7 @@ import com.board.ime.engine.InputMode
 import com.board.ime.engine.rime.ShuangpinScheme
 import com.board.ime.settings.BoardPreferences
 import com.board.ime.settings.KeyboardKind
+import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
 import kotlin.math.ceil
 
@@ -115,6 +119,9 @@ class CandidateGridPanel @JvmOverloads constructor(
 
     /** 量候选文本宽度决定跨列数（只在重渲染时用，不在绘制路径） */
     private val measurePaint = Paint()
+    private val capsuleRect = RectF()
+    private val capsuleFaceRect = RectF()
+    private val capsulePath = Path()
 
     init {
         orientation = VERTICAL
@@ -151,9 +158,77 @@ class CandidateGridPanel @JvmOverloads constructor(
         applyTheme(theme)
     }
 
+    /**
+     * 粉白胶囊：展开面板整块放进白色立体胶囊面（厚度边 + 投影 + 高光），
+     * 内容裁剪到表面圆角内，滚动时不溢出胶囊。其它主题原样。
+     */
+    override fun dispatchDraw(canvas: Canvas) {
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor == null || width <= 0 || height <= 0) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        val density = resources.displayMetrics.density
+        capsuleRect.set(
+            8f * density, 6f * density,
+            width - 8f * density, height - 8f * density,
+        )
+        val radius = 24f * density
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, radius, capsuleColor, theme.isDark, density,
+            depthDp = 3f, faceOut = capsuleFaceRect,
+        )
+        capsulePath.reset()
+        capsulePath.addRoundRect(
+            capsuleFaceRect,
+            minOf(radius, capsuleFaceRect.height() / 2f),
+            minOf(radius, capsuleFaceRect.height() / 2f),
+            Path.Direction.CW,
+        )
+        val save = canvas.save()
+        canvas.clipPath(capsulePath)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+    }
+
+    private fun capsuleTypeface(bold: Boolean = false): Typeface {
+        // 高频逐格调用：只取缓存不登记回调（登记在 applyTheme 按 owner 去重做一次）
+        val base = if (theme.useHandwrittenFont) {
+            CapsuleFont.cachedOrNull() ?: Typeface.DEFAULT
+        } else {
+            Typeface.DEFAULT
+        }
+        return if (bold && base != Typeface.DEFAULT) Typeface.create(base, Typeface.BOLD)
+        else if (bold) Typeface.DEFAULT_BOLD else base
+    }
+
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
+        // 触发后台预加载，就绪后若可见则重绘（owner 去重，多次 applyTheme 只留一个回调）
+        if (theme.useHandwrittenFont) {
+            CapsuleFont.get(context, owner = this) {
+                if (this.theme.useHandwrittenFont && visibility == VISIBLE) {
+                    lastKey = null
+                    renderInternal(lastCandidates, lastComposing, lastSegmentChips, lastMode)
+                }
+            }
+        }
         setBackgroundColor(Color.TRANSPARENT)
+        // 粉白胶囊时内容内缩进胶囊面内（胶囊左右内缩 8dp），避免格子贴边被裁
+        if (theme.toolbarCapsuleBackground != null) {
+            header.setPadding(dp(18), dp(14), dp(18), dp(2))
+            grid.setPadding(dp(14), dp(6), dp(14), dp(14))
+        } else {
+            header.setPadding(dp(10), dp(8), dp(10), dp(2))
+            grid.setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        backButton.setImageResource(
+            if (theme.toolbarCapsuleBackground != null) {
+                com.board.ime.R.drawable.ic_board_capsule_back
+            } else {
+                com.board.ime.R.drawable.ic_board_back
+            },
+        )
         backButton.setColorFilter(theme.candidateText)
         backButton.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -167,9 +242,25 @@ class CandidateGridPanel @JvmOverloads constructor(
     }
 
     override fun setVisibility(visibility: Int) {
+        val wasVisible = this.visibility == VISIBLE
         super.setVisibility(visibility)
         if (renderGate.onVisibilityChanged(visibility == VISIBLE)) {
             renderInternal(lastCandidates, lastComposing, lastSegmentChips, lastMode)
+        }
+        // 展开衔接：网格占键盘位置出现时轻微上浮淡入，不硬切（高度不变）
+        if (visibility == VISIBLE && !wasVisible &&
+            android.animation.ValueAnimator.areAnimatorsEnabled()
+        ) {
+            animate().cancel()
+            alpha = 0f
+            translationY = 8f * resources.displayMetrics.density
+            animate().alpha(1f).translationY(0f).setDuration(180L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        } else if (visibility != VISIBLE) {
+            animate().cancel()
+            alpha = 1f
+            translationY = 0f
         }
     }
 
@@ -268,8 +359,11 @@ class CandidateGridPanel @JvmOverloads constructor(
     /** 候选需要的列数：按主文本 / 释义中较宽者量宽（与候选栏格宽规则一致） */
     private fun spanFor(candidate: Candidate): Int {
         val panelWidth = if (width > 0) width else resources.displayMetrics.widthPixels
-        val unit = (panelWidth - dp(12)).toFloat() / COLUMNS
+        // 按网格实际左右内边距算列宽（胶囊皮肤内缩更大），否则列宽高估、长词被挤
+        val unit = (panelWidth - grid.paddingLeft - grid.paddingRight).toFloat() / COLUMNS
         if (unit <= 0f) return 1
+        // 量宽必须用实际绘制字体，手写体更宽，用系统字体量会少算列数
+        measurePaint.typeface = capsuleTypeface()
         measurePaint.textSize = theme.candidateTextSize
         val labelWidth = measurePaint.measureText(candidate.label)
         val gloss = candidate.englishGloss?.takeIf {
@@ -369,7 +463,7 @@ class CandidateGridPanel @JvmOverloads constructor(
                 else -> theme.candidateText
             },
         )
-        chip.typeface = if (chosen && !focused) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        chip.typeface = capsuleTypeface(bold = chosen && !focused)
         chip.gravity = Gravity.CENTER
         chip.setPadding(dp(10), dp(5), dp(10), dp(5))
         val background = (chip.background as? GradientDrawable) ?: GradientDrawable()
@@ -422,7 +516,7 @@ class CandidateGridPanel @JvmOverloads constructor(
                 else -> theme.candidateText
             },
         )
-        cell.typeface = Typeface.DEFAULT
+        cell.typeface = capsuleTypeface()
         cell.includeFontPadding = false
         cell.gravity = Gravity.CENTER
         // 长候选允许换行（跨列后仍放不下的整句最多两行 + 释义一行）
@@ -446,7 +540,7 @@ class CandidateGridPanel @JvmOverloads constructor(
         cell.text = text
         cell.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         cell.setTextColor(theme.candidateText)
-        cell.typeface = Typeface.DEFAULT
+        cell.typeface = capsuleTypeface()
         cell.gravity = Gravity.CENTER
         cell.maxLines = 2
         cell.ellipsize = TextUtils.TruncateAt.END

@@ -7,6 +7,7 @@ import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
 
 /**
@@ -68,7 +69,16 @@ internal class ToolItemView @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
+        painter.roundedIcons = theme.toolbarCapsuleBackground != null
         textPaint.textSize = theme.moreLabelSize
+        textPaint.typeface = CapsuleFont.resolve(
+            context, theme.useHandwrittenFont, android.graphics.Typeface.DEFAULT, owner = this,
+        ) {
+            if (this.theme.useHandwrittenFont) {
+                CapsuleFont.get(context)?.let { textPaint.typeface = it }
+                invalidate()
+            }
+        }
         invalidate()
     }
 
@@ -82,11 +92,17 @@ internal class ToolItemView @JvmOverloads constructor(
         super.onDraw(canvas)
         if (pressed || dragging) {
             pressedPaint.color = theme.panelSurfacePressed
+            // 粉白胶囊：按下底收进胶囊面内，不溢出白背景
+            val insetY = if (theme.toolbarCapsuleBackground != null) {
+                7f * resources.displayMetrics.density
+            } else {
+                0f
+            }
             canvas.drawRoundRect(
                 0f,
-                0f,
+                insetY,
                 width.toFloat(),
-                height.toFloat(),
+                height.toFloat() - insetY,
                 theme.panelPillCornerRadius * 2f,
                 theme.panelPillCornerRadius * 2f,
                 pressedPaint,
@@ -103,6 +119,27 @@ internal class ToolItemView @JvmOverloads constructor(
         val blockHeight = theme.moreIconSize + gap + labelHeight
         val blockTop = height / 2f - blockHeight / 2f
 
+        // 粉白胶囊：图标+文字浮起投影（先偏移画投影色），按下/拖动时收近
+        if (theme.toolbarCapsuleBackground != null) {
+            val density = resources.displayMetrics.density
+            val dy = (if (pressed || dragging) 0.5f else 1.2f) * density
+            val shadowColor = if (theme.isDark) {
+                android.graphics.Color.argb(110, 0, 0, 0)
+            } else {
+                android.graphics.Color.argb(42, 110, 70, 90)
+            }
+            painter.draw(
+                canvas, width / 2f, blockTop + theme.moreIconSize / 2f + dy,
+                theme.moreIconSize, icon, shadowColor,
+            )
+            textPaint.color = shadowColor
+            canvas.drawText(
+                label, width / 2f,
+                blockTop + theme.moreIconSize + gap - metrics.ascent + dy,
+                textPaint,
+            )
+            textPaint.color = color
+        }
         painter.draw(
             canvas,
             width / 2f,

@@ -46,6 +46,8 @@ internal class PanelIconSlot @JvmOverloads constructor(
     private var pressed = false
     private var downTimeMs = 0L
     private var highlighted = false
+    private var capsuleSkin = false
+    private var capsuleDark = false
 
     /** 图标可以中途换（例如收藏 / 取消收藏） */
     fun setIcon(icon: PanelIcon) {
@@ -81,6 +83,9 @@ internal class PanelIconSlot @JvmOverloads constructor(
         pressedColor = theme.panelSurfacePressed
         iconSizePx = theme.toolIconSize
         pillRadiusPx = theme.panelPillCornerRadius * 2f
+        capsuleSkin = theme.toolbarCapsuleBackground != null
+        painter.roundedIcons = capsuleSkin
+        capsuleDark = theme.isDark
         invalidate()
     }
 
@@ -89,17 +94,30 @@ internal class PanelIconSlot @JvmOverloads constructor(
         // Liquid Glass：静止时一层极淡的圆形玻璃底，按下 / 高亮时换按下色圆角底
         if (pressed || highlighted) {
             pillPaint.color = pressedColor
+            // 胶囊皮肤：按下底收进白胶囊面内，不溢出顶部白背景
+            val insetY = if (capsuleSkin) 7f * resources.displayMetrics.density else 0f
             canvas.drawRoundRect(
                 0f,
-                0f,
+                insetY,
                 width.toFloat(),
-                height.toFloat(),
+                height.toFloat() - insetY,
                 pillRadiusPx,
                 pillRadiusPx,
                 pillPaint,
             )
         }
         // iOS 预测栏的图标静止时没有底圈：只在按下 / 高亮时才出现底色
+        // 粉白胶囊：图标浮起投影（按下/高亮时收近）
+        if (capsuleSkin) {
+            val dy = (if (pressed || highlighted) 0.5f else 1.2f) *
+                resources.displayMetrics.density
+            val shadowColor = if (capsuleDark) {
+                android.graphics.Color.argb(110, 0, 0, 0)
+            } else {
+                android.graphics.Color.argb(42, 110, 70, 90)
+            }
+            painter.draw(canvas, width / 2f, height / 2f + dy, iconSizePx, icon, shadowColor)
+        }
         painter.draw(canvas, width / 2f, height / 2f, iconSizePx, icon, iconColor)
     }
 

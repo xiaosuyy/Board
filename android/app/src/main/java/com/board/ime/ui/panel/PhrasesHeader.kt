@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import android.graphics.Canvas
 import android.graphics.Color
 import android.content.Context
 import android.util.AttributeSet
@@ -73,6 +74,13 @@ class PhrasesHeader @JvmOverloads constructor(
             setPadding(dp(14), 0, dp(14), 0)
         }
         backSlot.applyTheme(theme)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        theme.toolbarCapsuleBackground?.let { c ->
+            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+        }
+        super.dispatchDraw(canvas)
     }
 
     fun desiredHeight(): Int = theme.topPanelHeight

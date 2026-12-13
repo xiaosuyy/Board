@@ -84,6 +84,7 @@ class KeyboardView @JvmOverloads constructor(
         set(value) {
             if (field === value) return
             field = value
+            clearKeyPressAnims()
             requestLayout()
             rebuildKeyBounds()
         }
@@ -166,6 +167,97 @@ class KeyboardView @JvmOverloads constructor(
     /** 按下时绑定的键：布局中途变化下标错位时仍提交按下键 */
     private var pressedKey: KeySpec? = null
     private var longPressFired = false
+
+    /**
+     * 粉白胶囊皮肤的按键动画：按下 70ms 缩到 0.96 + 粉色过渡，松手 150ms
+     * 回弹（轻微过冲到约 1.01）。amount 0=静止 1=全按下，回弹过冲时为负。
+     * 多键可同时动画（快速连打时上一键回弹与下一键按下并行），帧循环只在
+     * 有动画时跑、只 invalidate 动画键的脏区，不拖首帧。其它主题不启用，
+     * 保持原有瞬时 1.05 放大手感。
+     */
+    private class KeyPressAnim(
+        var amount: Float,
+        var from: Float,
+        var to: Float,
+        var startMs: Long,
+        var durationMs: Long,
+        var releasing: Boolean,
+    )
+
+    private val keyPressAnims = HashMap<Int, KeyPressAnim>()
+    private var keyAnimFramePosted = false
+    private val keyAnimFrame = Runnable {
+        keyAnimFramePosted = false
+        stepKeyPressAnims()
+    }
+
+    /** 胶囊皮肤判定：带底行专属色的皮肤（粉白胶囊） */
+    private val capsuleSkin: Boolean get() = theme.bottomKeyBackground != null
+
+    private fun startKeyPressAnim(index: Int, pressed: Boolean) {
+        if (!capsuleSkin || index < 0) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val existing = keyPressAnims[index]
+        val current = existing?.let { animAmountAt(it, now) } ?: 0f
+        keyPressAnims[index] = KeyPressAnim(
+            amount = current,
+            from = current,
+            to = if (pressed) 1f else 0f,
+            startMs = now,
+            durationMs = if (pressed) PRESS_IN_MS else PRESS_RELEASE_MS,
+            releasing = !pressed,
+        )
+        if (!keyAnimFramePosted) {
+            keyAnimFramePosted = true
+            postOnAnimation(keyAnimFrame)
+        }
+    }
+
+    /** 主题/布局/触摸取消时清动画，避免下标错位或残留缩放粉色 */
+    private fun clearKeyPressAnims() {
+        if (keyPressAnims.isEmpty() && !keyAnimFramePosted) return
+        keyPressAnims.clear()
+        removeCallbacks(keyAnimFrame)
+        keyAnimFramePosted = false
+    }
+
+    private fun animAmountAt(anim: KeyPressAnim, nowMs: Long): Float {
+        val t = ((nowMs - anim.startMs).toFloat() / anim.durationMs).coerceIn(0f, 1f)
+        val eased = if (anim.releasing) {
+            // Overshoot：回弹越过静止点一点再落回
+            val u = t - 1f
+            1f + u * u * ((RELEASE_OVERSHOOT + 1f) * u + RELEASE_OVERSHOOT)
+        } else {
+            1f - (1f - t) * (1f - t)
+        }
+        return anim.from + (anim.to - anim.from) * eased
+    }
+
+    private fun stepKeyPressAnims() {
+        if (keyPressAnims.isEmpty()) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val iterator = keyPressAnims.entries.iterator()
+        var dirty: android.graphics.Rect? = null
+        while (iterator.hasNext()) {
+            val (index, anim) = iterator.next()
+            anim.amount = animAmountAt(anim, now)
+            bounds.getOrNull(index)?.let { rect ->
+                val r = android.graphics.Rect(
+                    (rect.left - rect.width() * 0.08f).toInt(),
+                    (rect.top - rect.height() * 0.12f).toInt(),
+                    (rect.right + rect.width() * 0.08f).toInt(),
+                    (rect.bottom + rect.height() * 0.20f).toInt(),
+                )
+                if (dirty == null) dirty = r else dirty.union(r)
+            }
+            if (now - anim.startMs >= anim.durationMs) iterator.remove()
+        }
+        dirty?.let { invalidate(it) } ?: invalidate()
+        if (keyPressAnims.isNotEmpty() && !keyAnimFramePosted) {
+            keyAnimFramePosted = true
+            postOnAnimation(keyAnimFrame)
+        }
+    }
 
     /** 当前主触摸点 id（多点触控 rollover 用）；-1 = 无 */
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -333,6 +425,17 @@ class KeyboardView @JvmOverloads constructor(
     }
     private val keyShadowRect = android.graphics.RectF()
 
+    /** 粉白胶囊立体键面复用矩形：键面（上层）/ 内容区，避免 onDraw 分配 */
+    private val keyFaceRect = RectF()
+    private val keyContentRect = RectF()
+
+    /** 粉白胶囊内容投影遍：true 时文字/图标统一画成投影色、偏移一小截再画正文 */
+    private var capsuleContentShadowPass = false
+
+    /** 合并块当前厚度（px），内容上移半个厚度对齐键面中心 */
+    private var stackDepthPx = 0f
+    private val stackDepths = HashMap<Int, Float>()
+
     /** 按键放大预览气泡（iOS 标志性 pop-up）复用的矩形 */
     private val popupRect = RectF()
 
@@ -362,7 +465,19 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     fun applyTheme(theme: KeyboardTheme) {
+        clearKeyPressAnims()
         this.theme = theme
+        // 粉白胶囊手写字体：未就绪先系统字体画首帧，就绪后刷新（不卡首帧）
+        textPaint.typeface = CapsuleFont.resolve(
+            context, theme.useHandwrittenFont,
+            Typeface.create("sans-serif-medium", Typeface.NORMAL),
+            owner = this,
+        ) {
+            if (this.theme.useHandwrittenFont) {
+                CapsuleFont.get(context)?.let { textPaint.typeface = it }
+                invalidate()
+            }
+        }
         setBackgroundColor(Color.TRANSPARENT)
         metricsDirty = true
         rebuildKeyBounds()
@@ -503,38 +618,186 @@ class KeyboardView @JvmOverloads constructor(
             val rect = bounds[index]
             if (rect.width() <= 0f) continue
 
-            // 按下反馈（iOS 式）：键帽以中心轻微放大弹起，松手即恢复（只跑 transform，无动画器）
+            // 按下反馈：普通主题瞬时放大 1.05；粉白胶囊走动画 amount
+            // （按下缩到 0.96 + 粉色过渡，松手回弹过冲），动画中的键即使
+            // 已不是 pressedIndex 也继续画回弹。
             val pressed = index == pressedIndex
-            if (pressed) {
+            val animAmount = if (capsuleSkin) keyPressAnims[index]?.amount else null
+            val scale = when {
+                animAmount != null -> 1f - (1f - CAPSULE_PRESSED_SCALE) * animAmount
+                pressed -> PRESSED_SCALE
+                else -> 1f
+            }
+            if (scale != 1f) {
                 canvas.save()
-                canvas.scale(PRESSED_SCALE, PRESSED_SCALE, rect.centerX(), rect.centerY())
+                canvas.scale(scale, scale, rect.centerX(), rect.centerY())
             }
+            // 粉白胶囊：立体键帽（投影 + 底部厚度侧壁 + 键面 + 顶部高光），
+            // 按下 amount 越大厚度/投影越收、键面越下沉，与缩放动画同步。
+            val capsuleAmount = if (capsuleSkin) {
+                animAmount ?: if (pressed) 1f else 0f
+            } else {
+                0f
+            }
+            var contentRect = rect
             if (key.stackId == 0) {
-                // 先画一层向下偏移的柔和投影，再画键面（按下时不画投影，模拟键被压下去）
-                if (!pressed) {
-                    keyShadowPaint.color = if (theme.isDark) {
-                        Color.argb(70, 0, 0, 0)
+                if (capsuleSkin) {
+                    val faceColor = if (animAmount != null) {
+                        blendColor(
+                            backgroundColorFor(key, pressed = false),
+                            capsulePressedColorFor(key),
+                            animAmount.coerceIn(0f, 1f),
+                        )
                     } else {
-                        Color.argb(36, 30, 40, 60)
+                        backgroundColorFor(key, pressed = pressed)
                     }
-                    keyShadowRect.set(rect.left, rect.top + radius * 0.10f, rect.right, rect.bottom + radius * 0.10f)
-                    canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
-                }
-                keyPaint.color = backgroundColorFor(key, pressed = pressed)
-                canvas.drawRoundRect(rect, radius, radius, keyPaint)
-                // Liquid Glass 边缘高光：键帽描一圈极淡的高光边，模拟玻璃 rim
-                rimPaint.color = if (theme.isDark) {
-                    Color.argb(46, 255, 255, 255)
+                    drawCapsuleKeyCap(canvas, rect, radius, faceColor, capsuleAmount, isBottomRowKey(key))
+                    contentRect = keyContentRect
                 } else {
-                    Color.argb(120, 255, 255, 255)
+                    // 先画一层向下偏移的柔和投影，再画键面（按下时不画投影，模拟键被压下去）
+                    if (!pressed) {
+                        keyShadowPaint.color = if (theme.isDark) {
+                            Color.argb(70, 0, 0, 0)
+                        } else {
+                            Color.argb(36, 30, 40, 60)
+                        }
+                        keyShadowRect.set(rect.left, rect.top + radius * 0.10f, rect.right, rect.bottom + radius * 0.10f)
+                        canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
+                    }
+                    keyPaint.color = backgroundColorFor(key, pressed = pressed)
+                    canvas.drawRoundRect(rect, radius, radius, keyPaint)
+                    // Liquid Glass 边缘高光：键帽描一圈极淡的高光边，模拟玻璃 rim
+                    rimPaint.color = if (theme.isDark) {
+                        Color.argb(46, 255, 255, 255)
+                    } else {
+                        Color.argb(120, 255, 255, 255)
+                    }
+                    canvas.drawRoundRect(rect, radius, radius, rimPaint)
                 }
-                canvas.drawRoundRect(rect, radius, radius, rimPaint)
+            } else if (capsuleSkin) {
+                // 合并块内容对齐上移后的键面中心
+                val d = (stackDepths[key.stackId] ?: 0f) / 2f
+                keyContentRect.set(rect.left, rect.top - d, rect.right, rect.bottom - d)
+                contentRect = keyContentRect
             }
-            drawKeyContent(canvas, key, rect)
-            if (pressed) canvas.restore()
+            if (capsuleSkin && !(key.type == KeyType.SPACE && voiceActive)) {
+                // 文字/图标浮起投影：先偏移画一遍投影色，再画正文；
+                // 按下越深投影偏移越小（内容随键面一起压下去）
+                val shadowDy = dp(CAPSULE_CONTENT_SHADOW_DP) *
+                    (1f - 0.55f * capsuleAmount.coerceIn(0f, 1f))
+                canvas.save()
+                canvas.translate(0f, shadowDy)
+                capsuleContentShadowPass = true
+                drawKeyContent(canvas, key, contentRect)
+                capsuleContentShadowPass = false
+                canvas.restore()
+            }
+            drawKeyContent(canvas, key, contentRect)
+            if (scale != 1f) canvas.restore()
         }
 
         drawKeyPreviewPopup(canvas, radius)
+    }
+
+
+    /** 粉白胶囊静止厚度（px）：约 3dp，键高太矮时按比例收，避免键面被吃掉 */
+    private fun capsuleRestDepth(rect: RectF): Float =
+        min(dp(CAPSULE_DEPTH_DP), rect.height() * 0.10f)
+
+    /** amount 0=静止全厚度，1=压到底只剩约 1/4；回弹过冲（amount<0）略增高 */
+    private fun capsuleDepth(rect: RectF, amount: Float): Float {
+        val rest = capsuleRestDepth(rect)
+        val factor = (1f - 0.72f * amount).coerceIn(0.28f, 1.18f)
+        return rest * factor
+    }
+
+    /** 侧壁色：键面色向深处压一档（白键→灰粉侧壁，粉底行→深粉侧壁，深色版→更深） */
+    private fun capsuleSideColor(faceColor: Int, bottom: Boolean = false): Int {
+        // 深色版键面已是浅灰（整体降亮度），侧壁按键面亮度走浅色档不压黑边；
+        // 底行深色模式仍浅粉，侧壁也保持浅色档
+        val lum = (0.299f * Color.red(faceColor) + 0.587f * Color.green(faceColor) +
+            0.114f * Color.blue(faceColor)) / 255f
+        return blendColor(faceColor, Color.BLACK, if (theme.isDark && !bottom && lum < 0.35f) 0.42f else 0.16f)
+    }
+
+    /** 内容投影色（文字/图标浮起感） */
+    private fun capsuleContentShadowColor(): Int = if (theme.isDark &&
+        (0.299f * Color.red(theme.keyBackground) + 0.587f * Color.green(theme.keyBackground) +
+            0.114f * Color.blue(theme.keyBackground)) / 255f < 0.35f
+    ) {
+        Color.argb(110, 0, 0, 0)
+    } else {
+        Color.argb(42, 110, 70, 90)
+    }
+
+    /** 投影遍时把内容色统一换成投影色，其余时候原样 */
+    private fun contentColor(color: Int): Int =
+        if (capsuleContentShadowPass) capsuleContentShadowColor() else color
+
+    /**
+     * 粉白胶囊立体键帽：分层柔影 → 底部厚度侧壁（整块深一号）→ 键面
+     * （随按下下沉）→ 顶部高光带 + rim。键面矩形写入 [keyContentRect]
+     * 供内容对齐键面中心。只在粉白胶囊皮肤调用。
+     */
+    private fun drawCapsuleKeyCap(
+        canvas: Canvas,
+        rect: RectF,
+        radius: Float,
+        faceColor: Int,
+        amount: Float,
+        bottom: Boolean = false,
+    ) {
+        val restDepth = capsuleRestDepth(rect)
+        val depth = capsuleDepth(rect, amount)
+        val pressedFraction = amount.coerceIn(0f, 1f)
+
+        // 分层柔影：三层向下偏移、逐层变淡变宽；按下时整体收淡收近
+        val shadowStrength = 1f - 0.62f * pressedFraction
+        for (layer in 1 downTo 0) {
+            val spread = dp(0.9f) * layer
+            val offsetY = depth * 0.85f + dp(1.1f) + dp(1.3f) * layer
+            val alpha = ((if (theme.isDark) 52 else 30) - layer * 9) * shadowStrength
+            if (alpha <= 0f) continue
+            keyShadowPaint.color = if (theme.isDark) {
+                Color.argb(alpha.toInt(), 0, 0, 0)
+            } else {
+                Color.argb(alpha.toInt(), 70, 55, 80)
+            }
+            keyShadowRect.set(
+                rect.left - spread,
+                rect.top + offsetY,
+                rect.right + spread,
+                rect.bottom + offsetY - depth,
+            )
+            canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
+        }
+
+        // 厚度侧壁：整块键帽范围画深一号色，键面盖住上部，只露出底部一截
+        keyPaint.color = capsuleSideColor(faceColor, bottom)
+        canvas.drawRoundRect(rect, radius, radius, keyPaint)
+
+        // 键面：静止时贴顶、底边抬高一个厚度；按下时整体下沉、厚度变薄
+        val sink = restDepth - depth
+        keyFaceRect.set(rect.left, rect.top + sink, rect.right, rect.bottom - depth)
+        keyPaint.color = faceColor
+        canvas.drawRoundRect(keyFaceRect, radius, radius, keyPaint)
+
+        // 无高光带：高度只靠厚度边+投影暗示，高光会显双层玻璃（用户反馈）
+        val faceRadius = minOf(radius, keyFaceRect.height() / 2f)
+        keyPaint.color = Color.argb(if (theme.isDark) 40 else 22, 60, 40, 60)
+        canvas.drawRect(
+            keyFaceRect.left + faceRadius * 0.5f, keyFaceRect.bottom - dp(1f),
+            keyFaceRect.right - faceRadius * 0.5f, keyFaceRect.bottom,
+            keyPaint,
+        )
+        rimPaint.color = if (theme.isDark) {
+            Color.argb(45, 255, 255, 255)
+        } else {
+            Color.argb(70, 255, 255, 255)
+        }
+        canvas.drawRoundRect(keyFaceRect, radius, radius, rimPaint)
+
+        keyContentRect.set(keyFaceRect)
     }
 
     /**
@@ -579,21 +842,57 @@ class KeyboardView @JvmOverloads constructor(
      */
     private fun drawStackBackgrounds(canvas: Canvas, radius: Float) {
         val dividerHeight = theme.dividerHeight.coerceAtLeast(1).toFloat()
+        stackDepthPx = 0f
+        stackDepths.clear()
 
         for (id in stackRects.keys) {
             val union = stackRects[id] ?: continue
-            keyPaint.color = theme.keyBackground
-            canvas.drawRoundRect(union, radius, radius, keyPaint)
+            if (capsuleSkin) {
+                // 合并块同样立体：任一格按下时整块厚度同步收
+                var amount = 0f
+                keys.forEachIndexed { index, key ->
+                    if (key.stackId == id) {
+                        val a = keyPressAnims[index]?.amount
+                            ?: if (index == pressedIndex) 1f else 0f
+                        if (a > amount) amount = a
+                    }
+                }
+                drawCapsuleKeyCap(canvas, union, radius, theme.keyBackground, amount)
+                stackDepthPx = capsuleDepth(union, amount)
+                stackDepths[id] = stackDepthPx
+            } else {
+                keyPaint.color = theme.keyBackground
+                canvas.drawRoundRect(union, radius, radius, keyPaint)
+            }
 
             keys.forEachIndexed { index, key ->
-                if (key.stackId != id || index != pressedIndex) return@forEachIndexed
+                if (key.stackId != id) return@forEachIndexed
+                val anim = if (capsuleSkin) keyPressAnims[index] else null
+                if (index != pressedIndex && anim == null) return@forEachIndexed
                 val rect = bounds[index]
                 glyphPath.reset()
-                glyphPath.addRoundRect(union, radius, radius, Path.Direction.CW)
+                if (capsuleSkin) {
+                    // 按下填充裁剪到键面（不盖侧壁），键面范围即 keyContentRect 当前值
+                    glyphPath.addRoundRect(keyContentRect, radius, radius, Path.Direction.CW)
+                } else {
+                    glyphPath.addRoundRect(union, radius, radius, Path.Direction.CW)
+                }
                 canvas.save()
                 canvas.clipPath(glyphPath)
-                keyPaint.color = theme.keyPressedBackground
-                canvas.drawRect(rect, keyPaint)
+                keyPaint.color = if (capsuleSkin) {
+                    blendColor(
+                        theme.keyBackground,
+                        capsulePressedColorFor(key),
+                        (anim?.amount ?: 1f).coerceIn(0f, 1f),
+                    )
+                } else {
+                    theme.keyPressedBackground
+                }
+                canvas.drawRect(
+                    rect.left, rect.top - stackDepthPx / 2f,
+                    rect.right, rect.bottom - stackDepthPx / 2f,
+                    keyPaint,
+                )
                 canvas.restore()
             }
 
@@ -602,7 +901,7 @@ class KeyboardView @JvmOverloads constructor(
                 if (key.stackId != id) return@forEachIndexed
                 val rect = bounds[index]
                 if (!previousBottom.isNaN()) {
-                    val mid = (previousBottom + rect.top) / 2f
+                    val mid = (previousBottom + rect.top) / 2f - stackDepthPx / 2f
                     keyPaint.color = theme.divider
                     canvas.drawRect(
                         rect.left,
@@ -627,15 +926,52 @@ class KeyboardView @JvmOverloads constructor(
         else -> false
     }
 
-    private fun backgroundColorFor(key: KeySpec, pressed: Boolean): Int = when {
+    /** 底行键集合：粉白胶囊等皮肤给整行单独底色（空格 / 符号 / 123 / 中英 / 回车） */
+    private fun isBottomRowKey(key: KeySpec): Boolean = when (key.type) {
+        KeyType.SPACE, KeyType.LANGUAGE, KeyType.ENTER, KeyType.ENTER_NEWLINE,
+        KeyType.TO_NUMBERS, KeyType.TO_LETTERS, KeyType.TO_SYMBOLS,
+        KeyType.TO_MORE_SYMBOLS, KeyType.TO_EXTRA_SYMBOLS, KeyType.TO_MAIN_SYMBOLS,
+        KeyType.COMMA, KeyType.PERIOD, KeyType.PUNCTUATION, KeyType.VOICE -> true
+
+        else -> false
+    }
+
+    private fun backgroundColorFor(key: KeySpec, pressed: Boolean): Int {
+        val bottom = theme.bottomKeyBackground
+        return when {
         // 强调色只出现在“Shift 激活 / 大写锁定”这种状态
         key.type == KeyType.SHIFT && (shiftActive || capsLock) -> theme.accent
+        // 皮肤底行色优先于回车强调色（粉白胶囊的「发送」是浅粉底深字）
+        bottom != null && isBottomRowKey(key) ->
+            if (pressed) theme.bottomKeyPressedBackground ?: bottom else bottom
         // 回车在可发送 / 搜索等场景用强调色胶囊（iOS 行为），文案由 [enterLabel] 决定
         key.type == KeyType.ENTER && enterLabel != null -> theme.accent
         // 功能键（shift / 退格 / 123 / 符号 / 中EN / 回车）用更深一档的玻璃灰，对齐 iOS
         isFunctionalKey(key) -> if (pressed) theme.functionKeyPressedBackground else theme.functionKeyBackground
         pressed -> theme.keyPressedBackground
         else -> theme.keyBackground
+        }
+    }
+
+    /** 粉白胶囊按下色：底行粉→深粉；白键→浅粉（不用灰色按下态，保皮肤感） */
+    private fun capsulePressedColorFor(key: KeySpec): Int {
+        val bottomPressed = theme.bottomKeyPressedBackground
+        return if (bottomPressed != null && isBottomRowKey(key)) {
+            bottomPressed
+        } else {
+            theme.candidateSelectedBackground
+        }
+    }
+
+    private fun blendColor(from: Int, to: Int, fraction: Float): Int {
+        if (fraction <= 0f) return from
+        if (fraction >= 1f) return to
+        return Color.argb(
+            (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * fraction).toInt(),
+            (Color.red(from) + (Color.red(to) - Color.red(from)) * fraction).toInt(),
+            (Color.green(from) + (Color.green(to) - Color.green(from)) * fraction).toInt(),
+            (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * fraction).toInt(),
+        )
     }
 
     private fun drawKeyContent(canvas: Canvas, key: KeySpec, rect: RectF) {
@@ -660,7 +996,7 @@ class KeyboardView @JvmOverloads constructor(
                     } else {
                         rawSub
                     }
-                    textPaint.color = dimmedColor(theme.keyText, SUB_LABEL_ALPHA)
+                    textPaint.color = contentColor(dimmedColor(theme.keyText, SUB_LABEL_ALPHA))
                     textPaint.textSize = theme.keyTextSize * 0.45f
                     val m = textPaint.fontMetrics
                     canvas.drawText(
@@ -693,7 +1029,7 @@ class KeyboardView @JvmOverloads constructor(
                 canvas = canvas,
                 rect = rect,
                 text = commaLabel(),
-                color = theme.keyText,
+                color = if (capsuleSkin) bottomTextColor() else theme.keyText,
                 size = theme.keyTextSize,
             )
 
@@ -701,7 +1037,7 @@ class KeyboardView @JvmOverloads constructor(
                 canvas = canvas,
                 rect = rect,
                 text = periodLabel(),
-                color = theme.keyText,
+                color = if (capsuleSkin) bottomTextColor() else theme.keyText,
                 size = theme.keyTextSize,
             )
 
@@ -713,7 +1049,7 @@ class KeyboardView @JvmOverloads constructor(
                     cx = cx,
                     cy = rect.centerY() - rect.height() * 0.17f,
                     text = periodLabel(),
-                    color = dimmedColor(theme.keyText, PERIOD_HINT_ALPHA),
+                    color = dimmedColor(if (capsuleSkin) bottomTextColor() else theme.keyText, PERIOD_HINT_ALPHA),
                     size = theme.keyTextSize * 0.5f,
                 )
                 drawCenteredText(
@@ -721,7 +1057,7 @@ class KeyboardView @JvmOverloads constructor(
                     cx = cx,
                     cy = rect.centerY() + rect.height() * 0.15f,
                     text = commaLabel(),
-                    color = theme.keyText,
+                    color = if (capsuleSkin) bottomTextColor() else theme.keyText,
                     size = theme.keyTextSize,
                 )
             }
@@ -748,7 +1084,7 @@ class KeyboardView @JvmOverloads constructor(
                             InputMode.JAPANESE -> "空白"
                             else -> ""
                         },
-                        color = theme.functionKeyText,
+                        color = if (capsuleSkin) bottomTextColor() else theme.functionKeyText,
                         size = theme.functionKeyTextSize,
                     )
                 }
@@ -759,9 +1095,15 @@ class KeyboardView @JvmOverloads constructor(
             KeyType.ENTER -> {
                 val label = enterLabel
                 if (label != null) {
-                    drawLabel(canvas, rect, label, theme.accentText, theme.functionKeyTextSize)
+                    // 底行皮肤色是浅底时用功能键字色，否则强调色底配 accentText
+                    val labelColor = if (theme.bottomKeyBackground != null) {
+                        bottomTextColor()
+                    } else {
+                        theme.accentText
+                    }
+                    drawLabel(canvas, rect, label, labelColor, theme.functionKeyTextSize)
                 } else {
-                    drawEnterGlyph(canvas, rect, theme.functionKeyText)
+                    drawEnterGlyph(canvas, rect, if (capsuleSkin) bottomTextColor() else theme.functionKeyText)
                 }
             }
             KeyType.ENTER_NEWLINE -> drawFunctionLabel(
@@ -781,7 +1123,7 @@ class KeyboardView @JvmOverloads constructor(
             KeyType.TO_MAIN_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
 
             // 九键底部行的语音键：声波波形（普通键底色，用主文字色）
-            KeyType.VOICE -> drawVoiceGlyph(canvas, rect, theme.keyText)
+            KeyType.VOICE -> drawVoiceGlyph(canvas, rect, if (capsuleSkin) bottomTextColor() else theme.keyText)
 
             // 九键右侧列的「重输」
             KeyType.RESET -> drawFunctionLabel(canvas, rect, "重输")
@@ -825,8 +1167,13 @@ class KeyboardView @JvmOverloads constructor(
         else -> "."
     }
 
+    /** 底行字色：胶囊深色底行仍浅粉，用专属深灰字；其余沿用功能键字色 */
+    private fun bottomTextColor(): Int = theme.bottomKeyText ?: theme.functionKeyText
+
     private fun drawFunctionLabel(canvas: Canvas, rect: RectF, text: String) {
-        drawLabel(canvas, rect, text, theme.functionKeyText, theme.functionKeyTextSize)
+        // 123/ABC/符号/重输等功能标签都在底行（或功能列），胶囊时用底行字色
+        val color = if (capsuleSkin) bottomTextColor() else theme.functionKeyText
+        drawLabel(canvas, rect, text, color, theme.functionKeyTextSize)
     }
 
     private fun characterLabel(key: KeySpec): String {
@@ -836,7 +1183,7 @@ class KeyboardView @JvmOverloads constructor(
 
     private fun drawLabel(canvas: Canvas, rect: RectF, text: String, color: Int, size: Float) {
         if (text.isEmpty()) return
-        textPaint.color = color
+        textPaint.color = contentColor(color)
         textPaint.textSize = size
         val metrics = textPaint.fontMetrics
         val baseline = rect.centerY() - (metrics.ascent + metrics.descent) / 2f
@@ -853,7 +1200,7 @@ class KeyboardView @JvmOverloads constructor(
      * 声波整体占空格键高度的 3/4，居中显示。
      */
     private fun drawSpaceVoiceWave(canvas: Canvas, rect: RectF) {
-        keyPaint.color = theme.accent
+        keyPaint.color = contentColor(theme.accent)
         val centerX = rect.centerX()
         val centerY = rect.centerY()
         val n = SPACE_WAVE_ENVELOPE.size
@@ -890,7 +1237,7 @@ class KeyboardView @JvmOverloads constructor(
 
     /** 以 (cx, cy) 为中心绘制一段文字（保持 textPaint 的居中对齐） */
     private fun drawCenteredText(canvas: Canvas, cx: Float, cy: Float, text: String, color: Int, size: Float) {
-        textPaint.color = color
+        textPaint.color = contentColor(color)
         textPaint.textSize = size
         val metrics = textPaint.fontMetrics
         canvas.drawText(text, cx, cy - (metrics.ascent + metrics.descent) / 2f, textPaint)
@@ -903,8 +1250,9 @@ class KeyboardView @JvmOverloads constructor(
      */
     private fun drawLanguageLabel(canvas: Canvas, rect: RectF) {
         val size = theme.functionKeyTextSize * 0.8f
-        val strong = theme.functionKeyText
-        val weak = dimmedColor(strong, LANGUAGE_WEAK_ALPHA)
+        val base = if (capsuleSkin) bottomTextColor() else theme.functionKeyText
+        val strong = contentColor(base)
+        val weak = contentColor(dimmedColor(base, LANGUAGE_WEAK_ALPHA))
         val left = if (languageIsJapanese) "日" else "中"
         val leftActive = letterLanguage ==
             (if (languageIsJapanese) InputMode.JAPANESE else InputMode.CHINESE)
@@ -949,8 +1297,8 @@ class KeyboardView @JvmOverloads constructor(
         val halfHeight = rect.height() * 0.15f
         val halfWidth = rect.width() * 0.16f
 
-        glyphFill.color = color
-        glyphStroke.color = color
+        glyphFill.color = contentColor(color)
+        glyphStroke.color = contentColor(color)
         glyphStroke.strokeWidth = halfWidth * 0.62f
 
         val topY = cy - halfHeight
@@ -986,7 +1334,7 @@ class KeyboardView @JvmOverloads constructor(
         val halfWidth = rect.width() * 0.22f
         val notch = halfWidth * 0.62f
 
-        glyphStroke.color = color
+        glyphStroke.color = contentColor(color)
         glyphStroke.strokeWidth = dp(1.8f)
 
         glyphPath.reset()
@@ -1010,9 +1358,9 @@ class KeyboardView @JvmOverloads constructor(
         val halfHeight = rect.height() * 0.20f
         val halfWidth = rect.width() * 0.20f
 
-        glyphStroke.color = color
+        glyphStroke.color = contentColor(color)
         glyphStroke.strokeWidth = dp(1.8f)
-        glyphFill.color = color
+        glyphFill.color = contentColor(color)
 
         val stemX = cx + halfWidth * 0.55f
         val tipX = cx - halfWidth * 0.55f
@@ -1038,7 +1386,7 @@ class KeyboardView @JvmOverloads constructor(
         val cy = rect.centerY()
         val radius = min(rect.width(), rect.height()) * 0.26f
 
-        glyphStroke.color = color
+        glyphStroke.color = contentColor(color)
         glyphStroke.strokeWidth = dp(1.7f)
 
         canvas.drawCircle(cx, cy, radius, glyphStroke)
@@ -1066,7 +1414,7 @@ class KeyboardView @JvmOverloads constructor(
         val gap = rect.width() * 0.06f
         val heights = floatArrayOf(0.42f, 0.76f, 1f, 0.76f, 0.42f)
 
-        glyphFill.color = color
+        glyphFill.color = contentColor(color)
         for (i in heights.indices) {
             val half = maxHalf * heights[i]
             val x = cx + (i - 2) * (barW + gap)
@@ -1085,7 +1433,7 @@ class KeyboardView @JvmOverloads constructor(
     /** 竖排绘制多字符（九键左侧标点竖条），逐字符从上到下 */
     private fun drawStackedLabel(canvas: Canvas, rect: RectF, text: String, color: Int, size: Float) {
         if (text.isEmpty()) return
-        textPaint.color = color
+        textPaint.color = contentColor(color)
         textPaint.textSize = size
         val metrics = textPaint.fontMetrics
         val lineHeight = (metrics.descent - metrics.ascent) * 0.9f
@@ -1378,6 +1726,7 @@ class KeyboardView @JvmOverloads constructor(
         }
         pressedIndex = -1
         pressedKey = null
+        clearKeyPressAnims()
         activePointerId = MotionEvent.INVALID_POINTER_ID
         spaceCursorDrag.reset()
         letterSwipeDown.reset()
@@ -1395,8 +1744,15 @@ class KeyboardView @JvmOverloads constructor(
     private fun setPressedIndex(index: Int) {
         pressedKey = keys.getOrNull(index)
         if (pressedIndex == index) return
+        val previous = pressedIndex
         pressedIndex = index
-        invalidate()
+        if (capsuleSkin) {
+            if (previous >= 0) startKeyPressAnim(previous, pressed = false)
+            if (index >= 0) startKeyPressAnim(index, pressed = true)
+            invalidate()
+        } else {
+            invalidate()
+        }
     }
 
     /**
@@ -1431,6 +1787,7 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(voiceDelayListener)
+        clearKeyPressAnims()
         cancelPendingTouch()
         super.onDetachedFromWindow()
     }
@@ -1504,6 +1861,14 @@ class KeyboardView @JvmOverloads constructor(
 
         /** 按下时键帽的放大比例（iOS 式弹跳反馈，只跑 transform） */
         const val PRESSED_SCALE = 1.05f
+
+        /** 粉白胶囊按下缩放（胶囊键压下去而非放大） */
+        const val CAPSULE_PRESSED_SCALE = 0.96f
+        const val CAPSULE_DEPTH_DP = 3f
+        const val CAPSULE_CONTENT_SHADOW_DP = 1.2f
+        const val PRESS_IN_MS = 70L
+        const val PRESS_RELEASE_MS = 150L
+        const val RELEASE_OVERSHOOT = 1.6f
 
         /** 键面副标签（数字提示）的透明度 */
         const val SUB_LABEL_ALPHA = 0.45f

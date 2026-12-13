@@ -3516,10 +3516,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 com.board.ime.settings.AppearanceRadius.KEY.maxDp,
             ) * display.density
         }
-        val themedMetrics = if (keyRadiusOverride != null) {
-            resolved.copy(cornerRadiusPx = keyRadiusOverride)
-        } else {
-            resolved
+        // 圆角优先级：外观显式 > 几何显式（已在 metrics 内）> 配色皮肤自带 > 设计默认
+        val paletteRadius = theme.paletteKeyCornerRadiusPx
+            ?.takeIf { !settingsRepository.geometry(scope).hasCustomRadius }
+        val themedMetrics = when {
+            keyRadiusOverride != null -> resolved.copy(cornerRadiusPx = keyRadiusOverride)
+            paletteRadius != null -> resolved.copy(cornerRadiusPx = paletteRadius)
+            else -> resolved
         }
         metrics = themedMetrics
         binding.keyboardView.applyMetrics(themedMetrics)
@@ -3532,8 +3535,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 if (resolved.alignEnd) Gravity.END else Gravity.CENTER_HORIZONTAL
             val margin = resolved.edgeMarginPx
             floatParams.setMargins(margin, margin, margin, margin)
-            binding.keyboardFloat.background = floatingCard(theme, theme.radiusLarge)
-            binding.keyboardFloat.foreground = trayOverlay(theme, theme.radiusLarge, docked = false)
+            binding.keyboardFloat.background = floatingCard(theme, theme.trayRadiusPx)
+            binding.keyboardFloat.foreground = trayOverlay(theme, theme.trayRadiusPx, docked = false)
+            // outline 跟随背景板形状（粉白胶囊方角 / 其它主题圆角），
+            // 并清掉停靠模式残留的顶角 outline，避免旧圆角裁掉悬浮卡四角
+            binding.keyboardFloat.clipToOutline = true
+            binding.keyboardFloat.outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            binding.keyboardFloat.invalidateOutline()
             // 悬浮键盘是独立玻璃卡片：给一层真实阴影与底板区分（停靠模式保持无阴影）
             binding.keyboardFloat.elevation = 24f * resources.displayMetrics.density
             binding.keyboardRoot.setBackgroundColor(Color.TRANSPARENT)
@@ -3563,7 +3571,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private fun applyDockedCard(view: View, theme: KeyboardTheme) {
         // 停靠顶角用苹果连续圆角（TrayOutline）：名义半径沿用 radiusLarge，
         // 曲线从距角点 1.6r 处离开直边、曲率渐变，不再是普通圆弧的突跳拐点
-        val radius = theme.radiusLarge
+        val radius = theme.trayRadiusPx
         view.background = KeyboardTrayDrawable(
             surfaceColor = theme.keyboardBackground,
             isDark = theme.isDark,

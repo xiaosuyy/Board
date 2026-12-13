@@ -1,0 +1,6 @@
+<!-- 粉白胶囊皮肤专用：圆角小三角（正三角填充），其它主题用 ic_board_* 原版 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FF000000" android:strokeColor="#FF000000" android:strokeWidth="2.4" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M12,8.2 L16.4,15.6 L7.6,15.6 Z" />
+</vector>

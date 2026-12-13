@@ -2,6 +2,9 @@ package com.board.ime.ui.panel
 
 import android.graphics.Color
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Path
+import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.Gravity
 import android.widget.HorizontalScrollView
@@ -44,6 +47,9 @@ class ToolboxView @JvmOverloads constructor(
     )
 
     private val closeSlot = PanelIconSlot(context, PanelIcon.CHEVRON_DOWN)
+    private val capsuleRect = RectF()
+    private val capsuleFaceRect = RectF()
+    private val capsuleClipPath = Path()
     private val row = LinearLayout(context)
     private val scroll = HorizontalScrollView(context)
     private val itemViews = ArrayList<Pair<Action, ToolItemView>>()
@@ -72,6 +78,32 @@ class ToolboxView @JvmOverloads constructor(
         applyTheme(theme)
     }
 
+    /** 粉白胶囊：整条进白色立体胶囊（厚度边 + 投影 + 高光），内容裁剪在胶囊内 */
+    override fun dispatchDraw(canvas: Canvas) {
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor == null || width <= 0 || height <= 0) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        val density = resources.displayMetrics.density
+        capsuleRect.set(
+            8f * density, 5f * density,
+            width - 8f * density, height - 5f * density,
+        )
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            capsuleColor, theme.isDark, density,
+            faceOut = capsuleFaceRect,
+        )
+        val save = canvas.save()
+        capsuleClipPath.reset()
+        val r = capsuleFaceRect.height() / 2f
+        capsuleClipPath.addRoundRect(capsuleFaceRect, r, r, Path.Direction.CW)
+        canvas.clipPath(capsuleClipPath)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+    }
+
     /** 开关型工具（简繁 / 简洁）的开启态高亮 */
     fun setActiveTools(active: Set<ToolId>) {
         itemViews.forEach { (action, view) ->
@@ -86,6 +118,8 @@ class ToolboxView @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         setBackgroundColor(Color.TRANSPARENT)
+        val capsulePad = if (theme.toolbarCapsuleBackground != null) (8f * resources.displayMetrics.density).toInt() else 0
+        setPadding(capsulePad, 0, capsulePad, 0)
         closeSlot.applyTheme(theme)
         itemViews.forEach { it.second.applyTheme(theme) }
         (closeSlot.layoutParams as? LayoutParams)?.let {

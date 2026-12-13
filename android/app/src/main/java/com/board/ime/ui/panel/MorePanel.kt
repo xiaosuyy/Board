@@ -74,6 +74,11 @@ class MorePanel @JvmOverloads constructor(
     private val row = LinearLayout(context)
     private val scroll = HorizontalScrollView(context)
     private val itemViews = ArrayList<ToolItemView>()
+    private val capsuleRect = RectF()
+    private val capsuleFaceRect = RectF()
+    private val capsuleClipPath = android.graphics.Path()
+    private val overlayClipPath = android.graphics.Path()
+    private val overlayClipRect = RectF()
 
     /** 当前布局里的「更多」条目 */
     private var tools: List<ToolId> = emptyList()
@@ -229,6 +234,36 @@ class MorePanel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * 粉白胶囊：「更多」工具区整条进白色立体胶囊（厚度边 + 投影 + 高光），
+     * 与工具栏/候选栏一致；工具横滑裁剪在胶囊左右缘内，不溢到灰底。
+     */
+    override fun dispatchDraw(canvas: Canvas) {
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor == null || width <= 0 || height <= 0) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        val density = resources.displayMetrics.density
+        capsuleRect.set(
+            8f * density, 5f * density,
+            width - 8f * density, height - 5f * density,
+        )
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            capsuleColor, theme.isDark, density,
+            faceOut = capsuleFaceRect,
+        )
+        val save = canvas.save()
+        // 按胶囊面圆角裁剪：方角 clipRect 会在左右缘切出直角、盖住圆角
+        val faceRadius = capsuleFaceRect.height() / 2f
+        capsuleClipPath.reset()
+        capsuleClipPath.addRoundRect(capsuleFaceRect, faceRadius, faceRadius, android.graphics.Path.Direction.CW)
+        canvas.clipPath(capsuleClipPath)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+    }
+
     fun applyTheme(theme: KeyboardTheme) {
         // 落位动画中主题刷新：先完成落位落盘，排序不静默丢失，再套新主题
         if (settling) flushPendingSettle()
@@ -252,20 +287,47 @@ class MorePanel @JvmOverloads constructor(
         }
         // 渐隐遮挡底：⌃ 下实色（托盘本色）→ 右侧 16dp 渐隐带透明，工具滑入时自然淡出被遮。
         // GradientDrawable 三色等距会让实色段短于 ⌃ 宽，用带停靠点的 LinearGradient 精确控制。
-        val bg = theme.keyboardBackground
+        val bg = theme.toolbarCapsuleBackground ?: theme.keyboardBackground
+        val capsuleSkin = theme.toolbarCapsuleBackground != null
         val solidEnd = theme.toolHitSize.toFloat()
         closeOverlay.background = object : android.graphics.drawable.Drawable() {
             private val paint = Paint()
+            private var shaderWidth = -1f
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 if (w <= 0f) return
-                paint.shader = android.graphics.LinearGradient(
-                    0f, 0f, w, 0f,
-                    intArrayOf(bg, bg, bg and 0x00FFFFFF),
-                    floatArrayOf(0f, (solidEnd / w).coerceIn(0f, 1f), 1f),
-                    android.graphics.Shader.TileMode.CLAMP,
-                )
-                canvas.drawRect(bounds, paint)
+                if (w != shaderWidth) {
+                    shaderWidth = w
+                    paint.shader = android.graphics.LinearGradient(
+                        0f, 0f, w, 0f,
+                        intArrayOf(bg, bg, bg and 0x00FFFFFF),
+                        floatArrayOf(0f, (solidEnd / w).coerceIn(0f, 1f), 1f),
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                }
+                if (capsuleSkin) {
+                    // 只盖胶囊面高度，且按胶囊左圆角裁剪：
+                    // 方角矩形从 x=0 铺起会把胶囊左缘圆角盖成方形
+                    val density = resources.displayMetrics.density
+                    val faceTop = 5f * density
+                    val faceBottom = bounds.bottom - 7.5f * density
+                    val faceRadius = (faceBottom - faceTop) / 2f
+                    overlayClipRect.set(
+                        8f * density, faceTop,
+                        bounds.right + faceRadius, faceBottom,
+                    )
+                    overlayClipPath.reset()
+                    overlayClipPath.addRoundRect(
+                        overlayClipRect,
+                        faceRadius, faceRadius, android.graphics.Path.Direction.CW,
+                    )
+                    val save = canvas.save()
+                    canvas.clipPath(overlayClipPath)
+                    canvas.drawRect(bounds, paint)
+                    canvas.restoreToCount(save)
+                } else {
+                    canvas.drawRect(bounds, paint)
+                }
             }
             override fun setAlpha(alpha: Int) { paint.alpha = alpha }
             override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {

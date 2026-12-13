@@ -110,7 +110,27 @@ data class KeyboardTheme(
     val iconSmall: Float,
     val iconMedium: Float,
     val iconLarge: Float,
+
+    // ---- 皮肤专用（粉白胶囊等）；null = 沿用通用配色 ----
+    /** 底行键专用底色（空格 / 符号 / 123 / 中英 / 回车） */
+    @param:ColorInt val bottomKeyBackground: Int? = null,
+    @param:ColorInt val bottomKeyPressedBackground: Int? = null,
+    @param:ColorInt val bottomKeyText: Int? = null,
+    /** 工具栏胶囊条底色；null = 工具栏透明 */
+    @param:ColorInt val toolbarCapsuleBackground: Int? = null,
+    /** 配色主题自带键帽圆角（px）；用户显式圆角（外观/几何）优先于它 */
+    val paletteKeyCornerRadiusPx: Float? = null,
+    /** 皮肤自带可爱手写字体（粉白胶囊）：键面/候选/工具栏/底行文字使用 */
+    val useHandwrittenFont: Boolean = false,
 ) {
+    /**
+     * 键盘背景板（tray）圆角：粉白胶囊皮肤背景板方角铺满（半径 0，
+     * 停靠/悬浮均方角，用户显式键盘圆角也不覆盖皮肤要求）；
+     * 其它主题沿用 [radiusLarge]。
+     */
+    val trayRadiusPx: Float
+        get() = if (toolbarCapsuleBackground != null) 0f else radiusLarge
+
     companion object {
 
         fun from(
@@ -123,6 +143,8 @@ data class KeyboardTheme(
                 com.board.ime.settings.AppearanceConfig.DEFAULT,
             palette: KeyboardPalette = KeyboardPalette.STANDARD,
         ): KeyboardTheme {
+            // 粉白胶囊手写字体后台预热，视图 applyTheme 时大概率已缓存
+            if (palette == KeyboardPalette.CAPSULE) CapsuleFont.get(context)
             val isDark = when (mode) {
                 ThemeMode.SYSTEM -> isSystemNight(context)
                 ThemeMode.LIGHT -> false
@@ -256,7 +278,8 @@ data class KeyboardTheme(
                 ),
                 iconColor = color(paletteColors?.iconColor, R.color.kb_light_icon, R.color.kb_dark_icon),
 
-                keyCornerRadius = dimen(R.dimen.kb_key_corner_radius),
+                keyCornerRadius = paletteColors?.keyCornerRadiusDp?.times(density)
+                    ?: dimen(R.dimen.kb_key_corner_radius),
                 keyGapHorizontal = dimen(R.dimen.kb_key_gap_horizontal),
                 keyGapVertical = dimen(R.dimen.kb_key_gap_vertical),
                 keyHeight = dimen(R.dimen.kb_key_height),
@@ -309,6 +332,12 @@ data class KeyboardTheme(
                 iconSmall = dimen(R.dimen.kb_icon_small),
                 iconMedium = dimen(R.dimen.kb_icon_medium),
                 iconLarge = dimen(R.dimen.kb_icon_large),
+                bottomKeyBackground = paletteColors?.bottomKeyBackground,
+                bottomKeyPressedBackground = paletteColors?.bottomKeyPressedBackground,
+                bottomKeyText = paletteColors?.bottomKeyText,
+                toolbarCapsuleBackground = paletteColors?.toolbarCapsuleBackground,
+                paletteKeyCornerRadiusPx = paletteColors?.keyCornerRadiusDp?.times(density),
+                useHandwrittenFont = paletteColors?.useHandwrittenFont ?: false,
             )
             return base.withOverrides(geometry, appearance, density)
         }

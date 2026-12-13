@@ -65,6 +65,7 @@ class ClipboardHeader @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
+        painter.roundedIcons = theme.toolbarCapsuleBackground != null
         setBackgroundColor(Color.TRANSPARENT)
         textPaint.textSize = theme.clipboardTitleSize
         caretPaint.strokeWidth = theme.clipboardCaretWidth
@@ -143,6 +144,9 @@ class ClipboardHeader @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        theme.toolbarCapsuleBackground?.let { c ->
+            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+        }
 
         drawSlot(canvas, backBounds, Slot.BACK, PanelIcon.BACK)
 
@@ -166,7 +170,7 @@ class ClipboardHeader @JvmOverloads constructor(
 
     /** 搜索框：浅色 pill + 放大镜 + 查询文本（过长时截左边，保证光标处可见） */
     private fun drawSearchField(canvas: Canvas) {
-        pillPaint.color = theme.panelSurface
+        pillPaint.color = if (theme.toolbarCapsuleBackground != null) theme.candidateSelectedBackground else theme.panelSurface
         canvas.drawRoundRect(fieldBounds, theme.radiusMedium, theme.radiusMedium, pillPaint)
 
         val iconSize = theme.iconMedium

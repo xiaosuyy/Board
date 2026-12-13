@@ -109,6 +109,7 @@ class ToolbarView @JvmOverloads constructor(
     private val toolBounds = ArrayList<RectF>()
     private val iconRect = RectF()
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val capsuleRect = RectF()
     private val dragPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
     private var pressedTool = -1
@@ -134,6 +135,8 @@ class ToolbarView @JvmOverloads constructor(
 
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
+        painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.darkMode = theme.isDark
         setBackgroundColor(Color.TRANSPARENT)
         requestLayout()
         invalidate()
@@ -242,6 +245,12 @@ class ToolbarView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
+        // 粉白胶囊等皮肤：整条工具栏是一条立体白色胶囊（分层柔影 +
+        // 底部厚度侧壁 + 顶部高光），与键帽同一套高度语言
+        theme.toolbarCapsuleBackground?.let { capsuleColor ->
+            drawCapsuleBar(canvas, capsuleColor)
+        }
+
         // 结构按钮
         for (index in fixedActions.indices) {
             val action = fixedActions[index]
@@ -259,10 +268,16 @@ class ToolbarView @JvmOverloads constructor(
                 Action.COLLAPSE_KEYBOARD -> PanelIcon.KEYBOARD_HIDE
                 Action.OPEN_MORE -> PanelIcon.MORE
             }
-            if (action == Action.OPEN_MORE && avatar != null) {
+            // 粉白胶囊皮肤：「更多」固定显示形象图（PanelIconPainter 内处理），不被头像替代；
+            // 其它主题恢复原逻辑：有头像画头像，无头像画原更多图标
+            if (action == Action.OPEN_MORE && theme.toolbarCapsuleBackground == null && avatar != null) {
                 drawAvatar(canvas, rect)
             } else {
-                painter.draw(canvas, rect.centerX(), rect.centerY(), theme.toolIconSize, icon, theme.iconColor)
+                // 窄屏热区收窄时形象图同步收小，不压到相邻工具/胶囊缘
+                val iconSize = if (icon == PanelIcon.MORE) {
+                    minOf(theme.toolIconSize, effectiveHitSize() * 0.62f)
+                } else theme.toolIconSize
+                drawToolIcon(canvas, rect.centerX(), rect.centerY(), iconSize, icon, theme.iconColor, pressed = pressed == action)
             }
         }
 
@@ -281,9 +296,10 @@ class ToolbarView @JvmOverloads constructor(
                     pillPaint,
                 )
             }
-            painter.draw(
+            drawToolIcon(
                 canvas, rect.centerX() + shiftX, rect.centerY(), theme.toolIconSize, tool.icon,
                 if (tool in activeTools) theme.accent else theme.iconColor,
+                pressed = pressedTool == index,
             )
         }
 
@@ -292,7 +308,7 @@ class ToolbarView @JvmOverloads constructor(
             dragPaint.color = theme.panelSurfacePressed
             dragPaint.alpha = 255
             canvas.drawCircle(returnX, returnY, theme.toolIconSize * 0.85f, dragPaint)
-            painter.draw(
+            drawToolIcon(
                 canvas, returnX, returnY, theme.toolIconSize * 1.1f, tool.icon,
                 if (tool in activeTools) theme.accent else theme.iconColor,
             )
@@ -310,12 +326,51 @@ class ToolbarView @JvmOverloads constructor(
                     theme.toolIconSize * 0.85f,
                     dragPaint,
                 )
-                painter.draw(
+                drawToolIcon(
                     canvas, dragX, dragY, theme.toolIconSize * 1.1f, tool.icon,
                     if (tool in activeTools) theme.accent else theme.iconColor,
                 )
             }
         }
+    }
+
+
+    /** 粉白胶囊工具栏条：立体胶囊面（柔影 + 厚度侧壁 + 顶部高光） */
+    private fun drawCapsuleBar(canvas: Canvas, capsuleColor: Int) {
+        val density = resources.displayMetrics.density
+        val insetX = 8f * density
+        val insetY = 5f * density
+        capsuleRect.set(insetX, insetY, width - insetX, height - insetY)
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            capsuleColor, theme.isDark, density,
+        )
+    }
+
+    /**
+     * 工具栏图标（粉白胶囊时带浮起投影：先偏移画投影色再画正色；
+     * 按下/拖动时投影收近）。其它主题直接画。
+     */
+    private fun drawToolIcon(
+        canvas: Canvas,
+        centerX: Float,
+        centerY: Float,
+        size: Float,
+        icon: PanelIcon,
+        color: Int,
+        pressed: Boolean = false,
+    ) {
+        if (theme.toolbarCapsuleBackground != null) {
+            val density = resources.displayMetrics.density
+            val shadowColor = if (theme.isDark) {
+                Color.argb(110, 0, 0, 0)
+            } else {
+                Color.argb(42, 110, 70, 90)
+            }
+            val dy = (if (pressed) 0.5f else 1.2f) * density
+            painter.draw(canvas, centerX, centerY + dy, size, icon, shadowColor)
+        }
+        painter.draw(canvas, centerX, centerY, size, icon, color)
     }
 
     // ---------------------------------------------------------------- 触摸
@@ -535,6 +590,16 @@ class ToolbarView @JvmOverloads constructor(
             centerY - bitmap.height * scale / 2f,
         )
         shader.setLocalMatrix(avatarMatrix)
+        if (theme.toolbarCapsuleBackground != null) {
+            pillPaint.color = if (theme.isDark) {
+                Color.argb(70, 0, 0, 0)
+            } else {
+                Color.argb(36, 110, 70, 90)
+            }
+            canvas.drawCircle(
+                centerX, centerY + 1.2f * resources.displayMetrics.density, radius, pillPaint,
+            )
+        }
         avatarPaint.shader = shader
         canvas.drawCircle(centerX, centerY, radius, avatarPaint)
         avatarRingPaint.color = theme.iconColor

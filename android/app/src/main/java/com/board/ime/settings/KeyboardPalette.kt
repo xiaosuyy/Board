@@ -31,6 +31,17 @@ data class PaletteColors(
     @param:ColorInt val panelSurface: Int,
     @param:ColorInt val panelSurfacePressed: Int,
     @param:ColorInt val iconColor: Int,
+    /** 底行键（空格/符号/中英/回车等）专属底色；null 表示沿用普通/功能键色。 */
+    @param:ColorInt val bottomKeyBackground: Int? = null,
+    @param:ColorInt val bottomKeyPressedBackground: Int? = null,
+    /** 底行字色（深色胶囊底行仍浅粉时需深灰字）；null 沿用功能键字色 */
+    @param:ColorInt val bottomKeyText: Int? = null,
+    /** 工具栏胶囊条底色；null 表示不画胶囊条。 */
+    @param:ColorInt val toolbarCapsuleBackground: Int? = null,
+    /** 皮肤自带键帽圆角（dp）；null 表示用默认/用户几何设置。 */
+    val keyCornerRadiusDp: Float? = null,
+    /** 皮肤自带可爱手写字体（粉白胶囊）；false 沿用系统字体。 */
+    val useHandwrittenFont: Boolean = false,
 )
 
 /**
@@ -53,6 +64,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
     SAKURA("樱雪", "樱粉 · 柔和"),
     WISTERIA("紫藤", "雾紫 · 雅致"),
     INKGOLD("墨金", "炭灰 · 琥珀"),
+    CAPSULE("粉白胶囊", "胶囊键帽 · 粉白"),
     ;
 
     /** 当前深浅模式下的完整颜色表；[STANDARD] 返回 null（沿用资源默认） */
@@ -65,6 +77,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             SAKURA -> if (isDark) DARK_SAKURA else LIGHT_SAKURA
             WISTERIA -> if (isDark) DARK_WISTERIA else LIGHT_WISTERIA
             INKGOLD -> if (isDark) DARK_INKGOLD else LIGHT_INKGOLD
+            CAPSULE -> return if (isDark) DARK_CAPSULE else LIGHT_CAPSULE
         }
         return table.resolve(isDark)
     }
@@ -86,6 +99,67 @@ enum class KeyboardPalette(val label: String, val caption: String) {
         private val DARK_WISTERIA = Anchors(c(0xFF13101D), c(0xFF221C2E), c(0xFFA78BF0), c(0xFFEDE8FA), c(0xFF1B1626))
         private val LIGHT_INKGOLD = Anchors(c(0xFFF0F0EB), c(0xFFFFFFFF), c(0xFFA06A18), c(0xFF201F1B), c(0xFFF7F6F1))
         private val DARK_INKGOLD = Anchors(c(0xFF121417), c(0xFF1F2328), c(0xFFD9A443), c(0xFFECEEF1), c(0xFF1A1D21))
+
+
+        // 粉白胶囊：浅灰底 + 白色大圆角胶囊键帽 + 粉色底行 + 白色工具栏胶囊条。
+        // 功能键与字母键同为白色（不压灰），底行单独粉色，故不用锚点推导、显式给全表。
+        private val LIGHT_CAPSULE = PaletteColors(
+            keyboardBackground = c(0xFFE9E9EC),
+            keyBackground = c(0xFFFFFFFF),
+            keyPressedBackground = c(0xFFF0F0F3),
+            functionKeyBackground = c(0xFFFFFFFF),
+            functionKeyPressedBackground = c(0xFFF0F0F3),
+            keyText = c(0xFF2B2B2E),
+            functionKeyText = c(0xFF2B2B2E),
+            accent = c(0xFFC75B7C),
+            accentText = c(0xFFFFFFFF),
+            divider = c(0xFFDEDEE3),
+            panelBackground = c(0xFFE9E9EC),
+            toolbarBackground = c(0xFFE9E9EC),
+            candidateText = c(0xFF2B2B2E),
+            candidateMutedText = c(0xFF8A8A92),
+            candidateSelectedBackground = c(0xFFFBE9EE),
+            candidateSelectedText = c(0xFFB84A6B),
+            panelSurface = c(0xFFFFFFFF),
+            panelSurfacePressed = c(0xFFF0F0F3),
+            iconColor = c(0xFF3A3A3E),
+            bottomKeyBackground = c(0xFFFBE9EE),
+            bottomKeyPressedBackground = c(0xFFF6D7E0),
+            bottomKeyText = c(0xFF2B2B2E),
+            toolbarCapsuleBackground = c(0xFFFFFFFF),
+            keyCornerRadiusDp = 20f,
+            useHandwrittenFont = true,
+        )
+        // 深色 = 浅色整体降低亮度一档（用户指定）：灰底→深灰、白键帽/白胶囊面→浅灰，
+        // 不直接变黑；文字保持深灰，粉底行不变，整体风格与层次与浅色一致。
+        private val DARK_CAPSULE = PaletteColors(
+            keyboardBackground = c(0xFF6B6B73),
+            keyBackground = c(0xFFC6C6CD),
+            keyPressedBackground = c(0xFFB2B2BA),
+            functionKeyBackground = c(0xFFC6C6CD),
+            functionKeyPressedBackground = c(0xFFB2B2BA),
+            keyText = c(0xFF2B2B2E),
+            functionKeyText = c(0xFF2B2B2E),
+            accent = c(0xFFB84A6B),
+            accentText = c(0xFFFFFFFF),
+            divider = c(0xFF83838C),
+            panelBackground = c(0xFF6B6B73),
+            toolbarBackground = c(0xFF6B6B73),
+            candidateText = c(0xFF2B2B2E),
+            candidateMutedText = c(0xFF55555E),
+            candidateSelectedBackground = c(0xFFEACBD6),
+            candidateSelectedText = c(0xFF9E3A58),
+            panelSurface = c(0xFFC6C6CD),
+            panelSurfacePressed = c(0xFFB2B2BA),
+            iconColor = c(0xFF3A3A3E),
+            // 深色模式底行粉色不变：仍浅粉 + 深灰字（用户指定）
+            bottomKeyBackground = c(0xFFFBE9EE),
+            bottomKeyPressedBackground = c(0xFFF6D7E0),
+            bottomKeyText = c(0xFF2B2B2E),
+            toolbarCapsuleBackground = c(0xFFD2D2D9),
+            keyCornerRadiusDp = 20f,
+            useHandwrittenFont = true,
+        )
 
         private fun c(value: Long): Int = value.toInt()
     }

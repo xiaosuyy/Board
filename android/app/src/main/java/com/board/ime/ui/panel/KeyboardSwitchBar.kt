@@ -1,6 +1,9 @@
 package com.board.ime.ui.panel
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Color
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -8,6 +11,7 @@ import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.board.ime.settings.KeyboardKind
+import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
 
 /**
@@ -34,6 +38,9 @@ class KeyboardSwitchBar @JvmOverloads constructor(
     )
 
     private val backSlot = PanelIconSlot(context, PanelIcon.BACK)
+    private val capsuleRect = RectF()
+    private val capsuleFaceRect = RectF()
+    private val capsuleClipPath = Path()
     private val optionViews = ArrayList<TextView>()
     private var options: List<KeyboardKind> = emptyList()
 
@@ -44,6 +51,32 @@ class KeyboardSwitchBar @JvmOverloads constructor(
         backSlot.onSlotClick = { onBack?.invoke() }
         addView(backSlot, LayoutParams(theme.toolHitSize, LayoutParams.MATCH_PARENT))
         applyTheme(theme)
+    }
+
+    /** 粉白胶囊：整条进白色立体胶囊（厚度边 + 投影 + 高光），内容裁剪在胶囊内 */
+    override fun dispatchDraw(canvas: Canvas) {
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor == null || width <= 0 || height <= 0) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        val density = resources.displayMetrics.density
+        capsuleRect.set(
+            8f * density, 5f * density,
+            width - 8f * density, height - 5f * density,
+        )
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            capsuleColor, theme.isDark, density,
+            faceOut = capsuleFaceRect,
+        )
+        val save = canvas.save()
+        capsuleClipPath.reset()
+        val r = capsuleFaceRect.height() / 2f
+        capsuleClipPath.addRoundRect(capsuleFaceRect, r, r, Path.Direction.CW)
+        canvas.clipPath(capsuleClipPath)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
     }
 
     /** 下发另外两种键盘选项（顺序即显示顺序） */
@@ -81,12 +114,18 @@ class KeyboardSwitchBar @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        val capsulePad = if (theme.toolbarCapsuleBackground != null) (8f * resources.displayMetrics.density).toInt() else 0
+        setPadding(capsulePad, 0, capsulePad, 0)
         backSlot.applyTheme(theme)
         (backSlot.layoutParams as? LayoutParams)?.let {
             it.width = theme.toolHitSize
             backSlot.layoutParams = it
         }
+        val optionTypeface = CapsuleFont.resolve(
+            context, theme.useHandwrittenFont, android.graphics.Typeface.DEFAULT, owner = this,
+        ) { if (this.theme.useHandwrittenFont) applyTheme(this.theme) }
         optionViews.forEachIndexed { index, view ->
+            view.typeface = optionTypeface
             view.setTextColor(theme.candidateText)
             view.setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.candidateTextSize * 0.9f)
             // 直接显示文字：透明底与工具栏一致，不用白底药丸；
@@ -103,8 +142,13 @@ class KeyboardSwitchBar @JvmOverloads constructor(
             }
             (view.layoutParams as? LayoutParams)?.let { lp ->
                 lp.marginEnd = if (index < optionViews.lastIndex) theme.spaceXs else 0
-                lp.topMargin = theme.spaceXs
-                lp.bottomMargin = theme.spaceXs
+                val vMargin = if (theme.toolbarCapsuleBackground != null) {
+                    (7f * resources.displayMetrics.density).toInt()
+                } else {
+                    theme.spaceXs
+                }
+                lp.topMargin = vMargin
+                lp.bottomMargin = vMargin
                 view.layoutParams = lp
             }
         }

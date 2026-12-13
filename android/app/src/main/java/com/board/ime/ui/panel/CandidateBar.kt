@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
@@ -20,6 +21,7 @@ import android.widget.TextView
 import com.board.ime.R
 import com.board.ime.engine.Candidate
 import com.board.ime.engine.InputMode
+import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -132,7 +134,14 @@ class CandidateBar @JvmOverloads constructor(
             minWidth: Int,
             padding: Int,
             panelHeight: Int,
+            typeface: Typeface = Typeface.DEFAULT,
         ) {
+            if (chinesePaint.typeface != typeface) {
+                chinesePaint.typeface = typeface
+                englishPaint.typeface = typeface
+                requestLayout()
+                invalidate()
+            }
             var changed = false
             if (chinesePaint.textSize != textSizePx) {
                 chinesePaint.textSize = textSizePx
@@ -254,6 +263,8 @@ class CandidateBar @JvmOverloads constructor(
 
     /** 右侧展开按钮左侧的渐隐画笔：候选在进入按钮区前先淡出，不再用实色遮罩（实色与半透明托盘必然色差） */
     private val hintFadePaint = Paint().apply { style = Paint.Style.FILL }
+    private val capsuleRect = RectF()
+    private val capsuleFaceRect = RectF()
     private var hintFadeShaderKey: Long = Long.MIN_VALUE
 
     init {
@@ -297,7 +308,11 @@ class CandidateBar @JvmOverloads constructor(
     }
 
     fun applyTheme(theme: KeyboardTheme) {
+        row.animate().cancel()
+        row.alpha = 1f
+        row.translationY = 0f
         this.theme = theme
+        painter.roundedIcons = theme.toolbarCapsuleBackground != null
         setBackgroundColor(Color.TRANSPARENT)
         row.setPadding(
             theme.panelHorizontalPadding,
@@ -317,10 +332,13 @@ class CandidateBar @JvmOverloads constructor(
             .coerceAtLeast(theme.candidateChipHeight)
         selectedBackgroundTwoLine = insetChip(selectedBackground!!, twoLineHeight)
 
+        val capsuleTypeface = CapsuleFont.resolve(
+            context, theme.useHandwrittenFont, Typeface.DEFAULT, owner = this,
+        ) { if (this.theme.useHandwrittenFont) applyTheme(this.theme) }
         pillView.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.pinyinTextSize)
             setTextColor(theme.candidateText)
-            typeface = Typeface.DEFAULT
+            typeface = capsuleTypeface
             includeFontPadding = false
             gravity = Gravity.CENTER
             maxLines = 1
@@ -343,6 +361,7 @@ class CandidateBar @JvmOverloads constructor(
                 minWidth = theme.candidateMinWidth,
                 padding = theme.candidatePaddingHorizontal,
                 panelHeight = theme.topPanelHeight,
+                typeface = capsuleTypeface,
             )
             view.layoutParams = (view.layoutParams as LinearLayout.LayoutParams).apply {
                 // 点击区域撑满面板；视觉高度由选中背景的内缩控制
@@ -352,6 +371,7 @@ class CandidateBar @JvmOverloads constructor(
             view.setOnClickListener { onCandidateSelected?.invoke(view.tag as? Int ?: -1) }
         }
         hintView.apply {
+            typeface = capsuleTypeface
             setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.functionKeyTextSize)
             setTextColor(theme.candidateMutedText)
             gravity = Gravity.CENTER_VERTICAL
@@ -449,7 +469,22 @@ class CandidateBar @JvmOverloads constructor(
             } +
             "#" + hint.orEmpty()
         if (key == lastRenderedKey) return
+        val wasEmpty = lastRenderedKey.isNullOrEmpty() || lastRenderedKey == "|#"
         lastRenderedKey = key
+
+        // 粉白胶囊：候选首次出现时整行淡入上浮（120ms）；连打更新不动画，避免闪烁。
+        if (theme.bottomKeyBackground != null && wasEmpty && list.isNotEmpty()) {
+            row.animate().cancel()
+            row.alpha = 0.35f
+            row.translationY = 6f * resources.displayMetrics.density
+            row.animate().alpha(1f).translationY(0f).setDuration(120L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        } else if (list.isEmpty()) {
+            row.animate().cancel()
+            row.alpha = 1f
+            row.translationY = 0f
+        }
 
         // ---- 拼音 pill ----
         // 简洁模式：不显示正在输入的拼音 / 单词，只留候选词
@@ -533,6 +568,21 @@ class CandidateBar @JvmOverloads constructor(
      * 提示画在行尾预留的空带里，不覆盖候选文字、不占用候选点击区域。
      */
     override fun dispatchDraw(canvas: Canvas) {
+        // 粉白胶囊：候选栏整条放进白色立体胶囊（厚度边 + 投影 + 高光），
+        // 固定在可视区（不随横滚移动），与工具栏胶囊条同款
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor != null && width > 0 && height > 0) {
+            val density = resources.displayMetrics.density
+            capsuleRect.set(
+                scrollX + 8f * density, 5f * density,
+                scrollX + width - 8f * density, height - 5f * density,
+            )
+            com.board.ime.ui.CapsuleSurface.draw(
+                canvas, capsuleRect, capsuleRect.height() / 2f,
+                capsuleColor, theme.isDark, density,
+                faceOut = capsuleFaceRect,
+            )
+        }
         // 展开态即使候选暂时为空（删到无候选 / 该段无候选）也必须画 ∧：
         // 否则用户被困在展开态，没有收起入口。
         if (candidates.isEmpty() && !expanded) {
@@ -540,8 +590,7 @@ class CandidateBar @JvmOverloads constructor(
             return
         }
         // 右侧固定「展开全部候选」按钮区：候选滚动到这里之前先被裁掉 + 渐隐，
-        // 按钮下方什么都不铺——托盘原样透出，颜色与整体严格一致。
-        // （旧做法是铺一块实色遮罩：托盘是带透明度的玻璃面，实色块必然比周围深一块。）
+        // 按钮下方什么都不铺——托盘/胶囊面原样透出，颜色与整体严格一致。
         val stripRight = (scrollX + width).toFloat()
         val stripLeft = stripRight - theme.panelHorizontalPadding - actionWidthPx
         val fadeWidth = 16f * resources.displayMetrics.density
@@ -549,25 +598,41 @@ class CandidateBar @JvmOverloads constructor(
         canvas.clipRect(scrollX.toFloat(), 0f, stripLeft, height.toFloat())
         super.dispatchDraw(canvas)
         canvas.restoreToCount(save)
-        // 渐隐带：从透明渐变到托盘本色（带托盘自身透明度），候选字在带内自然淡出
+        // 渐隐带：从透明渐变到背景本色（胶囊皮肤渐变到胶囊面色），候选字在带内自然淡出
+        val fadeBase = capsuleColor ?: theme.keyboardBackground
         val key = (stripLeft.toBits().toLong() shl 32) or
-            (theme.keyboardBackground.toLong() and 0xFFFFFFFFL)
+            (fadeBase.toLong() and 0xFFFFFFFFL)
         if (key != hintFadeShaderKey) {
             hintFadeShaderKey = key
             hintFadePaint.shader = android.graphics.LinearGradient(
                 stripLeft - fadeWidth, 0f, stripLeft, 0f,
                 intArrayOf(
-                    theme.keyboardBackground and 0x00FFFFFF,
-                    theme.keyboardBackground,
+                    fadeBase and 0x00FFFFFF,
+                    fadeBase,
                 ),
                 floatArrayOf(0f, 1f),
                 android.graphics.Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawRect(stripLeft - fadeWidth, 0f, stripLeft, height.toFloat(), hintFadePaint)
+        if (capsuleColor != null) {
+            canvas.drawRect(stripLeft - fadeWidth, capsuleFaceRect.top, stripLeft, capsuleFaceRect.bottom, hintFadePaint)
+        } else {
+            canvas.drawRect(stripLeft - fadeWidth, 0f, stripLeft, height.toFloat(), hintFadePaint)
+        }
         val cx = stripLeft + actionWidthPx / 2f
         val cy = height / 2f
         val icon = if (expanded) PanelIcon.CHEVRON_UP else PanelIcon.CHEVRON_DOWN
+        if (capsuleColor != null) {
+            val shadowColor = if (theme.isDark) {
+                Color.argb(110, 0, 0, 0)
+            } else {
+                Color.argb(42, 110, 70, 90)
+            }
+            painter.draw(
+                canvas, cx, cy + 1.2f * resources.displayMetrics.density,
+                theme.toolIconSize, icon, shadowColor,
+            )
+        }
         painter.draw(canvas, cx, cy, theme.toolIconSize, icon, theme.candidateMutedText)
     }
 

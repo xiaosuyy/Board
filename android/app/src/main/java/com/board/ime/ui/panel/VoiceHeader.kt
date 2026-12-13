@@ -146,6 +146,9 @@ class VoiceHeader @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        theme.toolbarCapsuleBackground?.let { c ->
+            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+        }
         // 整块文字区域的轻量按压反馈（复用现有按压色，不引入新样式）
         if (pressed) {
             pressPaint.color = theme.panelSurfacePressed
