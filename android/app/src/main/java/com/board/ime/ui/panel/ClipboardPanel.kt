@@ -119,6 +119,14 @@ class ClipboardPanel @JvmOverloads constructor(
     private var searching = false
     private var remoteOnly = false
     private var selected: ClipboardSummary? = null
+    /** 编辑态乐观隐藏：连点 × 不误删移上来的下一条 */
+    private val pendingDeleteIds = mutableSetOf<Long>()
+    /** 动作条关闭后触摸锁定截止（uptime），连点不穿透列表上屏 */
+    private var touchLockUntilMs = 0L
+    private var swallowingGesture = false
+    /** 全文加载 token：迟到回调不覆盖新详情 */
+    private var detailToken = 0L
+    private var pendingTheme: KeyboardTheme? = null
 
     /** 最近一次真正画出来的「结构 + 内容」指纹，用来跳过无意义的整树重建 */
     private var renderedKey: String? = null
@@ -164,6 +172,14 @@ class ClipboardPanel @JvmOverloads constructor(
     // ---------------------------------------------------------------- 对外
 
     fun applyTheme(theme: KeyboardTheme) {
+        if (visibility != VISIBLE) {
+            // 隐藏面板延迟刷新，显示时再刷，不卡 applyTheme 首帧
+            pendingTheme = theme
+            this.theme = theme
+            return
+        }
+        pendingTheme = null
+        val savedScrollY = scroll.scrollY
         this.theme = theme
         // 与键盘同色：内容区取代键盘位置，看起来仍像同一个输入法
         setBackgroundColor(Color.TRANSPARENT)
@@ -184,10 +200,17 @@ class ClipboardPanel @JvmOverloads constructor(
         }
         renderedKey = null
         render()
+        if (savedScrollY > 0) scroll.post { scroll.scrollTo(0, savedScrollY) }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) pendingTheme?.let { applyTheme(it) }
     }
 
     fun submit(newItems: List<ClipboardSummary>, counts: ClipboardCounts = this.counts) {
         items = newItems
+        pendingDeleteIds.retainAll(newItems.map { it.id }.toSet())
         this.counts = counts
         // 选中的条目可能已经被删掉
         selected = selected?.let { current -> newItems.firstOrNull { it.id == current.id } }
@@ -197,6 +220,8 @@ class ClipboardPanel @JvmOverloads constructor(
     }
 
     fun setEditMode(value: Boolean) {
+        // 搜索 / 云端筛选下不进编辑（与宿主挡法一致，避免假编辑态）
+        if (value && (searching || remoteOnly)) return
         if (editMode == value) return
         editMode = value
         if (value) mode = Mode.LIST
@@ -206,10 +231,39 @@ class ClipboardPanel @JvmOverloads constructor(
 
     fun isEditing(): Boolean = editMode
 
+    /**
+     * 回到列表态（重开剪贴板时调用）：清动作条 / 全文详情 / 清空确认 /
+     * 图片预览与选中条目，并清搜索 / 云端筛选残留，不停留在上次的临时视图。
+     */
+    fun resetToList() {
+        if (mode == Mode.LIST && selected == null && !editMode &&
+            !searching && !remoteOnly
+        ) {
+            return
+        }
+        releasePreview()
+        detailToken++
+        mode = Mode.LIST
+        selected = null
+        searching = false
+        remoteOnly = false
+        clearIncludePinned = false
+        if (editMode) {
+            editMode = false
+            onEditModeChanged?.invoke(false)
+        }
+        renderedKey = null
+        render()
+    }
+
     /** 搜索状态：同一个内容区，换成「搜索结果」的排版（高度由宿主控制） */
     fun setSearching(value: Boolean) {
         if (searching == value) return
         searching = value
+        if (value && editMode) {
+            editMode = false
+            onEditModeChanged?.invoke(false)
+        }
         mode = Mode.LIST
         selected = null
         renderedKey = null
@@ -222,6 +276,10 @@ class ClipboardPanel @JvmOverloads constructor(
     fun setRemoteOnly(value: Boolean) {
         if (remoteOnly == value) return
         remoteOnly = value
+        if (value && editMode) {
+            editMode = false
+            onEditModeChanged?.invoke(false)
+        }
         mode = Mode.LIST
         selected = null
         renderedKey = null
@@ -329,10 +387,47 @@ class ClipboardPanel @JvmOverloads constructor(
      * 图片 / 文件**完整保留**在数据层与同步链（`ClipboardRepository` / `SyncEngine` / `/file/`），
      * 只是不再在剪贴板 UI 中展示 —— 图片/文件改由「云端资料库」承载。
      */
-    private fun visibleItems(): List<ClipboardSummary> = items.filter { it.contentType.isTextLike }
+    private fun visibleItems(): List<ClipboardSummary> =
+        items.filter { it.contentType.isTextLike && it.id !in pendingDeleteIds }
 
     // 左右滑切换分类页已移除：剪贴板 UI 只有文字，不存在分类页
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = false
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            android.os.SystemClock.uptimeMillis() < touchLockUntilMs
+        ) {
+            swallowingGesture = true
+        }
+        if (swallowingGesture) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP ||
+                ev.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                swallowingGesture = false
+            }
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun lockTouchBriefly() {
+        touchLockUntilMs = android.os.SystemClock.uptimeMillis() + ACTION_TOUCH_LOCK_MS
+    }
+
+    /** 编辑态删除：先乐观隐藏再通知宿主，连点落点不移到下一条 */
+    private fun deleteOptimistically(item: ClipboardSummary) {
+        if (!pendingDeleteIds.add(item.id)) return
+        renderedKey = null
+        render()
+        // 删除失败兜底：3s 后宿主列表里还在就恢复显示
+        postDelayed({
+            if (pendingDeleteIds.remove(item.id) && items.any { it.id == item.id }) {
+                renderedKey = null
+                render()
+            }
+        }, 3_000L)
+        onDelete?.invoke(item)
+    }
 
     // ---------------------------------------------------------------- 渲染
 
@@ -379,7 +474,7 @@ class ClipboardPanel @JvmOverloads constructor(
             append(if (editMode) '1' else '0').append(if (searching) '1' else '0')
             append(if (remoteOnly) '1' else '0').append('|')
             append(selected?.id ?: -1).append('|')
-            visible.forEach { append(it.id).append(',').append(if (it.isPinned) 'p' else '-') }
+            visible.forEach { append(it.id).append(',').append(if (it.isPinned) 'p' else '-').append(if (it.isFavorite) 'f' else '-') }
         }
         val content = buildString {
             append('#')
@@ -388,11 +483,25 @@ class ClipboardPanel @JvmOverloads constructor(
                     .append('/').append(counts.favorite).append('|')
             }
             visible.forEach {
+                // 强指纹（不拼全文）：预览双 hash（不同种子/乘数）+首尾采样，
+                // 同长同 hashCode 的碰撞（如 Aa→BB）也会被第二 hash 区分；
+                // contentHash/contentSize/contentType 入指纹、originType 双 hash 全量计算，
+                // 同 id 内容或来源变化必触发更新
+                val preview = it.preview.orEmpty()
+                var h2 = 5381
+                for (ch in preview) h2 = h2 * 33 + ch.code
+                val originType = it.originType.orEmpty()
                 append(it.id).append(':')
-                append(it.preview.orEmpty()).append(':')
-                append(if (it.isFavorite) 'f' else '-')
-                append(it.origin.name.first())
-                append(it.originType.orEmpty())
+                append(preview.length).append('/').append(preview.hashCode())
+                append('/').append(h2).append('/')
+                append(preview.firstOrNull()?.code ?: -1).append(',')
+                append(preview.lastOrNull()?.code ?: -1).append(':')
+                append(it.contentHash).append(':')
+                append(it.contentSize).append(':')
+                append(it.contentType.name).append(':')
+                append(it.origin.name).append(':')
+                append(originType.length).append('/').append(originType.hashCode())
+                append('/').append(originType.fold(5381) { acc, ch -> acc * 33 + ch.code })
             }
         }
         return structure + content
@@ -451,24 +560,17 @@ class ClipboardPanel @JvmOverloads constructor(
         addRows(sectionItems)
     }
 
+    /** 每条一条整宽长条，单行显示（太长末尾省略号），不再两列卡片网格 */
     private fun addRows(rowItems: List<ClipboardSummary>) {
-        rowItems.chunked(COLUMNS).forEach { chunk ->
-            val row = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+        rowItems.forEach { item ->
+            grid.addView(
+                createCard(item),
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = theme.clipboardGridGap
-                }
-            }
-            chunk.forEachIndexed { index, item -> row.addView(createCard(item), cardParams(index)) }
-            repeat(COLUMNS - chunk.size) { row.addView(View(context), cardParams(chunk.size + it)) }
-            grid.addView(row)
+                },
+            )
         }
     }
-
-    private fun cardParams(index: Int): LayoutParams =
-        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-            if (index > 0) marginStart = theme.clipboardGridGap
-        }
 
     // ---------------------------------------------------------------- 卡片
 
@@ -485,6 +587,13 @@ class ClipboardPanel @JvmOverloads constructor(
     ) {
         var item: ClipboardSummary? = null
 
+        /** 右侧 ⋮/× 按钮（极窄宽时收缩保底，不被挤出卡片） */
+        var actionSlot: View? = null
+
+        /** 徽标是否想显示（实际显隐由 adaptCardWidth 按可用宽决定） */
+        var wantPin: Boolean = false
+        var wantStar: Boolean = false
+
         /** 当前缩略图对应的内容 hash（换条目 / 换图片时据此重新加载） */
         var thumbHash: String? = null
 
@@ -498,7 +607,8 @@ class ClipboardPanel @JvmOverloads constructor(
      * 同时不超过 [THUMBNAIL_MAX_DP]。视觉目标是“提示这是哪张图”，不是卡片主体。
      */
     private fun thumbnailSizePx(): Int {
-        val byCard = theme.clipboardCardMinHeight - theme.clipboardPadding * 2
+        // 长条单行：缩略图不超过条高减上下小边距，不撑高
+        val byCard = theme.clipboardCardMinHeight - theme.spaceS * 2
         val byMax = (THUMBNAIL_MAX_DP * resources.displayMetrics.density).toInt()
         return minOf(byCard, byMax).coerceAtLeast(0)
     }
@@ -528,111 +638,213 @@ class ClipboardPanel @JvmOverloads constructor(
     }
 
     private fun createCard(item: ClipboardSummary): View {
+        // 监听一律读 binder.item（增量更新后是最新条目），不捕获创建时的旧 item
+        lateinit var binder: CardBinder
         val card = LinearLayout(context).apply {
             orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             minimumHeight = theme.clipboardCardMinHeight
             background = cardBackground(false)
-            setPadding(theme.clipboardPadding, theme.clipboardPadding, theme.clipboardPadding, theme.clipboardPadding)
+            setPadding(theme.clipboardPadding, theme.spaceS, theme.spaceS, theme.spaceS)
             isClickable = true
-            setOnClickListener { insert(item) }
+            setOnClickListener { (binder.item ?: item).let { insert(it) } }
             setOnLongClickListener {
-                // 用户主动打开了这条（动作条）→ 视为「已查看」，取消未读保护
-                onItemSeen?.invoke(item.id)
-                selected = item
-                mode = Mode.ACTION
-                renderedKey = null
-                render()
+                // 编辑态只做删除管理，长按不开动作条
+                if (!editMode) openAction(binder.item ?: item)
                 true
             }
         }
 
-        val column = LinearLayout(context).apply {
-            orientation = VERTICAL
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val preview = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.clipboardTextSize)
-            setTextColor(theme.candidateText)
-            maxLines = CARD_MAX_LINES
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        column.addView(preview)
-
-        // 固定 / 收藏 / 来源：结构固定，靠可见性切换（便于增量更新）
-        val badgeRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, theme.spaceXs, 0, 0)
-        }
-        val pinSlot = PanelIconSlot(context, PanelIcon.PIN).apply {
-            applyTheme(theme, theme.accent)
-            setOnClickListener(null)
-            isClickable = false
-        }
-        val starSlot = PanelIconSlot(context, PanelIcon.STAR).apply {
-            applyTheme(theme, theme.accent)
-            setOnClickListener(null)
-            isClickable = false
-        }
-        badgeRow.addView(pinSlot, LayoutParams(theme.clipboardBadgeSize.toInt(), theme.clipboardBadgeSize.toInt()))
-        badgeRow.addView(
-            starSlot,
-            LayoutParams(theme.clipboardBadgeSize.toInt(), theme.clipboardBadgeSize.toInt()).apply {
-                marginStart = theme.spaceXs
-            },
-        )
-        // 来源小字：**每个条目**的小型元信息（本地 / 云端 · Windows）。
-        // 字号比正文小、用现有次要文字颜色，没有图标 / badge / 云朵。
-        // 它和固定 / 收藏共用一个徽标行，卡片高度由「正文 + 这行」自然决定。
-        val originLabel = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.clipboardSectionSize * 0.92f)
-            setTextColor(theme.candidateMutedText)
-            setPadding(theme.spaceS, 0, 0, 0)
-        }
-        badgeRow.addView(originLabel)
-        column.addView(badgeRow)
-        card.addView(column)
-
-        // 图片缩略图：卡片右侧原有的留白区域。默认 GONE → 文字条目尺寸 / 排版完全不变。
-        // 固定正方形 + FIT_CENTER = contain（保持比例、不裁切主体、不超出卡片）。
+        // 图片缩略图：长条左侧小图 + 单行名称；非图片条目 GONE 不占位。
+        // 固定正方形 + FIT_CENTER = contain（保持比例、不裁切主体）。
         val thumb = ImageView(context).apply {
             visibility = GONE
             scaleType = ImageView.ScaleType.FIT_CENTER
             // 点缩略图 = 放大预览；卡片本身的点击行为（插入）保持不变
             isClickable = true
-            setOnClickListener { openPreview(item) }
+            setOnClickListener { openPreview(binder.item ?: item) }
         }
         val thumbSize = thumbnailSizePx()
         card.addView(
             thumb,
-            LayoutParams(thumbSize, thumbSize).apply { marginStart = theme.spaceS },
+            LayoutParams(thumbSize, thumbSize).apply { marginEnd = theme.spaceL },
         )
 
-        val binder = CardBinder(card, preview, pinSlot, starSlot, originLabel, thumb)
+        // 正文单行：太长末尾省略号，绝不撑高长条
+        val preview = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.clipboardTextSize)
+            setTextColor(theme.candidateText)
+            maxLines = 1
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL
+            // 正文保底宽由 adaptCardWidth 按卡片实际宽下发（极窄宽时收缩）；
+            // 首帧测量前先为 0，避免 minWidth 把卡片撑出面板宽
+            minWidth = 0
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        }
+        card.addView(preview)
+
+        // 固定 / 收藏 / 来源标记与正文同行右侧，不再单独占一行撑高
+        // 徽标/来源首帧先隐藏，拿到卡片宽后由 adaptCardWidth 决定显隐，
+        // 极窄宽首帧不溢出、不把 ⋮ 挤出卡片
+        val pinSlot = PanelIconSlot(context, PanelIcon.PIN).apply {
+            applyTheme(theme, theme.accent)
+            setOnClickListener(null)
+            isClickable = false
+            visibility = GONE
+        }
+        val starSlot = PanelIconSlot(context, PanelIcon.STAR).apply {
+            applyTheme(theme, theme.accent)
+            setOnClickListener(null)
+            isClickable = false
+            visibility = GONE
+        }
+        card.addView(
+            pinSlot,
+            LayoutParams(theme.clipboardBadgeSize.toInt(), theme.clipboardBadgeSize.toInt()).apply {
+                marginStart = theme.spaceS
+            },
+        )
+        card.addView(
+            starSlot,
+            LayoutParams(theme.clipboardBadgeSize.toInt(), theme.clipboardBadgeSize.toInt()).apply {
+                marginStart = theme.spaceXs
+            },
+        )
+        // 来源小字：本地 / 云端 · 设备名，次要文字同行显示
+        val originLabel = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, theme.clipboardSectionSize * 0.92f)
+            setTextColor(theme.candidateMutedText)
+            maxLines = 1
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            // 设备名来自同步数据长度不可控：限宽省略，不挤正文、不把 ⋮ 推出屏
+            maxWidth = (ORIGIN_MAX_WIDTH_DP * resources.displayMetrics.density).toInt()
+            includeFontPadding = false
+            setPadding(theme.spaceS, 0, 0, 0)
+            visibility = GONE
+        }
+        card.addView(originLabel)
+
+        binder = CardBinder(card, preview, pinSlot, starSlot, originLabel, thumb)
         binders[item.id] = binder
+        // 极窄宽（悬浮/分屏）自适应：宽度变化时按可用宽收缩/隐藏标记
+        card.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (right - left != oldRight - oldLeft) adaptCardWidth(binder)
+        }
         updateCard(binder, item)
 
-        if (editMode && !searching && !remoteOnly) {
-            card.addView(
-                PanelIconSlot(context, PanelIcon.CLOSE).apply {
-                    applyTheme(theme, theme.candidateMutedText)
-                    contentDescription = "删除这条记录"
-                    onSlotClick = { onDelete?.invoke(item) }
-                },
-                LayoutParams(theme.toolHitSize, theme.toolHitSize),
-            )
+        val actionSlot = if (editMode && !searching && !remoteOnly) {
+            PanelIconSlot(context, PanelIcon.CLOSE).apply {
+                applyTheme(theme, theme.candidateMutedText)
+                contentDescription = "删除这条记录"
+                // 危险动作：长按松手不触发，保留反悔保护
+                dangerousAction = true
+                onSlotClick = { deleteOptimistically(binder.item ?: item) }
+            }
+        } else {
+            // 右侧 ⋮：与长按同一动作条（收藏 / 固定 / 全文 / 删除）
+            PanelIconSlot(context, PanelIcon.MORE_VERTICAL).apply {
+                applyTheme(theme, theme.candidateMutedText)
+                contentDescription = "更多操作"
+                onSlotClick = { if (!editMode) openAction(binder.item ?: item) }
+            }
         }
+        binder.actionSlot = actionSlot
+        card.addView(actionSlot, LayoutParams(theme.toolHitSize, theme.toolHitSize))
         return card
+    }
+
+    /** 打开动作条（长按 / ⋮ 共用）：视为已查看，取消未读保护 */
+    private fun openAction(item: ClipboardSummary) {
+        if (editMode) return
+        onItemSeen?.invoke(item.id)
+        selected = item
+        mode = Mode.ACTION
+        renderedKey = null
+        render()
+    }
+
+    /**
+     * 极窄宽自适应：正文保底宽 + 右侧 ⋮/× 永远保底，剩余宽度依次分给
+     * 固定徽标、收藏徽标、来源小字；不够就先收缩来源（限宽省略），
+     * 再隐藏收藏、固定徽标，绝不把 ⋮ 挤出卡片。
+     * 卡片宽未知（首帧测量前）时可选件一律隐藏，首帧不溢出；
+     * 极端窄宽下正文保底宽与 ⋮ 本身也收缩，总宽不超卡片。
+     */
+    private fun adaptCardWidth(binder: CardBinder) {
+        val card = binder.card
+        val width = card.width
+        if (width <= 0) {
+            if (binder.pinSlot.visibility != GONE) binder.pinSlot.visibility = GONE
+            if (binder.starSlot.visibility != GONE) binder.starSlot.visibility = GONE
+            if (binder.originLabel.visibility != GONE) binder.originLabel.visibility = GONE
+            return
+        }
+        val density = resources.displayMetrics.density
+        val thumbTotalWidth = if (binder.thumb.visibility == VISIBLE) {
+            thumbnailSizePx() + theme.spaceL
+        } else {
+            0
+        }
+        val plan = ClipboardCardWidthLogic.plan(
+            cardWidthPx = width,
+            paddingPx = card.paddingLeft + card.paddingRight,
+            thumbTotalWidthPx = thumbTotalWidth,
+            previewMinDesiredPx = (PREVIEW_MIN_WIDTH_DP * density).toInt(),
+            actionDesiredPx = theme.toolHitSize,
+            badgeWidthPx = theme.clipboardBadgeSize.toInt(),
+            pinMarginPx = theme.spaceS,
+            starMarginPx = theme.spaceXs,
+            originMinPx = (ORIGIN_MIN_WIDTH_DP * density).toInt(),
+            originMaxDesiredPx = (ORIGIN_MAX_WIDTH_DP * density).toInt(),
+            originPaddingPx = theme.spaceS,
+            wantPin = binder.wantPin,
+            wantStar = binder.wantStar,
+        )
+        val pinVisibility = if (plan.showPin) VISIBLE else GONE
+        if (binder.pinSlot.visibility != pinVisibility) binder.pinSlot.visibility = pinVisibility
+        val starVisibility = if (plan.showStar) VISIBLE else GONE
+        if (binder.starSlot.visibility != starVisibility) binder.starSlot.visibility = starVisibility
+        if (plan.originMaxWidthPx <= 0) {
+            if (binder.originLabel.visibility != GONE) binder.originLabel.visibility = GONE
+        } else {
+            if (binder.originLabel.visibility != VISIBLE) binder.originLabel.visibility = VISIBLE
+            if (binder.originLabel.maxWidth != plan.originMaxWidthPx) {
+                binder.originLabel.maxWidth = plan.originMaxWidthPx
+            }
+        }
+        if (binder.preview.minWidth != plan.previewMinWidthPx) {
+            binder.preview.minWidth = plan.previewMinWidthPx
+        }
+        binder.actionSlot?.let { slot ->
+            val lp = slot.layoutParams
+            if (lp != null && lp.width != plan.actionWidthPx) {
+                lp.width = plan.actionWidthPx
+                slot.layoutParams = lp
+            }
+        }
+        if (binder.thumb.visibility == VISIBLE) {
+            val lp = binder.thumb.layoutParams
+            val thumbWidth = (plan.thumbTotalWidthPx - theme.spaceL).coerceAtLeast(0)
+            if (lp != null && lp.width != thumbWidth) {
+                lp.width = thumbWidth
+                binder.thumb.layoutParams = lp
+            }
+        }
     }
 
     /** 只在原 View 上改内容（增量路径也走这里） */
     private fun updateCard(binder: CardBinder, item: ClipboardSummary) {
         binder.item = item
         // 列表不再持有完整内容，只有摘要；完整内容点「全文」时按 id 取
-        binder.preview.text = item.preview.orEmpty()
+        binder.preview.text = item.preview.orEmpty().replace(NEWLINES, " ")
         binder.card.contentDescription = item.preview.orEmpty()
-        binder.pinSlot.visibility = if (item.isPinned) VISIBLE else GONE
-        binder.starSlot.visibility = if (item.isFavorite) VISIBLE else GONE
+        // 徽标显隐由 adaptCardWidth 按可用宽决定，这里只记意愿
+        binder.wantPin = item.isPinned
+        binder.wantStar = item.isFavorite
         // 来源小字：只读 origin（数据层逻辑不变），LOCAL→本地 / CLOUD→云端[ · 设备名]
         // 颜色：本机 = 现有次要灰；云端 = 现有蓝色强调色（不新增颜色、不加图标/背景/字号/间距）
         binder.originLabel.text = ClipboardOriginLabel.of(item.origin, item.originType)
@@ -670,6 +882,9 @@ class ClipboardPanel @JvmOverloads constructor(
 
         val highlight = mode == Mode.ACTION && selected?.id == item.id
         binder.card.background = cardBackground(highlight)
+        // 缩略图显隐已定稿后再按可用宽收缩标记（增量路径卡片已有宽度时生效；
+        // 首次创建宽度为 0，由布局监听在拿到宽度后补跑）
+        adaptCardWidth(binder)
     }
 
     // ---------------------------------------------------------------- 动作条
@@ -702,7 +917,7 @@ class ClipboardPanel @JvmOverloads constructor(
         row.addView(actionButton("全文") { mode = Mode.DETAIL; renderedKey = null; render() })
         row.addView(
             actionButton("删除") {
-                onDelete?.invoke(item)
+                deleteOptimistically(item)
                 selected = null
                 mode = Mode.LIST
                 renderedKey = null
@@ -748,9 +963,16 @@ class ClipboardPanel @JvmOverloads constructor(
         grid.addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         val sizeHint = item.sizeLabel
+        val token = ++detailToken
         onLoadContent?.invoke(item.id) { content ->
+            // token 校验：已切到别的条目/退出详情时迟到回调不覆盖
+            if (token != detailToken || mode != Mode.DETAIL || selected?.id != item.id) {
+                return@invoke
+            }
             body.text = when {
                 content == null -> "内容已不可读（文件可能已被清理）"
+                content.length > MAX_DETAIL_CHARS ->
+                    content.take(MAX_DETAIL_CHARS) + "\n…（内容过长，仅显示前 $MAX_DETAIL_CHARS 字，插入仍为全文）"
                 else -> content
             }
             sectionLabel.text = if (sizeHint.isEmpty()) "完整内容" else "完整内容 · $sizeHint"
@@ -763,7 +985,15 @@ class ClipboardPanel @JvmOverloads constructor(
         }
         row.addView(actionButton("返回") { mode = Mode.LIST; selected = null; renderedKey = null; render() })
         row.addView(actionButton("插到输入框") { insert(item) })
-        footer.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        // 极窄宽时按钮行横滚，不溢出面板
+        footer.addView(
+            HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = OVER_SCROLL_NEVER
+                addView(row, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            },
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+        )
         footer.visibility = VISIBLE
     }
 
@@ -900,13 +1130,23 @@ class ClipboardPanel @JvmOverloads constructor(
                 render()
             },
         )
-        footer.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        footer.addView(
+            HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = OVER_SCROLL_NEVER
+                addView(row, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            },
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+        )
         footer.visibility = VISIBLE
     }
 
     // ---------------------------------------------------------------- 小工具
 
     private fun insert(item: ClipboardSummary) {
+        // 编辑模式只做删除 / 清空管理：点卡片（及详情里的「插到输入框」）一律不上屏，
+        // 避免用户在批量整理时误触把内容打进输入框。
+        if (editMode) return
         onInsert?.invoke(item)
     }
 
@@ -943,7 +1183,12 @@ class ClipboardPanel @JvmOverloads constructor(
         layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginEnd = theme.clipboardGridGap
         }
-        setOnClickListener { action() }
+        setOnClickListener {
+            val before = mode
+            action()
+            // 动作条/详情/确认关闭回列表：300ms 触摸锁定，连点不穿透上屏
+            if (before != Mode.LIST && mode == Mode.LIST) lockTouchBriefly()
+        }
     }
 
     private fun cardBackground(highlight: Boolean): StateListDrawable {
@@ -959,11 +1204,20 @@ class ClipboardPanel @JvmOverloads constructor(
     }
 
     private companion object {
-        const val COLUMNS = 2
-        const val CARD_MAX_LINES = 3
+
+        val NEWLINES = Regex("[\\r\\n]+")
+
+        /** 来源标记最大宽（dp）：超长设备名省略 */
+        const val ORIGIN_MAX_WIDTH_DP = 96f
+
+        /** 来源小字最小可读宽（dp）；可用宽不足时整行隐藏保正文与 ⋮ */
+        const val ORIGIN_MIN_WIDTH_DP = 28f
+
+        /** 正文保底宽（dp） */
+        const val PREVIEW_MIN_WIDTH_DP = 64f
 
         /** 缩略图边长上限（dp）；实际还会被「卡片最小内容高度」再压一次 */
-        const val THUMBNAIL_MAX_DP = 48f
+        const val THUMBNAIL_MAX_DP = 40f
 
         /** 水平切换分类的位移阈值（dp）；达到才切页，避免误触 */
         const val SWITCH_THRESHOLD_DP = 56f
@@ -979,5 +1233,70 @@ class ClipboardPanel @JvmOverloads constructor(
 
         /** 底部瞬时提示的显示时长（毫秒）：约 1.7s，自动消失 */
         const val TRANSIENT_MESSAGE_MS = 1700L
+        const val ACTION_TOUCH_LOCK_MS = 300L
+        const val MAX_DETAIL_CHARS = 50_000
+    }
+}
+
+/** 剪贴板卡片极窄宽分配的纯逻辑（JVM 单测覆盖） */
+internal object ClipboardCardWidthLogic {
+
+    data class Plan(
+        val showPin: Boolean,
+        val showStar: Boolean,
+        /** 来源小字限宽；0 = 隐藏 */
+        val originMaxWidthPx: Int,
+        val previewMinWidthPx: Int,
+        val actionWidthPx: Int,
+        val thumbTotalWidthPx: Int,
+    )
+
+    /**
+     * 分配顺序：内边距 → ⋮/×（极端窄时收缩）→ 缩略图（收缩）→ 正文保底宽
+     * （极端窄时收缩）→ 固定徽标 → 收藏徽标 → 来源小字（限宽/隐藏）。
+     * 任何宽度下固定件总宽不超卡片宽，首帧不溢出。
+     */
+    fun plan(
+        cardWidthPx: Int,
+        paddingPx: Int,
+        thumbTotalWidthPx: Int,
+        previewMinDesiredPx: Int,
+        actionDesiredPx: Int,
+        badgeWidthPx: Int,
+        pinMarginPx: Int,
+        starMarginPx: Int,
+        originMinPx: Int,
+        originMaxDesiredPx: Int,
+        originPaddingPx: Int,
+        wantPin: Boolean,
+        wantStar: Boolean,
+    ): Plan {
+        val inner = (cardWidthPx - paddingPx).coerceAtLeast(0)
+        val actionWidth = minOf(actionDesiredPx, inner).coerceAtLeast(0)
+        val thumbTotal = minOf(thumbTotalWidthPx, (inner - actionWidth).coerceAtLeast(0))
+            .coerceAtLeast(0)
+        val forPreviewAndOptional = (inner - actionWidth - thumbTotal).coerceAtLeast(0)
+        val previewMin = minOf(previewMinDesiredPx, forPreviewAndOptional).coerceAtLeast(0)
+        var avail = forPreviewAndOptional - previewMin
+        // 正文保底宽被压缩时可选件全隐藏，先保正文与 ⋮
+        val squeezed = previewMin < previewMinDesiredPx
+        val showPin = !squeezed && wantPin && avail >= badgeWidthPx + pinMarginPx
+        if (showPin) avail -= badgeWidthPx + pinMarginPx
+        val showStar = !squeezed && wantStar && avail >= badgeWidthPx + starMarginPx
+        if (showStar) avail -= badgeWidthPx + starMarginPx
+        val originAvail = avail - originPaddingPx
+        val originMax = if (!squeezed && originAvail >= originMinPx) {
+            minOf(originMaxDesiredPx, originAvail)
+        } else {
+            0
+        }
+        return Plan(
+            showPin = showPin,
+            showStar = showStar,
+            originMaxWidthPx = originMax,
+            previewMinWidthPx = previewMin,
+            actionWidthPx = actionWidth,
+            thumbTotalWidthPx = thumbTotal,
+        )
     }
 }

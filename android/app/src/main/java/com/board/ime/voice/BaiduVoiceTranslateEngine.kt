@@ -53,58 +53,88 @@ class BaiduVoiceTranslateEngine(
     private var recorder: AudioRecord? = null
     private var recordingThread: Thread? = null
 
-    /** 音频**只在这里**：内存缓冲，上传后立刻丢弃 */
-    private val pcm = ByteArrayOutputStream()
+    /**
+     * 会话代次 + 每会话独立 PCM：取消后上传线程迟到的结果不复活，
+     * 重开新会话也不会被旧线程写进共享缓冲 / 误停录音。
+     * 音频**只在内存**，上传后立刻丢弃。
+     */
+    @Volatile
+    private var generation = 0L
 
     @Volatile
     private var recording = false
 
-    private var fromCode = "zh"
-    private var toCode = "en"
     private var startedAt = 0L
+
+    private fun isCurrent(gen: Long): Boolean = gen == generation
 
     override fun isConfigured(): Boolean = credentialsProvider().isComplete
 
     @SuppressLint("MissingPermission")
     override fun start(language: VoiceLanguage) {
+        val gen = synchronized(lock) { ++generation }
         if (!isConfigured()) {
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.NotConfigured))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.NotConfigured))
             return
         }
         teardown()
         // 说哪种语言 → 译到另一种（中文模式：zh→en；英文模式：en→zh）
-        fromCode = if (language == VoiceLanguage.CHINESE) "zh" else "en"
-        toCode = if (language == VoiceLanguage.CHINESE) "en" else "zh"
-        synchronized(lock) { pcm.reset() }
+        val fromCode = if (language == VoiceLanguage.CHINESE) "zh" else "en"
+        val toCode = if (language == VoiceLanguage.CHINESE) "en" else "zh"
         startedAt = System.currentTimeMillis()
-        if (!startRecording()) return
+        val pcm = ByteArrayOutputStream()
+        sessionPcm = pcm
+        sessionFrom = fromCode
+        sessionTo = toCode
+        if (!startRecording(gen, pcm)) return
         Log.i(TAG, "voice start provider=$displayName")
         // 这条路径没有 partial（要整段上传），先给一个占位提示，避免用户以为没反应
-        emit(VoiceRecognitionEvent.Partial("正在录音…再次点击语音结束"))
+        emit(gen, VoiceRecognitionEvent.Partial("正在录音…再次点击语音结束"))
     }
+
+    /** 当前会话的 PCM 与语言方向（stop 时按代次取走） */
+    @Volatile
+    private var sessionPcm: ByteArrayOutputStream? = null
+    private var sessionFrom = "zh"
+    private var sessionTo = "en"
+
 
     /** 结束录音 → 上传整段音频 → 得到译文 */
     override fun stop() {
         if (!recording) return
+        val gen = generation
         recording = false
         stopRecording()
-        val audio = synchronized(lock) {
-            val bytes = pcm.toByteArray()
-            pcm.reset()
-            bytes
+        val pcm = sessionPcm
+        val audio = if (pcm == null) {
+            ByteArray(0)
+        } else {
+            synchronized(pcm) {
+                val bytes = pcm.toByteArray()
+                pcm.reset()
+                bytes
+            }
         }
         if (audio.isEmpty()) {
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.NoSpeech))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.NoSpeech))
             return
         }
         val credentials = credentialsProvider()
-        Thread({ upload(credentials, audio) }, "board-voice-upload").start()
+        val fromCode = sessionFrom
+        val toCode = sessionTo
+        Thread(
+            { upload(gen, credentials, audio, fromCode, toCode) },
+            "board-voice-upload",
+        ).start()
     }
 
     override fun cancel() {
+        // 先作废代次：上传线程迟到的结果不复活，也不串进新会话
+        synchronized(lock) { generation++ }
         recording = false
         stopRecording()
-        synchronized(lock) { pcm.reset() }
+        sessionPcm?.let { pcm -> synchronized(pcm) { pcm.reset() } }
+        sessionPcm = null
     }
 
     override fun release() {
@@ -115,12 +145,12 @@ class BaiduVoiceTranslateEngine(
     // ---------------------------------------------------------------- 录音
 
     @SuppressLint("MissingPermission")
-    private fun startRecording(): Boolean {
+    private fun startRecording(gen: Long, pcm: ByteArrayOutputStream): Boolean {
         val minBuffer = runCatching {
             AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL, ENCODING)
         }.getOrDefault(-1)
         if (minBuffer <= 0) {
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
             return false
         }
         val record = runCatching {
@@ -134,12 +164,17 @@ class BaiduVoiceTranslateEngine(
         }.getOrNull()
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { record?.release() }
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
             return false
         }
         if (!runCatching { record.startRecording() }.isSuccess) {
             runCatching { record.release() }
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+            return false
+        }
+        if (!isCurrent(gen)) {
+            runCatching { record.stop() }
+            runCatching { record.release() }
             return false
         }
         synchronized(lock) { recorder = record }
@@ -147,18 +182,19 @@ class BaiduVoiceTranslateEngine(
         val maxBytes = MAX_SECONDS * SAMPLE_RATE * 2
         val thread = Thread({
             val buffer = ByteArray(CHUNK_BYTES)
-            while (recording) {
+            while (recording && isCurrent(gen)) {
                 val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
                 if (read <= 0) break
-                synchronized(lock) {
+                synchronized(pcm) {
                     if (pcm.size() + read > maxBytes) {
                         // 官方限制：完整录音 ≤60 秒，到点自动收尾
                         pcm.write(buffer, 0, max(0, maxBytes - pcm.size()))
-                        recording = false
-                        break
+                        if (isCurrent(gen)) recording = false
+                    } else {
+                        pcm.write(buffer, 0, read)
                     }
-                    pcm.write(buffer, 0, read)
                 }
+                if (pcm.size() >= maxBytes) break
             }
         }, "board-voice-record")
         synchronized(lock) { recordingThread = thread }
@@ -188,7 +224,13 @@ class BaiduVoiceTranslateEngine(
 
     // ---------------------------------------------------------------- 上传
 
-    private fun upload(credentials: TranslationCredentials, audio: ByteArray) {
+    private fun upload(
+        gen: Long,
+        credentials: TranslationCredentials,
+        audio: ByteArray,
+        fromCode: String,
+        toCode: String,
+    ) {
         val started = System.currentTimeMillis()
         val outcome: VoiceRecognitionEvent = try {
             val voice = Base64.encodeToString(audio, Base64.NO_WRAP)
@@ -252,7 +294,8 @@ class BaiduVoiceTranslateEngine(
         } finally {
             Log.i(TAG, "voice upload done elapsedMs=${System.currentTimeMillis() - started}")
         }
-        emit(outcome)
+        // 取消 / 重开后迟到的上传结果直接丢弃
+        emit(gen, outcome)
     }
 
     /** `X-Sign = base64(hmac_sha256(密钥, appid + timestamp + voiceBase64))` */
@@ -263,8 +306,8 @@ class BaiduVoiceTranslateEngine(
         return Base64.encodeToString(raw, Base64.NO_WRAP)
     }
 
-    private fun emit(event: VoiceRecognitionEvent) {
-        onEvent?.invoke(event)
+    private fun emit(gen: Long, event: VoiceRecognitionEvent) {
+        if (isCurrent(gen)) onEvent?.invoke(event)
     }
 
     private companion object {

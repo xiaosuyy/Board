@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设置页代码生成控件的稳定 id：Activity 重建（键盘切主题改夜间模式）时
+     框架按 id 保存 / 恢复 view 状态（EditText 文本与选区、ScrollView 位置）。
+     没有稳定 id 时状态无处落，未保存输入直接丢失。 -->
+<resources>
+    <item name="settings_section_scroll" type="id" />
+    <item name="settings_field_webdav_url" type="id" />
+    <item name="settings_field_webdav_user" type="id" />
+    <item name="settings_field_webdav_password" type="id" />
+    <item name="settings_field_webdav_dir" type="id" />
+    <item name="settings_field_baidu_app_id" type="id" />
+    <item name="settings_field_baidu_secret" type="id" />
+    <item name="settings_field_openai_base_url" type="id" />
+    <item name="settings_field_openai_api_key" type="id" />
+    <item name="settings_field_openai_model" type="id" />
+    <item name="settings_field_hex_color" type="id" />
+</resources>

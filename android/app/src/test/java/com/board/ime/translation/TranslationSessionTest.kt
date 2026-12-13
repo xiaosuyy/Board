@@ -20,10 +20,15 @@ class TranslationSessionTest {
 
     private class FakeHost : TranslationSession.Host {
         var inputText: String? = null
+        var incomplete = false
         var shown = false
         var hidden = false
         var replaced: String? = null
+        var replaceOutcome: TranslationReplaceOutcome = TranslationReplaceOutcome.Success
+        var lastPartialPrefix: String? = null
         var copied: String? = null
+        var copySucceeds = true
+        val notifications = mutableListOf<String>()
         val renders = mutableListOf<Render>()
 
         data class Render(
@@ -52,14 +57,33 @@ class TranslationSessionTest {
             renders += Render(state, sourceText, resultText, message)
         }
 
-        override fun currentInputText(): String? = inputText
-
-        override fun replaceCurrentInput(text: String) {
-            replaced = text
+        override fun currentInputAnchor(): TranslationAnchor? = inputText?.let {
+            TranslationAnchor(
+                sourceText = it,
+                selected = false,
+                beforeText = it,
+                afterText = "",
+                incomplete = incomplete,
+            )
         }
 
-        override fun copyToClipboard(text: String) {
-            copied = text
+        override fun replaceCurrentInput(
+            anchor: TranslationAnchor,
+            text: String,
+            partialPrefix: String?,
+        ): TranslationReplaceOutcome {
+            lastPartialPrefix = partialPrefix
+            if (replaceOutcome is TranslationReplaceOutcome.Success) replaced = text
+            return replaceOutcome
+        }
+
+        override fun copyToClipboard(text: String): Boolean {
+            if (copySucceeds) copied = text
+            return copySucceeds
+        }
+
+        override fun notify(message: String) {
+            notifications += message
         }
 
         val last: Render get() = renders.last()
@@ -100,9 +124,10 @@ class TranslationSessionTest {
         subject.open()
 
         assertTrue(host.shown)
-        assertEquals(TranslationUiState.IDLE, subject.state)
+        // 打开后停顿自动翻译：已进入 LOADING，但延迟未到、尚未调用 provider
+        assertEquals(TranslationUiState.LOADING, subject.state)
         assertEquals("你好", host.last.sourceText)
-        assertEquals("打开面板不得发起任何网络请求", 0, provider.calls)
+        assertEquals("延迟未到不得发起网络请求", 0, provider.calls)
     }
 
     @Test
@@ -247,6 +272,117 @@ class TranslationSessionTest {
         // 官方表里没有的码不猜含义，保留原始码方便排查
         assertEquals("翻译服务返回错误（99999）", translateProviderMessage("99999"))
         assertEquals("翻译服务返回了错误", translateProviderMessage(null))
+    }
+
+    @Test
+    fun replaceAnchorChangedKeepsResult() {
+        val host = FakeHost().apply { inputText = "你好" }
+        val subject = session(host, MockTranslationProvider())
+        subject.open()
+        subject.translate()
+        host.replaceOutcome = TranslationReplaceOutcome.AnchorChanged
+
+        subject.replaceInput()
+
+        // 原文已变化：不关面板、不丢译文，可复制
+        assertFalse(host.hidden)
+        assertTrue(subject.hasResult())
+        assertEquals(TranslationUiState.RESULT, subject.state)
+        assertTrue(host.notifications.isNotEmpty())
+        subject.copyResult()
+        assertEquals("[English] 你好", host.copied)
+    }
+
+    @Test
+    fun replaceCommitFailedKeepsResultAndRetriesWithPartialPrefix() {
+        val host = FakeHost().apply { inputText = "你好" }
+        val subject = session(host, MockTranslationProvider())
+        subject.open()
+        subject.translate()
+        host.replaceOutcome = TranslationReplaceOutcome.CommitFailed(3)
+
+        subject.replaceInput()
+
+        assertFalse(host.hidden)
+        assertTrue("提交失败不得丢译文", subject.hasResult())
+        assertNull(host.replaced)
+
+        // 重试：把已上屏前缀交给宿主作新锚点，成功后才关闭
+        host.replaceOutcome = TranslationReplaceOutcome.Success
+        subject.replaceInput()
+        assertEquals("[En", host.lastPartialPrefix)
+        assertEquals("[English] 你好", host.replaced)
+        assertTrue(host.hidden)
+        assertFalse(subject.hasResult())
+    }
+
+    @Test
+    fun copyFailureKeepsResultAndNotifies() {
+        val host = FakeHost().apply {
+            inputText = "你好"
+            copySucceeds = false
+        }
+        val subject = session(host, MockTranslationProvider())
+        subject.open()
+        subject.translate()
+
+        subject.copyResult()
+
+        assertNull(host.copied)
+        assertTrue(subject.hasResult())
+        assertTrue(host.notifications.isNotEmpty())
+    }
+
+    @Test
+    fun incompleteAnchorIsNotTranslated() {
+        val host = FakeHost().apply {
+            inputText = "很长的文本"
+            incomplete = true
+        }
+        val provider = CountingProvider(
+            TranslationOutcome.Success(
+                TranslationResult("x", TranslationLanguage.AUTO, TranslationLanguage.ENGLISH),
+            ),
+        )
+        val subject = session(host, provider)
+
+        subject.open()
+        subject.translate()
+
+        assertEquals(TranslationUiState.ERROR, subject.state)
+        assertEquals("截断原文不得拿去翻译", 0, provider.calls)
+        assertFalse(subject.hasResult())
+    }
+
+    @Test
+    fun staleResultAfterCloseAndReopenIsDropped() {
+        val host = FakeHost().apply { inputText = "你好" }
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slowProvider = object : TranslationProvider {
+            override val displayName: String = "慢服务"
+            override fun isConfigured(): Boolean = true
+            override suspend fun translate(request: TranslationRequest): TranslationOutcome {
+                // 模拟吞掉取消异常的 provider：取消后仍迟到返回
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    gate.await()
+                }
+                return TranslationOutcome.Success(
+                    TranslationResult("旧译文", TranslationLanguage.AUTO, TranslationLanguage.ENGLISH),
+                )
+            }
+        }
+        val subject = session(host, slowProvider)
+        subject.open()
+        subject.translate()
+        assertEquals(TranslationUiState.LOADING, subject.state)
+
+        subject.close()
+        host.inputText = "世界"
+        subject.open()
+        gate.complete(Unit)
+
+        assertFalse("旧会话译文不得串进新会话", subject.hasResult())
+        assertEquals("世界", host.last.sourceText)
     }
 
     @Test

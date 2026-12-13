@@ -407,7 +407,26 @@ class CandidateBar @JvmOverloads constructor(
         composing = ""
         statusText = null
         lastRenderedKey = null
+        // 输入框切换 / 失去焦点后回到行首：否则下次组词 pill 恰好相同（或无 pill 的
+        // 联想候选）时横滚位置会残留在旧位置，首选候选不在可视区。
+        lastPill = null
+        lastSegmentFocus = -1
+        scrollTo(0, 0)
         renderInternal()
+    }
+
+    /** 上一次的拆解焦点段下标（-1 = 不在拆解态） */
+    private var lastSegmentFocus = -1
+
+    /**
+     * 拆解焦点段变化（点段切换 / 选完一段自动推进）时横滚回行首：
+     * 候选已换成新焦点段的，但 pill（混合串）可能不变，
+     * 只靠 pill 变化回首会让新候选停留在旧的横滚位置。
+     */
+    fun setSegmentFocus(index: Int) {
+        if (index == lastSegmentFocus) return
+        lastSegmentFocus = index
+        if (index >= 0) scrollTo(0, 0)
     }
 
     private fun renderInternal() {
@@ -514,7 +533,9 @@ class CandidateBar @JvmOverloads constructor(
      * 提示画在行尾预留的空带里，不覆盖候选文字、不占用候选点击区域。
      */
     override fun dispatchDraw(canvas: Canvas) {
-        if (candidates.isEmpty()) {
+        // 展开态即使候选暂时为空（删到无候选 / 该段无候选）也必须画 ∧：
+        // 否则用户被困在展开态，没有收起入口。
+        if (candidates.isEmpty() && !expanded) {
             super.dispatchDraw(canvas)
             return
         }
@@ -559,7 +580,7 @@ class CandidateBar @JvmOverloads constructor(
      * [HorizontalScrollView]（横向滑动不受影响）。
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val inActionStrip = candidates.isNotEmpty() &&
+        val inActionStrip = (candidates.isNotEmpty() || expanded) &&
             ev.x >= width - theme.panelHorizontalPadding - actionWidthPx
         if (inActionStrip) {
             when (ev.actionMasked) {

@@ -30,7 +30,7 @@ internal class ToolItemView @JvmOverloads constructor(
             field = value
             invalidate()
         }
-    var onDragStart: ((Int) -> Unit)? = null
+    var onDragStart: ((Int, Float, Float) -> Unit)? = null
     var onDragMove: ((Int, Float, Float) -> Unit)? = null
     var onDragEnd: ((Int, Float, Float) -> Unit)? = null
 
@@ -52,13 +52,16 @@ internal class ToolItemView @JvmOverloads constructor(
     private var dragging = false
     private var downX = 0f
     private var downY = 0f
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val longPress = Runnable {
         if (!dragging && onDragStart != null) {
             dragging = true
             parent?.requestDisallowInterceptTouchEvent(true)
-            onDragStart?.invoke(0)
+            onDragStart?.invoke(0, downRawX, downRawY)
             invalidate()
         }
     }
@@ -77,7 +80,7 @@ internal class ToolItemView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (pressed && !dragging) {
+        if (pressed || dragging) {
             pressedPaint.color = theme.panelSurfacePressed
             canvas.drawRoundRect(
                 0f,
@@ -92,7 +95,7 @@ internal class ToolItemView @JvmOverloads constructor(
 
         val color = if (active) theme.accent else theme.iconColor
         textPaint.color = color
-        val alpha = if (dragging) 120 else 255
+        val alpha = 255
 
         val metrics = textPaint.fontMetrics
         val labelHeight = metrics.descent - metrics.ascent
@@ -121,11 +124,25 @@ internal class ToolItemView @JvmOverloads constructor(
     private fun withAlpha(color: Int, alpha: Int): Int =
         (color and 0x00FFFFFF) or (alpha shl 24)
 
+    /** 主手指的屏幕坐标（第二根手指按下后 event.rawX 仍指 pointer 0，不能直接用） */
+    private fun activeRawX(event: MotionEvent): Float {
+        val index = event.findPointerIndex(activePointerId)
+        return if (index >= 0) event.getX(index) + (event.rawX - event.x) else event.rawX
+    }
+
+    private fun activeRawY(event: MotionEvent): Float {
+        val index = event.findPointerIndex(activePointerId)
+        return if (index >= 0) event.getY(index) + (event.rawY - event.y) else event.rawY
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
                 downX = event.x
                 downY = event.y
+                downRawX = event.rawX
+                downRawY = event.rawY
                 pressed = true
                 invalidate()
                 if (onDragStart != null) handler.postDelayed(longPress, LONG_PRESS_MS)
@@ -133,7 +150,7 @@ internal class ToolItemView @JvmOverloads constructor(
 
             MotionEvent.ACTION_MOVE -> {
                 if (dragging) {
-                    onDragMove?.invoke(0, event.rawX, event.rawY)
+                    onDragMove?.invoke(0, activeRawX(event), activeRawY(event))
                     return true
                 }
                 val moved = (event.x - downX) * (event.x - downX) + (event.y - downY) * (event.y - downY)
@@ -150,10 +167,28 @@ internal class ToolItemView @JvmOverloads constructor(
                 }
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                // 第二根手指抬起不结束拖动；主手指抬起才算放下
+                if (event.getPointerId(event.actionIndex) != activePointerId) return true
+                handler.removeCallbacks(longPress)
+                pressed = false
+                if (dragging) {
+                    dragging = false
+                    onDragEnd?.invoke(0, activeRawX(event), activeRawY(event))
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                invalidate()
+                return true
+            }
+
             MotionEvent.ACTION_UP -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 handler.removeCallbacks(longPress)
                 if (dragging) {
-                    onDragEnd?.invoke(0, event.rawX, event.rawY)
+                    dragging = false
+                    pressed = false
+                    onDragEnd?.invoke(0, activeRawX(event), activeRawY(event))
+                    invalidate()
                     return true
                 }
                 val inside = event.x >= 0 && event.y >= 0 && event.x <= width && event.y <= height
@@ -166,11 +201,14 @@ internal class ToolItemView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 handler.removeCallbacks(longPress)
                 pressed = false
                 if (dragging) {
+                    dragging = false
                     // 取消不是放下：走 onDragCancel 只清理，不提交排序 / 移动
                     onDragCancel?.invoke(0)
+                    invalidate()
                     return true
                 }
                 invalidate()
@@ -185,6 +223,20 @@ internal class ToolItemView @JvmOverloads constructor(
             pressed = false
             invalidate()
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        handler.removeCallbacks(longPress)
+        // 清拖动态残留：重挂后不残留按压高亮，长按计时/主手指不指向旧手势；
+        // 拖动中被摘下按取消处理（只清理、不提交排序），宿主已清拖动态时为无操作
+        pressed = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        if (dragging) {
+            dragging = false
+            onDragCancel?.invoke(0)
+        }
+        invalidate()
+        super.onDetachedFromWindow()
     }
 
     override fun performClick(): Boolean {

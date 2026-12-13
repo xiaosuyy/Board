@@ -189,6 +189,13 @@ interface ClipboardDao {
     @Query("UPDATE clipboard_item SET isFavorite = :favorite, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateFavorite(id: Long, favorite: Boolean, updatedAt: Long)
 
+    /** 原子翻转：连点不读旧快照，翻转次数与点击次数一致 */
+    @Query("UPDATE clipboard_item SET isPinned = NOT isPinned, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun togglePinned(id: Long, updatedAt: Long)
+
+    @Query("UPDATE clipboard_item SET isFavorite = NOT isFavorite, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun toggleFavorite(id: Long, updatedAt: Long)
+
     /** 把一条记录从内联切换成文件（或反过来） */
     @Query(
         "UPDATE clipboard_item SET content = :content, contentStorage = :storage, " +
@@ -270,7 +277,8 @@ interface ClipboardDao {
         const val SUMMARY_COLUMNS =
             "SELECT id, preview, contentType, contentHash, contentSize, contentStorage, " +
                 "contentFilePath, origin, originType, isPinned, isFavorite, isDeleted, " +
-                "createdAt, updatedAt, remoteCurrent FROM clipboard_item"
+                // deletedAt：墓碑判定用（命中已删行能不能复活）；列早就存在，无需迁移
+                "createdAt, updatedAt, remoteCurrent, deletedAt FROM clipboard_item"
 
         /**
          * 搜索匹配条件。

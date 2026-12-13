@@ -8,21 +8,18 @@ import com.board.ime.BuildConfig
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.Locale
 import org.json.JSONObject
 
 /**
- * 更新包下载通道。
+ * 更新包下载通道（自动测速选最快，不再让用户选，也不再落盘保存选择）。
  *
  * 检查更新始终直连 GitHub API；gh-proxy 只改写 GitHub Release 资产的下载地址。
  */
 enum class UpdateDownloadSource(
-    val label: String,
-    val storageValue: String,
     private val proxyPrefix: String?,
 ) {
-    GITHUB("GitHub", "github", null),
-    GH_PROXY("gh-proxy", "ghproxy", "https://gh-proxy.com/");
+    GITHUB(null),
+    GH_PROXY("https://gh-proxy.com/");
 
     fun routedDownloadUrl(url: String): String {
         val prefix = proxyPrefix ?: return url
@@ -33,12 +30,6 @@ enum class UpdateDownloadSource(
 
     companion object {
         private val GITHUB_DOWNLOAD_HOSTS = setOf("github.com", "objects.githubusercontent.com")
-
-        fun fromStorage(value: String?): UpdateDownloadSource =
-            when (value?.trim()?.lowercase(Locale.ROOT)) {
-                GH_PROXY.storageValue, "gh-proxy", "gh_proxy" -> GH_PROXY
-                else -> GITHUB
-            }
     }
 }
 

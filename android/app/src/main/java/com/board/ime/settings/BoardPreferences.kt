@@ -163,8 +163,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
         set(value) = prefs.edit().putString(KEY_SHUANGPIN, value.name).apply()
 
     /**
-     * 模糊音总开关：开 = 12 组全开（含简拼 / 拼写容错 / 按键容错），
-     * 关 = 全部关闭。默认开。
+     * 模糊音总开关：开 = 12 组全开（含简拼 / 拼写容错 / 按键容错）；
+     * 关 = 模糊音与拼写 / 按键纠错全部关闭，但**简拼保留**——简拼是
+     * 正常输入方式（bjdx → 北京大学），不是模糊音，关模糊音不该把它杀掉。
+     * 默认开。
      *
      * 旧版是 12 组单独开关（[KEY_RIME_FUZZY_GROUPS] 存 key 集合）：
      * 首次读取时按旧设置迁移——旧版开过任意一组视为开，全关视为关，
@@ -180,9 +182,17 @@ class BoardPreferences(context: Context) : SyncContentGate {
         }
         set(value) = prefs.edit().putBoolean(KEY_FUZZY_ENABLED, value).apply()
 
-    /** 当前生效的拼写运算分组（由 [fuzzyEnabled] 总开关决定） */
+    /**
+     * 当前生效的拼写运算分组（由 [fuzzyEnabled] 总开关决定）。
+     * 关时只留简拼：模糊音 9 组 + 拼写容错 + 按键容错全部去掉，
+     * librime 原生纠错（enable_correction）由 RimeSchemaBuilder 同步关掉。
+     */
     val rimeFuzzyGroups: Set<String>
-        get() = if (fuzzyEnabled) RimeFuzzyGroup.all() else emptySet()
+        get() = if (fuzzyEnabled) {
+            RimeFuzzyGroup.all()
+        } else {
+            setOf(RimeFuzzyGroup.ABBREVIATION.key)
+        }
 
     /** 敏感剪贴板内容（验证码 / 密码）是否不写入历史 */
     var skipSensitiveClipboard: Boolean
@@ -206,6 +216,10 @@ class BoardPreferences(context: Context) : SyncContentGate {
      * 设置页显示值、落盘值、输入法读到的值三者永远一致；
      * 旧版本存的零碎值（如 373）首次读取时就地改写成最近档位。
      */
+    /** [voiceLongPressDelayMs] 的存储 key（KeyboardView 监听改动即时生效用） */
+    val voiceLongPressKey: String
+        get() = KEY_VOICE_LONG_PRESS_MS
+
     var voiceLongPressDelayMs: Int
         get() {
             val raw = prefs.getInt(KEY_VOICE_LONG_PRESS_MS, VoiceLongPressDelay.DEFAULT_MS)
@@ -334,9 +348,6 @@ class BoardPreferences(context: Context) : SyncContentGate {
         hiddenLibraryHashes = current - hash
     }
 
-    fun isLibraryHashHidden(hash: String): Boolean =
-        hash.isNotBlank() && hiddenLibraryHashes.contains(hash)
-
     fun registerListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
@@ -382,7 +393,6 @@ class BoardPreferences(context: Context) : SyncContentGate {
         const val KEY_TRANSLATION_SOURCE = "translation_source_language"
         const val KEY_TRANSLATION_TARGET = "translation_target_language"
         const val KEY_DEVELOPER = "developer_mode"
-        const val KEY_UPDATE_SOURCE = "update_download_source"
         const val KEY_TOOLBAR_TOOLS = "toolbar_tools"
         const val KEY_MORE_TOOLS = "more_tools"
         const val KEY_TOOLBAR_DEFAULT_V2 = "toolbar_default_v2"
@@ -408,5 +418,24 @@ object VoiceLongPressDelay {
     fun canonical(ms: Int): Int {
         val clamped = ms.coerceIn(MIN_MS, MAX_MS)
         return MIN_MS + ((clamped - MIN_MS + STEP_MS / 2) / STEP_MS) * STEP_MS
+    }
+}
+
+/**
+ * 「汉字与字母 / 数字之间自动加空格」合并开关的显示语义（纯逻辑，便于单测）。
+ *
+ * 底层是字母 / 数字两个独立开关（旧版本 / 同步可能只开一个）。
+ * 合并开关若按「两者都开才显示开」，半开状态会显示关闭却实际在加空格，
+ * 文案与行为对不上。改为：任一开即显示开，半开时副标题如实说明；
+ * 用户关一次 = 两者都关，再开 = 两者都开，回到一致状态。
+ */
+object AutoSpaceSwitch {
+    fun checked(letters: Boolean, digits: Boolean): Boolean = letters || digits
+
+    /** 半开时的说明；全开 / 全关不需要说明 */
+    fun subtitle(letters: Boolean, digits: Boolean): String? = when {
+        letters && !digits -> "当前仅汉字与字母之间生效；关闭后再开启将字母与数字都开"
+        digits && !letters -> "当前仅汉字与数字之间生效；关闭后再开启将字母与数字都开"
+        else -> null
     }
 }

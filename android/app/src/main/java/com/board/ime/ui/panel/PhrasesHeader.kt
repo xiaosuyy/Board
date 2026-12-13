@@ -54,6 +54,7 @@ class PhrasesHeader @JvmOverloads constructor(
 
         addView(addView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
 
+        backSlot.contentDescription = "返回"
         backSlot.onSlotClick = { onBack?.invoke() }
         addView.setOnClickListener { onAdd?.invoke() }
 

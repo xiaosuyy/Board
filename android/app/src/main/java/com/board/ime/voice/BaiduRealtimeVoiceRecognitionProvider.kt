@@ -59,6 +59,15 @@ class BaiduRealtimeVoiceRecognitionProvider(
     @Volatile
     private var finishing = false
 
+    /**
+     * 会话代次：取消 / 重开后旧 socket、旧录音线程、旧收尾定时器的
+     * 回调全部作废，不串进新会话、不误杀新会话。
+     */
+    @Volatile
+    private var generation = 0L
+
+    private fun isCurrent(gen: Long): Boolean = gen == generation
+
     /** 文本组装：partial 覆盖、段级 final 只追加一次（见 VoiceTranscriptAssembler） */
     private val transcript = VoiceTranscriptAssembler()
     private var startedAt = 0L
@@ -71,12 +80,14 @@ class BaiduRealtimeVoiceRecognitionProvider(
 
     @SuppressLint("MissingPermission")
     override fun start(language: VoiceLanguage) {
+        // 先作废上一轮（代次 +1），再清理其残留（麦克风 / socket）
+        val gen = synchronized(lock) { ++generation }
         val credentials = credentialsProvider()
         if (!credentials.isComplete) {
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.NotConfigured))
+            emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.NotConfigured))
             return
         }
-        // 先确保没有上一轮残留（麦克风 / socket）
+        endHandler.removeCallbacksAndMessages(null)
         teardown(closeSocket = true)
 
         synchronized(lock) {
@@ -89,12 +100,13 @@ class BaiduRealtimeVoiceRecognitionProvider(
 
         val sn = UUID.randomUUID().toString()
         val request = Request.Builder().url("$WSS_ENDPOINT?sn=$sn").build()
-        val socket = client.newWebSocket(request, listener(language, credentials))
+        val socket = client.newWebSocket(request, listener(gen, language, credentials))
         synchronized(lock) { webSocket = socket }
         Log.i(TAG, "voice start provider=$displayName devPid=${language.devPid}")
     }
 
     override fun stop() {
+        val gen = generation
         val wasActive = synchronized(lock) {
             if (!sessionActive || finishing) false else {
                 finishing = true
@@ -107,19 +119,21 @@ class BaiduRealtimeVoiceRecognitionProvider(
         stopRecording()
         runCatching { webSocket?.send(FINISH_FRAME) }
         // 告诉 UI：正在收尾（麦克风保持显示，不出现对勾）
-        emit(VoiceRecognitionEvent.Stopping(transcript.displayText))
+        emit(gen, VoiceRecognitionEvent.Stopping(synchronized(lock) { transcript.displayText }))
         Log.i(TAG, "voice user stop, waiting for final")
         // 兜底：服务端若没主动断开，也在合理时间内收尾
         endHandler.removeCallbacksAndMessages(null)
-        endHandler.postDelayed({ finishSession() }, ENDING_GRACE_MS)
+        endHandler.postDelayed({ finishSession(gen) }, ENDING_GRACE_MS)
     }
 
     /**
      * 会话真正结束（用户已点停止，且服务端收尾完成/超时）：
      * 这时才有资格进入 RESULT。
      */
-    private fun finishSession() {
+    private fun finishSession(gen: Long) {
+        if (!isCurrent(gen)) return
         val active = synchronized(lock) {
+            if (!isCurrent(gen)) return
             val was = sessionActive
             sessionActive = false
             finishing = false
@@ -127,21 +141,26 @@ class BaiduRealtimeVoiceRecognitionProvider(
         }
         if (!active) return
         endHandler.removeCallbacksAndMessages(null)
-        val text = transcript.settledText.ifEmpty { transcript.displayText }
+        val text = synchronized(lock) { transcript.settledText.ifEmpty { transcript.displayText } }
         teardown(closeSocket = true)
+        // 终局事件交付后作废本代次：迟到消息不再产生第二个结果
+        synchronized(lock) { if (isCurrent(gen)) generation++ }
         if (text.isNotEmpty()) {
             Log.i(TAG, "voice session end chars=${text.length} segment=$segmentIndex")
-            emit(VoiceRecognitionEvent.Final(text))
+            onEvent?.invoke(VoiceRecognitionEvent.Final(text))
         } else {
-            emit(VoiceRecognitionEvent.Failed(VoiceFailure.NoSpeech))
+            onEvent?.invoke(VoiceRecognitionEvent.Failed(VoiceFailure.NoSpeech))
         }
     }
 
     override fun cancel() {
+        // 先作废代次并撤掉收尾定时器：取消后旧结果不复活、不误杀新会话
         synchronized(lock) {
+            generation++
             sessionActive = false
             finishing = false
         }
+        endHandler.removeCallbacksAndMessages(null)
         runCatching { webSocket?.send(CANCEL_FRAME) }
         runCatching { webSocket?.close(NORMAL_CLOSE, "cancel") }
         teardown(closeSocket = true)
@@ -150,28 +169,35 @@ class BaiduRealtimeVoiceRecognitionProvider(
     override fun release() {
         onEvent = null
         synchronized(lock) {
+            generation++
             sessionActive = false
             finishing = false
         }
+        endHandler.removeCallbacksAndMessages(null)
         teardown(closeSocket = true)
     }
 
     // ---------------------------------------------------------------- 内部
 
-    private fun listener(language: VoiceLanguage, credentials: VoiceCredentials) =
+    private fun listener(gen: Long, language: VoiceLanguage, credentials: VoiceCredentials) =
         object : WebSocketListener() {
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                // 旧会话的 socket 迟到连上：直接关掉，绝不开始录音串进新会话
+                if (!isCurrent(gen)) {
+                    runCatching { webSocket.close(NORMAL_CLOSE, "stale") }
+                    return
+                }
                 Log.i(TAG, "voice websocket connected")
                 webSocket.send(startFrame(language, credentials))
                 // 连上之后才开始收音：不会在没连上时白录一段
-                if (!startRecording(webSocket)) {
+                if (!startRecording(gen, webSocket)) {
                     runCatching { webSocket.close(NORMAL_CLOSE, "audio failed") }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMessage(text)
+                handleMessage(gen, text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -179,30 +205,32 @@ class BaiduRealtimeVoiceRecognitionProvider(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onSocketGone()
+                if (!isCurrent(gen)) return
+                onSocketGone(webSocket)
                 // 用户已点停止 → 这就是收尾完成；否则是异常断连
                 if (synchronized(lock) { finishing }) {
-                    finishSession()
+                    finishSession(gen)
                 } else if (synchronized(lock) { sessionActive }) {
                     Log.w(TAG, "voice error kind=closed")
                     synchronized(lock) { sessionActive = false }
                     stopRecording()
-                    emit(VoiceRecognitionEvent.Failed(VoiceFailure.Disconnected))
+                    emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Disconnected))
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, throwable: Throwable, response: Response?) {
+                if (!isCurrent(gen)) return
                 // 注意：不打印音频/凭据；只记异常类型
                 Log.w(TAG, "voice error kind=${throwable.javaClass.simpleName}")
                 val wasFinishing = synchronized(lock) { finishing }
-                onSocketGone()
+                onSocketGone(webSocket)
                 if (wasFinishing) {
                     // 已收到用户停止：尽量把已有文本交出去，而不是报错
-                    finishSession()
+                    finishSession(gen)
                 } else if (synchronized(lock) { sessionActive }) {
                     synchronized(lock) { sessionActive = false }
                     stopRecording()
-                    emit(VoiceRecognitionEvent.Failed(VoiceFailure.Disconnected))
+                    emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Disconnected))
                 }
             }
         }
@@ -220,8 +248,8 @@ class BaiduRealtimeVoiceRecognitionProvider(
         return JSONObject().put("type", "START").put("data", data).toString()
     }
 
-    private fun handleMessage(raw: String) {
-        if (!synchronized(lock) { sessionActive }) return
+    private fun handleMessage(gen: Long, raw: String) {
+        if (!isCurrent(gen) || !synchronized(lock) { sessionActive }) return
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = json.optString("type")
         when (type) {
@@ -233,9 +261,9 @@ class BaiduRealtimeVoiceRecognitionProvider(
                     // 只记错误码，不打原始 JSON、不打音频
                     Log.w(TAG, "voice error code=$errNo")
                     if (errNo == ERR_AUTH) {
-                        emit(VoiceRecognitionEvent.Failed(VoiceFailure.Auth))
+                        emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Auth))
                     } else {
-                        emit(VoiceRecognitionEvent.Failed(VoiceFailure.Service(errNo.toString())))
+                        emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Service(errNo.toString())))
                     }
                     return
                 }
@@ -243,8 +271,11 @@ class BaiduRealtimeVoiceRecognitionProvider(
                 if (result.isEmpty()) return
                 if (type == "MID_TEXT") {
                     // 官方语义：MID_TEXT 是「这一句的累计文本」→ **覆盖**显示，不能 append
-                    transcript.onPartial(result)
-                    emit(VoiceRecognitionEvent.Partial(transcript.displayText))
+                    val display = synchronized(lock) {
+                        transcript.onPartial(result)
+                        transcript.displayText
+                    }
+                    emit(gen, VoiceRecognitionEvent.Partial(display))
                 } else {
                     // 官方语义：FIN_TEXT 是「一句话的最终结果」，
                     // 它**不代表用户结束语音** —— 只把这一段定下来，会话继续保持 LISTENING。
@@ -252,26 +283,29 @@ class BaiduRealtimeVoiceRecognitionProvider(
                         json.optString("sn").takeIf { it.isNotBlank() },
                         json.optLong("start_time", 0L),
                     )
-                    transcript.onSegmentFinal(result, key)
+                    val display = synchronized(lock) {
+                        transcript.onSegmentFinal(result, key)
+                        transcript.displayText
+                    }
                     segmentIndex++
                     // 只记类型/长度/段号，绝不打印识别正文
                     Log.i(
                         TAG,
                         "voice message type=FINAL chars=${result.length} segment=$segmentIndex",
                     )
-                    emit(VoiceRecognitionEvent.Partial(transcript.displayText))
+                    emit(gen, VoiceRecognitionEvent.Partial(display))
                 }
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun startRecording(webSocket: WebSocket): Boolean {
+    private fun startRecording(gen: Long, webSocket: WebSocket): Boolean {
         val minBuffer = runCatching {
             AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL, ENCODING)
         }.getOrDefault(-1)
         if (minBuffer <= 0) {
-            failAudio()
+            failAudio(gen)
             return false
         }
         val record = runCatching {
@@ -285,13 +319,19 @@ class BaiduRealtimeVoiceRecognitionProvider(
         }.getOrNull()
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { record?.release() }
-            failAudio()
+            failAudio(gen)
             return false
         }
         val started = runCatching { record.startRecording() }.isSuccess
         if (!started) {
             runCatching { record.release() }
-            failAudio()
+            failAudio(gen)
+            return false
+        }
+        // 录音启动期间已被取消 / 取代：不占用麦克风
+        if (!isCurrent(gen)) {
+            runCatching { record.stop() }
+            runCatching { record.release() }
             return false
         }
         synchronized(lock) { recorder = record }
@@ -300,7 +340,7 @@ class BaiduRealtimeVoiceRecognitionProvider(
             // 音频帧缓冲：**只在内存**，循环复用同一块 ByteArray
             val buffer = ByteArray(FRAME_BYTES)
             var filled = 0
-            while (synchronized(lock) { sessionActive }) {
+            while (isCurrent(gen) && synchronized(lock) { sessionActive }) {
                 val read = runCatching {
                     record.read(buffer, filled, FRAME_BYTES - filled)
                 }.getOrDefault(-1)
@@ -311,7 +351,7 @@ class BaiduRealtimeVoiceRecognitionProvider(
                 filled = 0
             }
             // 退出前把最后不足一帧的数据补发（结束时服务端才能收到完整尾音）
-            if (filled > 0) {
+            if (filled > 0 && isCurrent(gen)) {
                 runCatching { webSocket.send(buffer.copyOf(filled).toByteString()) }
             }
         }, "board-voice-audio")
@@ -332,15 +372,17 @@ class BaiduRealtimeVoiceRecognitionProvider(
         if (thread != null) runCatching { thread.join(AUDIO_JOIN_MS) }
     }
 
-    private fun failAudio() {
+    private fun failAudio(gen: Long) {
+        if (!isCurrent(gen)) return
         Log.w(TAG, "voice error kind=audio")
-        emit(VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
+        emit(gen, VoiceRecognitionEvent.Failed(VoiceFailure.Audio))
         synchronized(lock) { sessionActive = false }
         teardown(closeSocket = true)
     }
 
-    private fun onSocketGone() {
-        synchronized(lock) { webSocket = null }
+    private fun onSocketGone(socket: WebSocket) {
+        // 只清自己那条 socket，不误清新会话刚建的连接
+        synchronized(lock) { if (webSocket === socket) webSocket = null }
     }
 
     private fun teardown(closeSocket: Boolean) {
@@ -355,8 +397,8 @@ class BaiduRealtimeVoiceRecognitionProvider(
         }
     }
 
-    private fun emit(event: VoiceRecognitionEvent) {
-        onEvent?.invoke(event)
+    private fun emit(gen: Long, event: VoiceRecognitionEvent) {
+        if (isCurrent(gen)) onEvent?.invoke(event)
     }
 
     private companion object {

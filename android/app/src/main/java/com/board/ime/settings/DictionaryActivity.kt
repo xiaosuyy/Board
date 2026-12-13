@@ -221,20 +221,29 @@ class DictionaryActivity : AppCompatActivity() {
             toast(getString(R.string.dictionary_word_required))
             return
         }
+        if (word.length > com.board.ime.dictionary.DictionaryCodec.MAX_PHRASE_LENGTH) {
+            toast(
+                "词条过长（最多 " +
+                    "${com.board.ime.dictionary.DictionaryCodec.MAX_PHRASE_LENGTH} 字）",
+            )
+            return
+        }
         val code = dialogBinding.editCode.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val frequency = dialogBinding.editFrequency.text?.toString()?.trim()?.toIntOrNull() ?: 0
-        val type = when (dialogBinding.typeGroup.checkedButtonId) {
+        val selectedType = when (dialogBinding.typeGroup.checkedButtonId) {
             R.id.type_learned -> WordType.LEARNED
             R.id.type_pinned -> WordType.PINNED
             R.id.type_blocked -> WordType.BLOCKED
             else -> WordType.CUSTOM
         }
+        // 常用语等不在编辑器可选集里的类型保留原样，不静默改成自定义词
+        val type = WordType.editorResultType(existing?.type, selectedType)
         val enabled = dialogBinding.switchEnabled.isChecked
 
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 if (existing == null) {
-                    repository.addWord(word, code, type, frequency)
+                    repository.addWord(word, code, type, frequency, enabled)
                 } else {
                     repository.updateWord(existing.id, word, code, frequency, type, enabled)
                 }

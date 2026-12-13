@@ -51,6 +51,7 @@ class TopPanelController(
     private val emojiHeader: EmojiHeader,
     private val emojiPanel: EmojiPanel,
     private val candidateGridPanel: CandidateGridPanel,
+    private val keyboardSwitchBar: KeyboardSwitchBar,
 ) {
 
     var onMoreAction: ((MorePanel.Action) -> Unit)? = null
@@ -67,6 +68,9 @@ class TopPanelController(
 
     /** 展开面板退格长按：清空整串组词 */
     var onClearComposition: (() -> Unit)? = null
+
+    /** 收起展开格：通知控制器退出拆解态，避免状态不可见仍生效 */
+    var onCandidatesCollapsed: (() -> Unit)? = null
     var onComposingClicked: (() -> Unit)? = null
 
     /** 点剪贴板条目：直接插进输入框 */
@@ -101,8 +105,11 @@ class TopPanelController(
     /** 「收起键盘」：宿主调用 InputMethodService 的隐藏能力 */
     var onCollapseKeyboard: (() -> Unit)? = null
 
-    /** 「切换键盘」：宿主切换 全键盘 / 九键 / 日语 并持久化 */
-    var onSwitchKeyboard: (() -> Unit)? = null
+    /** 当前键盘种类（宿主提供，决定切换条显示另外哪两种） */
+    var keyboardKindProvider: (() -> com.board.ime.settings.KeyboardKind)? = null
+
+    /** 切换条点选了某种键盘：宿主切换并持久化（组词清理在 applyKeyboardKind 内） */
+    var onKeyboardKindSelected: ((com.board.ime.settings.KeyboardKind) -> Unit)? = null
 
     /** 简洁模式：待机只显示收起键；输入不显示拼音、候选无选中色与分割线 */
     var minimalMode: Boolean = false
@@ -176,6 +183,7 @@ class TopPanelController(
     }
 
     fun closePhrases() {
+        phrasesPanel.resetTransient()
         if (this.state != TopPanelState.PHRASES) return
         this.state = derivedState()
         applyState()
@@ -186,10 +194,48 @@ class TopPanelController(
         phrasesPanel.render(items)
     }
 
+    /** 宿主删除落库失败：乐观隐藏立即恢复，不等窗口到期 */
+    fun onPhrasesDeleteFailed(entry: com.board.ime.database.entity.PhraseEntry) {
+        phrasesPanel.onOptimisticDeleteFailed(entry.phraseId)
+    }
+
+    /** 宿主排序落库失败：乐观顺序立即回滚，不等窗口到期 */
+    fun onPhrasesReorderFailed(order: List<String>) {
+        phrasesPanel.onOptimisticReorderFailed(order)
+    }
+
     // ---------------------------------------------------------------- 表情
 
-    /** 点选一个 emoji / 符号（宿主负责上屏并记住最近使用） */
+    /**
+     * 旧点选回调（上屏即记录）：现宿主已改接带标志回调，本回调不再赋值，
+     * 仅作未接带标志回调时的兼容分发（隐私门关闭时 fail-closed 不调用）。
+     */
     var onEmojiInsert: ((String) -> Unit)? = null
+
+    /**
+     * 表情「最近使用」隐私门：宿主已接线，按当前编辑器返回——密码 /
+     * NO_SUGGESTIONS / 禁止个性化学习 / 邮箱 / 网址框返回 false，
+     * 点选只上屏、不记最近。未下发（null）时按允许记录处理（兼容旧接线）。
+     */
+    var emojiRecentRecordingAllowedProvider: (() -> Boolean)? = null
+
+    /**
+     * 带记录标志的表情上屏回调（emoji, 是否记最近）。宿主已接本回调，
+     * 点选 / 搜索回车都走它；隐私门关闭时标志为 false，只上屏不记最近。
+     */
+    var onEmojiInsertWithRecordFlag: ((String, Boolean) -> Unit)? = null
+
+    /** 表情点选 / 搜索回车共用分发：先过隐私门再决定记不记最近 */
+    private fun dispatchEmojiInsert(emoji: String) {
+        val recordRecent = emojiRecentRecordingAllowedProvider?.invoke() ?: true
+        when (EmojiInsertGate.decide(recordRecent, onEmojiInsertWithRecordFlag != null)) {
+            EmojiInsertGate.Route.GATED ->
+                onEmojiInsertWithRecordFlag?.invoke(emoji, recordRecent)
+            EmojiInsertGate.Route.LEGACY -> onEmojiInsert?.invoke(emoji)
+            // 隐私门关闭且无带标志回调：旧回调会无条件记最近，fail-closed 不调用
+            EmojiInsertGate.Route.BLOCKED -> Unit
+        }
+    }
 
     /** 按关键字搜表情（拼音 / 首字母 / 英文 / 中文 / 符号名） */
     var onEmojiSearch: ((String) -> List<String>)? = null
@@ -303,7 +349,8 @@ class TopPanelController(
     private fun handleEmojiSearchKey(key: KeySpec): Boolean {
         if (state != TopPanelState.EMOJI || !emojiSearching) return false
         return when (key.type) {
-            KeyType.CHARACTER, KeyType.SYMBOL -> {
+            // 九键数字键同样进搜索词（text 就是数字），不能漏给 T9 引擎组词
+            KeyType.CHARACTER, KeyType.SYMBOL, KeyType.T9_DIGIT -> {
                 appendEmojiQuery(key.text ?: key.displayText)
                 true
             }
@@ -313,8 +360,8 @@ class TopPanelController(
                 true
             }
 
-            // 逗号 / 句号对搜索没有意义，但也不能漏给编辑器（会往输入框里打字）
-            KeyType.COMMA, KeyType.PERIOD -> true
+            // 逗号 / 句号 / 标点键对搜索没有意义，但也不能漏给编辑器（会往输入框里打字）
+            KeyType.COMMA, KeyType.PERIOD, KeyType.PUNCTUATION -> true
 
             KeyType.BACKSPACE -> {
                 if (emojiQuery.isEmpty()) {
@@ -328,9 +375,19 @@ class TopPanelController(
             }
 
             KeyType.ENTER -> {
-                emojiResults.firstOrNull()?.let { onEmojiInsert?.invoke(it) }
+                // 空查询时列表是「最近 + 全部」，回车不能把第一个表情误插进输入框；
+                // 只有真的搜过（查询非空）回车才选第一个结果。
+                if (emojiQuery.isNotEmpty()) {
+                    emojiResults.firstOrNull()?.let { dispatchEmojiInsert(it) }
+                }
                 true
             }
+
+            // 换行 / 重输 / 语音 / 中英切换 / 未实现键：搜索态内一律消费，
+            // 漏给控制器会往编辑器插换行、清组词、开语音或切语言。
+            // Shift 与切层键（123 / ABC / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
+            KeyType.ENTER_NEWLINE, KeyType.RESET, KeyType.VOICE,
+            KeyType.LANGUAGE, KeyType.NOT_IMPLEMENTED -> true
 
             else -> false
         }
@@ -411,15 +468,25 @@ class TopPanelController(
     private fun dispatchToolAction(action: MorePanel.Action) {
         when (action) {
             MorePanel.Action.CLIPBOARD -> showClipboard()
-            MorePanel.Action.SWITCH_KEYBOARD -> onSwitchKeyboard?.invoke()
+            MorePanel.Action.SWITCH_KEYBOARD -> showKeyboardSwitch()
             else -> onMoreAction?.invoke(action)
         }
     }
 
     private var state: TopPanelState = TopPanelState.TOOLBAR
+    /** 切换条最近一次打开时刻（uptimeMillis），双击误选防护用 */
+    private var keyboardSwitchShownAtMs: Long = 0L
+    /** 切换条来源状态：返回回来源（更多/工具箱），打字让位回候选/工具栏 */
+    private var keyboardSwitchReturnState: TopPanelState? = null
+
     private var composing: CharSequence = ""
 
-    /** 最近一次 updateInput 是否带候选（无 composing 但有候选时关面板也要回候选栏） */
+    /**
+     * 最近一次 updateInput 是否带候选。无 composing 但有候选时（联想词 /
+     * 译模式整行译文）关面板 / 收起展开态也要回候选栏，不能回工具栏把候选弄消失。
+     */
+    private var hasCandidates = false
+
     private var searching = false
     private var query = ""
     private var remoteOnly = false
@@ -467,10 +534,7 @@ class TopPanelController(
             when (action) {
                 MorePanel.Action.CLOSE -> closeMore()
                 MorePanel.Action.CLIPBOARD -> showClipboard()
-                MorePanel.Action.SWITCH_KEYBOARD -> {
-                    onSwitchKeyboard?.invoke()
-                    closeMore()
-                }
+                MorePanel.Action.SWITCH_KEYBOARD -> showKeyboardSwitch()
                 else -> onMoreAction?.invoke(action)
             }
         }
@@ -488,10 +552,7 @@ class TopPanelController(
                     closeToolbox()
                     onToolboxSymbols?.invoke()
                 }
-                ToolboxView.Action.SWITCH_KEYBOARD -> {
-                    closeToolbox()
-                    onSwitchKeyboard?.invoke()
-                }
+                ToolboxView.Action.SWITCH_KEYBOARD -> showKeyboardSwitch()
                 ToolboxView.Action.SCRIPT ->
                     onMoreAction?.invoke(MorePanel.Action.TOGGLE_SCRIPT)
                 ToolboxView.Action.MINIMAL ->
@@ -510,6 +571,23 @@ class TopPanelController(
         candidateGridPanel.onSegmentMergeToggle = { onSegmentMergeToggle?.invoke(it) }
         candidateGridPanel.onExpandedBackspace = { onExpandedBackspace?.invoke() }
         candidateGridPanel.onClearComposition = { onClearComposition?.invoke() }
+        keyboardSwitchBar.onBack = { closeKeyboardSwitch() }
+        keyboardSwitchBar.onPick = { kind ->
+            // 双击入口防误选：第一击打开切换条，第二击落在淡入中的选项上
+            // 会误切种类——打开后短暂窗口内的点选一律忽略（淡入期不可点）
+            if (KeyboardSwitchPickGuard.shouldAccept(
+                    shownAtMs = keyboardSwitchShownAtMs,
+                    nowMs = android.os.SystemClock.uptimeMillis(),
+                )
+            ) {
+                // 先回工具栏再通知宿主：宿主 refreshInputView 的 updateInput
+                // 随后按新组词/候选状态决定是否进候选栏，不会困在切换条
+                keyboardSwitchReturnState = null
+                state = TopPanelState.TOOLBAR
+                applyState()
+                onKeyboardKindSelected?.invoke(kind)
+            }
+        }
 
         clipboardHeader.onBack = { handleClipboardBack() }
         clipboardPanel.onEditModeChanged = { editing -> clipboardHeader.setEditing(editing) }
@@ -534,7 +612,7 @@ class TopPanelController(
 
         emojiHeader.onBack = { handleEmojiBack() }
         emojiHeader.onToggleSearch = { toggleEmojiSearch() }
-        emojiPanel.onPick = { emoji -> onEmojiInsert?.invoke(emoji) }
+        emojiPanel.onPick = { emoji -> dispatchEmojiInsert(emoji) }
         clipboardHeader.onToggleEdit = { toggleClipboardEdit() }
         clipboardHeader.onToggleSearch = { toggleSearch() }
         clipboardHeader.onClearSearch = { stopSearch() }
@@ -565,12 +643,22 @@ class TopPanelController(
         segmentChips: List<Triple<String, Boolean, Boolean>> = emptyList(),
     ) {
         this.composing = composing
+        hasCandidates = candidates.isNotEmpty()
+        candidateBar.setSegmentFocus(segmentChips.indexOfFirst { it.second })
         candidateBar.render(candidates, mode, composing, statusText)
-        candidateGridPanel.render(candidates, composing, segmentChips)
+        candidateGridPanel.render(candidates, composing, segmentChips, mode)
 
         when {
+            // 切换条是瞬时选择：开始打字就让位给候选栏，不困住输入
+            state == TopPanelState.KEYBOARD_SWITCH && composing.isNotEmpty() ->
+                state = TopPanelState.CANDIDATES
+            // 显式打开的面板（更多 / 工具箱 / 剪贴板 / 语音 / 翻译 / 常用语 / 表情）
+            // 不被输入刷新踢回候选栏：用户在面板里时按键 / 联想更新都不能把面板冲掉，
+            // 退出面板时再按 derivedState 回到候选栏或工具栏。
             state == TopPanelState.CLIPBOARD || state == TopPanelState.VOICE ||
-                state == TopPanelState.EMOJI -> Unit
+                state == TopPanelState.EMOJI || state == TopPanelState.MORE ||
+                state == TopPanelState.TOOLBOX || state == TopPanelState.PHRASES ||
+                state == TopPanelState.TRANSLATION -> Unit
             // 展开态：还有拼音就继续留在展开态（选完「许」后接着选「鹏 / 程」）
             state == TopPanelState.CANDIDATES_EXPANDED &&
                 (composing.isNotEmpty() || candidates.isNotEmpty()) -> Unit
@@ -586,6 +674,7 @@ class TopPanelController(
 
     /** 候选栏右侧 `∨ / ∧`：在「候选栏」与「全部展开」之间切换 */
     private fun toggleCandidatesExpanded() {
+        if (state == TopPanelState.CANDIDATES_EXPANDED) onCandidatesCollapsed?.invoke()
         state = if (state == TopPanelState.CANDIDATES_EXPANDED) {
             derivedState()
         } else {
@@ -597,6 +686,7 @@ class TopPanelController(
     /** 外部（返回键 / 输入结束）收起展开态 */
     fun collapseCandidates() {
         if (state != TopPanelState.CANDIDATES_EXPANDED) return
+        onCandidatesCollapsed?.invoke()
         state = derivedState()
         applyState()
     }
@@ -613,13 +703,50 @@ class TopPanelController(
         applyState()
     }
 
+    /**
+     * 键盘内切换：工具栏区域换成另外两种键盘选项，左边返回回工具栏。
+     * 不调系统选择器，键盘不退出；工具栏 / 更多 / 工具箱三处入口共用。
+     */
+    fun showKeyboardSwitch() {
+        if (state != TopPanelState.KEYBOARD_SWITCH) {
+            keyboardSwitchReturnState = state
+        }
+        val current = keyboardKindProvider?.invoke()
+            ?: com.board.ime.settings.KeyboardKind.QWERTY
+        keyboardSwitchBar.setOptions(KeyboardSwitchBar.optionsFor(current))
+        keyboardSwitchShownAtMs = android.os.SystemClock.uptimeMillis()
+        state = TopPanelState.KEYBOARD_SWITCH
+        applyState()
+    }
+
+    fun closeKeyboardSwitch() {
+        if (state != TopPanelState.KEYBOARD_SWITCH) return
+        val back = keyboardSwitchReturnState
+        keyboardSwitchReturnState = null
+        state = when (back) {
+            TopPanelState.MORE, TopPanelState.TOOLBOX -> back
+            else -> derivedState()
+        }
+        applyState()
+    }
+
+    /** 打字让位：不回来源面板，直接回候选栏/工具栏 */
+    fun yieldKeyboardSwitchForTyping() {
+        if (state != TopPanelState.KEYBOARD_SWITCH) return
+        keyboardSwitchReturnState = null
+        state = derivedState()
+        applyState()
+    }
+
     fun showClipboard() {
         if (state == TopPanelState.CLIPBOARD) return
         setClipboardEditing(false)
         stopSearch(notify = false)
         // 每次打开都回列表，不停留在上次的详情 / 动作条 / 预览页
+        // （stopSearch 只在搜索中才清面板 mode，必须显式 resetToList）
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
+        clipboardPanel.resetToList()
         state = TopPanelState.CLIPBOARD
         applyState()
         onClipboardOpened?.invoke()
@@ -640,6 +767,7 @@ class TopPanelController(
         stopSearch(notify = false)
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
+        clipboardPanel.resetToList()
         state = derivedState()
         applyState()
         onClipboardFilterChanged?.invoke(false)
@@ -666,11 +794,14 @@ class TopPanelController(
     /** 输入框切换 / 失去焦点：回到初始状态（语音异常提示除外，见 voiceSticky） */
     fun resetToIdle() {
         composing = ""
+        hasCandidates = false
         candidateBar.clear()
         setClipboardEditing(false)
         stopSearch(notify = false)
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
+        clipboardPanel.resetToList()
+        phrasesPanel.resetTransient()
         resetEmojiState()
         // 语音不可用的提示必须留到用户明确退出为止，不能被输入视图刷新冲掉
         state = if (voiceSticky) TopPanelState.VOICE else TopPanelState.TOOLBAR
@@ -681,24 +812,50 @@ class TopPanelController(
         clipboardPanel.submit(items, counts)
     }
 
+    private var pendingTheme: KeyboardTheme? = null
+    private val themedStates = mutableSetOf<TopPanelState>()
+
     fun applyTheme(theme: KeyboardTheme) {
         enterOffsetPx = theme.spaceS.toFloat()
+        pendingTheme = theme
+        themedStates.clear()
+        // 只刷当前可见面板，隐藏面板延迟到显示时刷，applyTheme 不卡首帧；
+        // 剪贴板面板不走全量重建（其 applyTheme 内部增量/延迟）
+        applyThemeForState(state, theme)
+    }
+
+    private fun applyThemeForState(target: TopPanelState, theme: KeyboardTheme) {
+        if (!themedStates.add(target)) return
         toolbar.setMinimal(minimalMode)
         candidateBar.setMinimal(minimalMode)
-        toolbar.applyTheme(theme)
-        candidateBar.applyTheme(theme)
-        morePanel.applyTheme(theme)
-        toolboxView.applyTheme(theme)
-        clipboardHeader.applyTheme(theme)
-        clipboardPanel.applyTheme(theme)
-        voiceHeader.applyTheme(theme)
-        translationHeader.applyTheme(theme)
-        translationPanel.applyTheme(theme)
-        phrasesHeader.applyTheme(theme)
-        phrasesPanel.applyTheme(theme)
-        emojiHeader.applyTheme(theme)
-        emojiPanel.applyTheme(theme)
-        candidateGridPanel.applyTheme(theme)
+        when (target) {
+            TopPanelState.TOOLBAR -> toolbar.applyTheme(theme)
+            TopPanelState.CANDIDATES -> candidateBar.applyTheme(theme)
+            TopPanelState.CANDIDATES_EXPANDED -> {
+                candidateBar.applyTheme(theme)
+                candidateGridPanel.applyTheme(theme)
+            }
+            TopPanelState.MORE -> morePanel.applyTheme(theme)
+            TopPanelState.TOOLBOX -> toolboxView.applyTheme(theme)
+            TopPanelState.CLIPBOARD -> {
+                clipboardHeader.applyTheme(theme)
+                clipboardPanel.applyTheme(theme)
+            }
+            TopPanelState.VOICE -> voiceHeader.applyTheme(theme)
+            TopPanelState.TRANSLATION -> {
+                translationHeader.applyTheme(theme)
+                translationPanel.applyTheme(theme)
+            }
+            TopPanelState.PHRASES -> {
+                phrasesHeader.applyTheme(theme)
+                phrasesPanel.applyTheme(theme)
+            }
+            TopPanelState.EMOJI -> {
+                emojiHeader.applyTheme(theme)
+                emojiPanel.applyTheme(theme)
+            }
+            TopPanelState.KEYBOARD_SWITCH -> keyboardSwitchBar.applyTheme(theme)
+        }
     }
 
     // ---------------------------------------------------------------- 搜索 / 筛选
@@ -742,6 +899,7 @@ class TopPanelController(
 
     private fun setRemoteOnly(value: Boolean) {
         if (remoteOnly == value) return
+        if (value) setClipboardEditing(false)
         remoteOnly = value
         clipboardHeader.setRemoteFilter(value)
         clipboardPanel.setRemoteOnly(value)
@@ -756,10 +914,10 @@ class TopPanelController(
         if (state == TopPanelState.EMOJI) return handleEmojiSearchKey(key)
         if (!searching || state != TopPanelState.CLIPBOARD) return false
         return when (key.type) {
-            KeyType.CHARACTER, KeyType.SYMBOL -> {
+            // 九键数字键进搜索词（text 就是数字）；空文本也消费，不能漏给引擎
+            KeyType.CHARACTER, KeyType.SYMBOL, KeyType.T9_DIGIT -> {
                 val text = key.text ?: key.displayText
-                if (text.isEmpty()) return false
-                appendQuery(text)
+                if (text.isNotEmpty()) appendQuery(text)
                 true
             }
 
@@ -768,7 +926,8 @@ class TopPanelController(
                 true
             }
 
-            KeyType.COMMA -> {
+            // 标点键点按 = 逗号，与逗号键一致进搜索词
+            KeyType.COMMA, KeyType.PUNCTUATION -> {
                 appendQuery("，")
                 true
             }
@@ -789,6 +948,15 @@ class TopPanelController(
             }
 
             KeyType.ENTER -> true
+
+            // 换行 / 重输 / 语音 / 中英切换 / 未实现键：搜索态内一律消费，
+            // 漏给控制器会往编辑器插换行、清组词、开语音或切语言。
+            // Shift 与切层键（123 / ABC / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
+            // 注：长按退格连发走宿主 onKeyRepeat、不经过这里，面板层拦不住，
+            // 需宿主在 onKeyRepeat 里先问 handleSearchKey（见汇报）。
+            KeyType.ENTER_NEWLINE, KeyType.RESET, KeyType.VOICE,
+            KeyType.LANGUAGE, KeyType.NOT_IMPLEMENTED -> true
+
             else -> false
         }
     }
@@ -807,7 +975,7 @@ class TopPanelController(
     // ---------------------------------------------------------------- 内部
 
     private fun toggleClipboardEdit() {
-        if (searching) return
+        if (searching || remoteOnly) return
         setClipboardEditing(!clipboardPanel.isEditing())
     }
 
@@ -817,7 +985,7 @@ class TopPanelController(
     }
 
     private fun derivedState(): TopPanelState =
-        if (composing.isNotEmpty()) TopPanelState.CANDIDATES
+        if (composing.isNotEmpty() || hasCandidates) TopPanelState.CANDIDATES
         else TopPanelState.TOOLBAR
 
     private fun applyState() {
@@ -847,6 +1015,8 @@ class TopPanelController(
             translationHeader.visibility = visibleIf(state == TopPanelState.TRANSLATION)
             phrasesHeader.visibility = visibleIf(state == TopPanelState.PHRASES)
             emojiHeader.visibility = visibleIf(state == TopPanelState.EMOJI)
+            keyboardSwitchBar.visibility = visibleIf(state == TopPanelState.KEYBOARD_SWITCH)
+            pendingTheme?.let { applyThemeForState(state, it) }
             animateIn(visiblePanelChild())
         }
 
@@ -867,6 +1037,7 @@ class TopPanelController(
         TopPanelState.TRANSLATION -> translationHeader
         TopPanelState.PHRASES -> phrasesHeader
         TopPanelState.EMOJI -> emojiHeader
+        TopPanelState.KEYBOARD_SWITCH -> keyboardSwitchBar
     }
 
     /**
@@ -898,5 +1069,34 @@ class TopPanelController(
         const val MAX_QUERY_LENGTH = 64
         const val MAX_EMOJI_QUERY_LENGTH = 32
         const val ENTER_DURATION_MS = 200L
+    }
+}
+
+/** 键盘切换条点选防抖的纯逻辑（JVM 单测覆盖） */
+internal object KeyboardSwitchPickGuard {
+
+    /** 打开后忽略点选的窗口：覆盖 200ms 淡入 + 双击第二击的落点 */
+    const val GUARD_MS = 300L
+
+    fun shouldAccept(shownAtMs: Long, nowMs: Long): Boolean {
+        if (shownAtMs <= 0L) return true
+        return nowMs - shownAtMs >= GUARD_MS
+    }
+}
+
+/** 表情上屏隐私门分发的纯逻辑（JVM 单测覆盖） */
+internal object EmojiInsertGate {
+
+    enum class Route { GATED, LEGACY, BLOCKED }
+
+    /**
+     * - 宿主接了带记录标志回调：永远走它，由标志决定记不记最近；
+     * - 只接旧回调（上屏即记录）：允许记录时走旧回调，
+     *   隐私门关闭（密码/无联想）时 fail-closed 拦截，绝不漏记。
+     */
+    fun decide(recordRecentAllowed: Boolean, hasGatedHandler: Boolean): Route = when {
+        hasGatedHandler -> Route.GATED
+        recordRecentAllowed -> Route.LEGACY
+        else -> Route.BLOCKED
     }
 }

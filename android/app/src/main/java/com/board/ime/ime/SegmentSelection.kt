@@ -1,6 +1,7 @@
 package com.board.ime.ime
 
 import com.board.ime.engine.Candidate
+import com.board.ime.engine.CandidateRanking
 
 /**
  * 拆解选词状态（大厂展开面板的音节段选词）。
@@ -11,9 +12,16 @@ import com.board.ime.engine.Candidate
  *
  * 本类只管状态与候选匹配，不碰引擎和 InputConnection，便于单测。
  */
+/**
+ * @param syllables 引擎组词按空格/隔音符切出的 token（如 [busi, hua]、[sb, an]）
+ * @param focus 焦点段下标，**按 [expand] 展开后的段序计**：展开面板的
+ *   chip 就是展开结果（bu|si|hua、sb|an），用户点的 chip 下标直接传进来，
+ *   不能再按 token 序重映射（点 si 会错位到 hua）。
+ */
 class SegmentSelection(syllables: List<String>, focus: Int) {
 
-    /** 一段：[syllables] 是该段包含的音节（合并段 >1），[chosen] 非空表示已选。 */
+    /** 一段：[syllables] 是该段包含的音节（合并段 >1；残段 sb/ky 为单元素），
+     *  [chosen] 非空表示已选。 */
     class Segment(val syllables: MutableList<String>, var chosen: String? = null) {
         val pinyin: String get() = syllables.joinToString("")
         val isChosen: Boolean get() = chosen != null
@@ -48,27 +56,90 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
      */
     fun matchCandidates(candidates: List<Candidate>): List<Pair<Candidate, Int>> {
         val segment = segments.getOrNull(focus) ?: return emptyList()
+        val target = normalize(segment.pinyin)
+        // 无元音残段（sb / ky）：整段是声母简拼，候选是简拼多字词
+        // （sb→上班 shang ban、ky→可以 ke yi），不是单字
+        val residual = target.length > 1 && target.none { it in "aeiouv" }
+        val exact = ArrayList<Pair<Candidate, Int>>()
+        val seen = HashSet<String>()
+        for (candidate in candidates) {
+            val codeSyllables = candidate.code.split(' ', '\'')
+                .map { normalize(it) }.filter { it.isNotEmpty() }
+            val matches = if (codeSyllables.isNotEmpty()) {
+                // 音节数必须相等：xian 段不混入 xi an 双字词
+                (codeSyllables.size == segment.syllables.size &&
+                    codeSyllables.joinToString("") == target) ||
+                    (residual && CandidateRanking.matchesAbbreviation(target, candidate.code))
+            } else if (residual) {
+                // 无编码候选（自定义词）：字数在 2..残段字母数之间估算
+                countWordChars(candidate.text) in 2..target.length
+            } else {
+                countWordChars(candidate.text) == segment.syllables.size
+            }
+            if (matches && seen.add(candidate.text)) exact += candidate to 1
+        }
+        // 前缀回退：未打完音节（y / k 等残段）显示以该段开头的单音节候选；
+        // a / e 等单字母完整音节同样补全（与 y 一致）；
+        // 元音收尾的开音节（ji / zha）是还没打完韵尾，补全出京 / 张；
+        // 鼻音韵尾收尾的完整音节（an / xian / jin）不走前缀回退，
+        // ang/xiang/jing 这类前后鼻音派生不与精确混排，只作为
+        // 模糊候选放行并降序排在精确/前缀之后（见 fuzzyCandidates）。
+        val allowFallback = segment.syllables.size == 1 &&
+            (target.length == 1 || !CandidateRanking.isCompleteSyllable(target) ||
+                target.last() in "aeiouv")
+        if (!allowFallback) return exact + fuzzyCandidates(candidates, target, seen)
+        val out = ArrayList(exact)
+        for (candidate in candidates) {
+            if (candidate.text in seen) continue
+            val codeSyllables = candidate.code.split(' ', '\'')
+                .map { normalize(it) }.filter { it.isNotEmpty() }
+            if (codeSyllables.size != 1) continue
+            val code = codeSyllables[0]
+            // 单独 v 段：查 ü 候选（lv / nv / yu）
+            val vMatch = target == "v" && code in setOf("lv", "nv", "yu", "yv")
+            if (vMatch || code.startsWith(target)) {
+                if (seen.add(candidate.text)) out += candidate to 1
+            }
+        }
+        return out + fuzzyCandidates(candidates, target, seen)
+    }
+
+    /** 模糊候选放行但降序：排在精确/前缀之后，单音节段只收单字模糊 */
+    private fun fuzzyCandidates(
+        candidates: List<Candidate>,
+        target: String,
+        seen: HashSet<String>,
+    ): List<Pair<Candidate, Int>> {
+        val segment = segments.getOrNull(focus) ?: return emptyList()
         val out = ArrayList<Pair<Candidate, Int>>()
         for (candidate in candidates) {
-            val codeLetters = candidate.code.filter { it.isLetter() }.replace('ü', 'v')
-            val matches = if (codeLetters.isNotEmpty()) {
-                codeLetters == segment.pinyin.replace('ü', 'v')
-            } else {
-                candidate.text.count { it in '\u4e00'..'\u9fff' } == segment.syllables.size
-            }
-            if (matches) out += candidate to 1
-        }
-        if (out.isNotEmpty()) return out
-        // 末段是未打完的音节（如 haiy 的 y）：没有精确候选，
-        // 显示以该字母开头的单音节候选（yi/ya/ye… 的单字），不至于空白。
-        for (candidate in candidates) {
-            val codeLetters = candidate.code.filter { it.isLetter() }.replace('ü', 'v')
-            val singleSyllable = candidate.code.isNotEmpty() && ' ' !in candidate.code.trim()
-            if (singleSyllable && codeLetters.startsWith(segment.pinyin.replace('ü', 'v'))) {
-                out += candidate to 1
+            if (candidate.text in seen) continue
+            val codeSyllables = candidate.code.split(' ', '\'')
+                .map { normalize(it) }.filter { it.isNotEmpty() }
+            if (codeSyllables.size != segment.syllables.size) continue
+            if (CandidateRanking.isFuzzyCandidate(target, candidate.code)) {
+                if (seen.add(candidate.text)) out += candidate to 1
             }
         }
         return out
+    }
+
+    private fun normalize(code: String): String =
+        code.lowercase().replace('ü', 'v').filter { it in 'a'..'z' }
+
+    /** 无编码候选字数：汉字（含扩展区）/ 假名 / 谚文按码点计。 */
+    private fun countWordChars(text: String): Int {
+        var count = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF ||
+                cp in 0x20000..0x2FA1F || cp in 0x3040..0x30FF ||
+                cp in 0xAC00..0xD7AF
+            ) count++
+            i += Character.charCount(cp)
+        }
+        return count
     }
 
     /** 点选段：焦点移到该段（已选段也可点，重新选）。 */
@@ -134,46 +205,131 @@ class SegmentSelection(syllables: List<String>, focus: Int) {
         return backspace()
     }
 
-    /** 长按段：与下一段合并（切分调整）；已合并段长按则拆回单音节段。 */
+    /** 长按段：与下一段合并（切分调整）；已合并段长按则拆回单音节段；
+     *  残段（sb / ky）长按拆成单字母段（s|b、k|y），单字母残段长按
+     *  与下一残段合并回整段。合并/拆分不抢焦点（焦点段被合并掉时
+     *  落到合并段）。残段与完整音节段不许合并（sb+an 查询无候选，死路）。 */
     fun toggleMerge(index: Int) {
         if (index !in segments.indices) return
         val segment = segments[index]
         if (segment.isChosen) return
-        if (segment.syllables.size > 1) {
-            val parts = segment.syllables.map { Segment(mutableListOf(it)) }
+        val splitParts = when {
+            segment.syllables.size > 1 -> segment.syllables.toList()
+            isResidual(segment) && segment.pinyin.length > 1 ->
+                residualLetterParts(segment.pinyin.lowercase())
+            else -> null
+        }
+        if (splitParts != null) {
+            val parts = splitParts.map { Segment(mutableListOf(it)) }
             segments.removeAt(index)
             segments.addAll(index, parts)
-            focus = index
+            if (focus > index) focus += parts.size - 1
         } else if (index + 1 < segments.size && !segments[index + 1].isChosen) {
-            segment.syllables += segments[index + 1].syllables
-            segments.removeAt(index + 1)
-            focus = index
+            val next = segments[index + 1]
+            when {
+                // 单字母残段 + 残段：并回整段简拼（s+b→sb，可再长按拆开）
+                isResidual(segment) && isResidual(next) -> {
+                    segment.syllables[0] = segment.pinyin + next.pinyin
+                    segments.removeAt(index + 1)
+                }
+                isResidual(segment) || isResidual(next) -> return
+                else -> {
+                    segment.syllables += next.syllables
+                    segments.removeAt(index + 1)
+                }
+            }
+            if (focus > index + 1) focus -= 1 else if (focus == index + 1) focus = index
         }
     }
 
-    /** 键盘继续打字：字母追加到最后一段（已选则新开一段），焦点跟随。 */
+    private fun isResidual(segment: Segment): Boolean =
+        segment.syllables.any { syl -> syl.none { it in "aeiouvü" } }
+
+    /**
+     * 键盘继续打字：字母追加到焦点段。
+     *
+     * 焦点段已选时**不许**把字母塞进下一个未选段（旧实现会把 hao
+     * 污染成 haom）：在焦点段之后新开一段承接新字母，焦点移到新段；
+     * 焦点后连着已选段（合并选词的空段）时新段开在已选块之后，
+     * 保证上屏顺序不乱。
+     */
     fun appendLetter(letter: Char) {
-        val last = segments.lastOrNull()
-        if (last == null || last.isChosen) {
-            segments += Segment(mutableListOf(letter.toString()))
-        } else {
-            last.syllables[last.syllables.lastIndex] =
-                last.syllables.last() + letter
+        val current = segments.getOrNull(focus)
+        when {
+            current == null -> {
+                segments += Segment(mutableListOf(letter.toString()))
+                focus = segments.lastIndex
+            }
+            current.isChosen -> {
+                var insertAt = focus + 1
+                while (insertAt < segments.size && segments[insertAt].isChosen) {
+                    insertAt++
+                }
+                segments.add(insertAt, Segment(mutableListOf(letter.toString())))
+                focus = insertAt
+            }
+            else -> {
+                current.syllables[current.syllables.lastIndex] =
+                    current.syllables.last() + letter
+            }
         }
-        focus = segments.lastIndex
+    }
+
+    /**
+     * 收起拆解时喂回引擎的拼音串（无已选段时用）。
+     *
+     * - ü 归一为 v：引擎字母表没有 ü，原样喂 `lü` 会被 librime 丢掉
+     *   只剩 `l`；
+     * - 音节间保留隔音符 `'`：`xi an` 喂回 `xi'an` 仍是西安，
+     *   拼成 `xian` 会被重新切成先；
+     * - 连续残段（ky 这类无元音段）内部不加隔音符，保持简拼原样，
+     *   只在残段组与前一音节之间加。
+     *
+     * 控制器收起时应喂这个串，而不是把各段 pinyin 直接拼接。
+     */
+    fun refeedPinyin(): String {
+        val syllables = segments.flatMap { it.syllables }
+            .map { it.lowercase().replace('ü', 'v') }
+        val sb = StringBuilder()
+        var previousWasResidual = false
+        syllables.forEachIndexed { index, syllable ->
+            val residual = syllable.none { it in "aeiouv" }
+            if (index > 0 && !previousWasResidual) sb.append('\'')
+            sb.append(syllable)
+            previousWasResidual = residual
+        }
+        return sb.toString()
     }
 
     companion object {
         /**
-         * 无元音的残段（如 jiuky 的 ky）不是音节，拆成单字母段，
-         * 这样 k、y 能各自点选（各自出以该字母开头的候选）。
+         * token → 段标签（展开面板 chip 与拆解段共用同一份，保证下标一致）。
+         *
+         * - token 不是合法单音节、但能完整切成 ≥2 合法音节时二次切分：
+         *   引擎 preedit 不切的连打全拼 busi→bu|si、xiangqu→xiang|qu；
+         * - 合法单音节不动：xian 不拆 xi|an；
+         * - 无元音残段保持整段：sb（上班简拼）、ky 不拆单字母，
+         *   拆开简拼候选就没了；想拆字母长按段（toggleMerge）。
          */
         fun expand(syllables: List<String>): List<String> = syllables.flatMap { syllable ->
-            if (syllable.length > 1 && syllable.none { it in "aeiouvü" }) {
-                syllable.map { it.toString() }
-            } else {
-                listOf(syllable)
+            CandidateRanking.splitCompleteSyllables(syllable) ?: listOf(syllable)
+        }
+
+        /** 残段拆单字母：zh/ch/sh/ng 是声母/韵母整体，不拆。 */
+        internal fun residualLetterParts(residual: String): List<String> {
+            val parts = ArrayList<String>()
+            var i = 0
+            while (i < residual.length) {
+                val digraph = if (i + 1 < residual.length) residual.substring(i, i + 2) else ""
+                if (digraph in setOf("zh", "ch", "sh", "ng")) {
+                    parts += digraph
+                    i += 2
+                } else {
+                    parts += residual[i].toString()
+                    i += 1
+                }
             }
+            return parts
         }
     }
 }

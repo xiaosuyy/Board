@@ -3,6 +3,7 @@ package com.board.ime.ime
 import android.net.Uri
 import android.provider.Settings
 import android.view.inputmethod.InputConnection
+import com.board.ime.commit.commitTextChunked
 import com.board.ime.voice.VoiceInputSession
 import com.board.ime.voice.VoiceState
 
@@ -19,6 +20,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
@@ -46,12 +48,14 @@ import com.board.ime.engine.InputEngine
 import com.board.ime.engine.InputMode
 import com.board.ime.engine.RimeEngine
 import com.board.ime.engine.withEnglishGloss
+import com.board.ime.engine.rime.RimeDeployCoordinator
 import com.board.ime.engine.rime.RimeRuntime
 import com.board.ime.engine.rime.RimeSchemaOptions
 import com.board.ime.keyboard.KeySpec
 import com.board.ime.keyboard.KeyType
 import com.board.ime.keyboard.KeyboardLayoutCalculator
 import com.board.ime.keyboard.KeyboardLayoutMetrics
+import com.board.ime.settings.AppTheme
 import com.board.ime.settings.BoardPreferences
 import com.board.ime.settings.BoardSettingsActivity
 import com.board.ime.sound.KeyboardSoundManager
@@ -81,7 +85,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -149,6 +156,20 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             get() = currentInputConnection
 
         override fun discardComposition() = controller.discardComposition()
+
+        override fun commitExternalText(text: String): Boolean {
+            // 统一过门：排队按键先重放，语音文本按点击顺序上屏不反转
+            val generation = editorGeneration
+            val queued = queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+                if (generation == editorGeneration) {
+                    controller.discardComposition()
+                    controller.commitText(text)
+                }
+            }
+            if (queued) return true
+            controller.discardComposition()
+            return controller.commitText(text)
+        }
 
         override fun showVoicePanel() {
             panelController?.showVoice()
@@ -325,6 +346,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private var phraseRepository: com.board.ime.phrase.PhraseRepository? = null
     private var phraseCollector: kotlinx.coroutines.Job? = null
 
+    /**
+     * 常用语写串行锁：serviceScope 是 IO 多线程，删除/排序都是读-改-写，
+     * 不串行连拖两次（或删+拖）会交错读到旧顺序、后写覆盖先写而乱序。
+     * 所有本机删除/排序（及失败恢复重读）都过这把锁，按发起顺序执行。
+     */
+    private val phraseWriteMutex = Mutex()
+
     /** 当前常用语列表（面板创建时立即渲染，避免闪空） */
     private var phrases: List<com.board.ime.database.entity.PhraseEntry> = emptyList()
 
@@ -356,11 +384,21 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private fun refreshPhrasesFromDatabase() {
         val repository = phraseRepository ?: return
         serviceScope.launch {
-            val list = repository.all()
-                .filter { it.deletedAt == null }
-                .sortedWith(compareBy({ it.sortOrder }, { it.updatedAt }, { it.phraseId }))
-            phrases = list
-            mainHandler.post { panelController?.updatePhrases(list) }
+            // 与删除/排序共用串行锁：恢复重读不与在途写交错出旧快照；
+            // DB 锁等异常只记日志、保留现有列表，不崩输入法
+            phraseWriteMutex.withLock {
+                try {
+                    val list = repository.all()
+                        .filter { it.deletedAt == null }
+                        .sortedWith(compareBy({ it.sortOrder }, { it.updatedAt }, { it.phraseId }))
+                    phrases = list
+                    mainHandler.post { panelController?.updatePhrases(list) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "常用语重读失败，保留现有列表：${e.message}")
+                }
+            }
         }
     }
 
@@ -371,18 +409,36 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * **全程不写系统剪贴板**，因此不会触发 Clipboard Capture。
      */
     private fun usePhrase(entry: com.board.ime.database.entity.PhraseEntry) {
-        controller.discardComposition()
-        currentInputConnection?.commitText(entry.text, 1)
+        val connection = currentInputConnection
+        if (connection == null) {
+            Toast.makeText(this, "上屏失败，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 组词行为与剪贴板统一：先按原样结束组词，不丢弃
+        if (controller.hasComposition) controller.commitCompositionAsIs()
+        // 直连 commitText 必须分块并检查返回值，超长常用语不整段撞 IPC
+        val result = connection.commitTextChunked(entry.text)
+        if (!result.success) {
+            Toast.makeText(this, "上屏未完成，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
         // 只记长度，绝不打正文
         Log.i(TAG, "phrase inserted chars=${entry.text.length}")
     }
 
-    /** 表情面板点选 / 搜索回车：先丢弃组词，再上屏表情并记入「最近使用」 */
-    private fun insertEmoji(emoji: String) {
+    /**
+     * 表情面板点选 / 搜索回车：先丢弃组词，再上屏表情。
+     * [recordRecent] 由 TopPanelController 隐私门下发（宿主已接
+     * emojiRecentRecordingAllowedProvider + onEmojiInsertWithRecordFlag）；
+     * 这里再按当前编辑器复核一道，密码 / 敏感 / 邮箱 / 网址框绝不记最近。
+     */
+    private fun insertEmoji(emoji: String, recordRecent: Boolean = true) {
         if (emoji.isEmpty()) return
-        controller.discardComposition()
+        if (controller.hasComposition) controller.commitCompositionAsIs()
         controller.commitText(emoji)
-        emojiRepository?.recordRecent(emoji)
+        if (recordRecent && !sensitiveEditor && !emailOrUrlEditor) {
+            emojiRepository?.recordRecent(emoji)
+        }
     }
 
     private fun editPhrase(entry: com.board.ime.database.entity.PhraseEntry) {
@@ -408,18 +464,41 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     /** 软删除：只留墓碑，删除才能同步传播，不会被别的设备复活 */
     private fun deletePhrase(entry: com.board.ime.database.entity.PhraseEntry) {
         serviceScope.launch {
-            if (phraseRepository?.delete(entry.phraseId) == true) {
-                Log.i(TAG, "phrase deleted")
-                syncEngine?.requestPhraseSync()
+            // 串行化读-改-写；DB 锁等异常走恢复（乐观隐藏立即恢复 + 重读真值），不崩输入法
+            phraseWriteMutex.withLock {
+                try {
+                    if (phraseRepository?.delete(entry.phraseId) == true) {
+                        Log.i(TAG, "phrase deleted")
+                        syncEngine?.requestPhraseSync()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "常用语删除失败，恢复条目：${e.message}")
+                    mainHandler.post { panelController?.onPhrasesDeleteFailed(entry) }
+                    refreshPhrasesFromDatabase()
+                }
             }
         }
     }
 
     private fun reorderPhrases(order: List<String>) {
         serviceScope.launch {
-            // 只有顺序真的变了才触发同步（拖动中间帧不会走到这里）
-            if (phraseRepository?.reorder(order) == true) {
-                syncEngine?.requestPhraseSync()
+            // 串行化读-改-写：连拖两次按发起顺序落库，不交错乱序；
+            // DB 锁等异常走恢复（乐观顺序立即回滚 + 重读真值），不崩输入法
+            phraseWriteMutex.withLock {
+                try {
+                    // 只有顺序真的变了才触发同步（拖动中间帧不会走到这里）
+                    if (phraseRepository?.reorder(order) == true) {
+                        syncEngine?.requestPhraseSync()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "常用语排序失败，回滚顺序：${e.message}")
+                    mainHandler.post { panelController?.onPhrasesReorderFailed(order) }
+                    refreshPhrasesFromDatabase()
+                }
             }
         }
     }
@@ -467,11 +546,23 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private var translateMode = false
 
-    /** 当前编辑器是密码 / NO_SUGGESTIONS：翻译永不自动读取或发送其中文本 */
+    /** 当前编辑器是密码 / NO_SUGGESTIONS / 禁止个性化学习：翻译永不读取或外发其中文本 */
     private var sensitiveEditor = false
+
+    /**
+     * 当前编辑器是邮箱 / 网址类：译模式不可开启、不可外发当前行，
+     * emoji 最近不记账（注入候选 / 学习词 / 最近符号的同门在控制器内）。
+     * 与 [sensitiveEditor] 分开：用户显式打开的翻译面板仍可由用户决定，
+     * 自动外发的译模式则一律关闭。
+     */
+    private var emailOrUrlEditor = false
+
+    private fun isEmailOrUrlEditor(info: EditorInfo?): Boolean =
+        info != null && isEmailOrUrlInputType(info.inputType)
 
     private fun isSensitiveEditor(info: EditorInfo?): Boolean {
         if (info == null) return false
+        if (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0) return true
         if (info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0) return true
         val variation = info.inputType and InputType.TYPE_MASK_VARIATION
         return when (info.inputType and InputType.TYPE_MASK_CLASS) {
@@ -483,17 +574,31 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
     private var liveTranslateJob: Job? = null
-    private var lastLiveSource: String? = null
+    private var lastLiveSource: LiveSource? = null
     private var liveHintShownFor: String? = null
 
-    /** 刚上屏的译文：下一次输入变化若是它，就跳过翻译（避免回车后连环调接口） */
-    private var skipLiveSource: String? = null
+    /**
+     * 刚上屏的译文最后一行：当前行若正是它，跳过翻译（旧译文不自译）。
+     * 回车上屏与点译文候选上屏都覆盖（注入译文时就记住，点候选
+     * 绕过服务的回车路径也能识别）；原文变成别的内容后自动失效，
+     * 用户改完再打回同一句仍可正常翻译。
+     */
+    private var committedLiveLine: String? = null
+
+    /** 当前行过长提示只弹一次（内容恢复正常 / 关译模式后重置） */
+    private var liveTooLongHintShown = false
+
+    /** 译模式请求代次：关模式 / 切编辑器 / 新请求后旧结果不注入 */
+    private var liveGeneration = 0L
 
     /** 本次译文覆盖的原文：已上屏部分是替换时要删掉的字符数 */
     private data class LiveSource(val text: String, val committedChars: Int)
 
     /** 注入译文候选时不触发「重新排一次翻译」，否则会自己调度自己 */
     private var injectingLiveTranslation = false
+
+    /** 面板替换执行中：中间状态不触发译模式调度，避免把原文又翻一遍 */
+    private var applyingTranslationReplace = false
 
     private val translationHost = object : com.board.ime.translation.TranslationSession.Host {
         override fun showTranslationPanel() {
@@ -516,9 +621,34 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             panelController?.updateTranslation(state, sourceText, resultText, source, target, message)
         }
 
-        override fun currentInputText(): String? = currentCommittedText()
+        override fun currentInputAnchor(): com.board.ime.translation.TranslationAnchor? =
+            captureTranslationAnchor()
 
-        override fun replaceCurrentInput(text: String) = applyTextReplace(text)
+        override fun replaceCurrentInput(
+            anchor: com.board.ime.translation.TranslationAnchor,
+            text: String,
+            partialPrefix: String?,
+        ): com.board.ime.translation.TranslationReplaceOutcome {
+            // 统一过门保序：排队时先报成功，锚点在重放时复核，失效提示
+            val generation = editorGeneration
+            val queued = queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+                if (generation == editorGeneration) {
+                    val outcome = applyTextReplace(anchor, text, partialPrefix)
+                    if (outcome !is com.board.ime.translation.TranslationReplaceOutcome.Success) {
+                        showHint("原文已变化，译文未替换")
+                    }
+                }
+            }
+            return if (queued) {
+                com.board.ime.translation.TranslationReplaceOutcome.Success
+            } else {
+                applyTextReplace(anchor, text, partialPrefix)
+            }
+        }
+
+        override fun notify(message: String) {
+            Toast.makeText(this@BoardInputMethodService, message, Toast.LENGTH_SHORT).show()
+        }
 
         /**
          * 只有用户点 [复制] 才写系统剪贴板。
@@ -526,12 +656,15 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
          * 同时**抑制 Board 自己的剪贴板历史**：否则译文会被剪贴板监听抓进 Room，
          * 那就等于把翻译结果落盘了（隐私基线禁止）。
          */
-        override fun copyToClipboard(text: String) {
-            val manager = clipboardManager ?: return
+        override fun copyToClipboard(text: String): Boolean {
+            val manager = clipboardManager ?: return false
             clipboardRepository?.suppressCapture(ClipboardHasher.hash(text))
-            runCatching {
+            return runCatching {
                 manager.setPrimaryClip(ClipData.newPlainText(CLIPBOARD_LABEL, text))
-            }.onFailure { Log.w(TAG, "翻译复制失败（后台限制）：${it.message}") }
+                true
+            }.onFailure {
+                Log.w(TAG, "翻译复制失败（后台限制）：${it.message}")
+            }.getOrDefault(false)
         }
     }
 
@@ -576,49 +709,139 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     /**
-     * 读取当前输入框里**已上屏**的文本（不含尚未提交的 Rime 组词）。
+     * 捕获翻译面板的原文锚点：选区或整框**已上屏**文本（不含未提交组词）
+     * 加两侧上下文。读完只存在于翻译会话内存，不落存储、不进日志。
      *
-     * 只有用户点「翻译」时才交给网络；读完只存在于翻译会话的内存里，
-     * 不写任何本地存储、不进日志。
+     * 多读 1 字探截断：任一侧超过 [translateReadChars]、编辑器不支持
+     * 读取、或组词与光标前文本对不齐时标记 incomplete——会话会拒绝
+     * 翻译与替换，避免拿截断文本翻译、替换后残留头尾或误删无关内容。
      */
-    private fun currentCommittedText(): String? {
+    private fun captureTranslationAnchor(): com.board.ime.translation.TranslationAnchor? {
         if (sensitiveEditor) return null
         val connection = currentInputConnection ?: return null
+        val probe = translateReadChars + 1
         val selected = runCatching { connection.getSelectedText(0) }.getOrNull()
-        if (!selected.isNullOrEmpty()) return selected.toString()
-        val before = runCatching { connection.getTextBeforeCursor(translateReadChars, 0) }
-            .getOrNull()?.toString().orEmpty()
-        val after = runCatching { connection.getTextAfterCursor(translateReadChars, 0) }
-            .getOrNull()?.toString().orEmpty()
-        // 未提交的拼音不算「可翻译文本」，也不去动它
-        var head = before
-        val composing = controller.composing
-        if (composing.isNotEmpty() && head.endsWith(composing)) {
-            head = head.dropLast(composing.length)
+        val beforeRaw = runCatching { connection.getTextBeforeCursor(probe, 0) }
+            .getOrNull()?.toString()
+        val afterRaw = runCatching { connection.getTextAfterCursor(probe, 0) }
+            .getOrNull()?.toString()
+        // 编辑器不支持读上下文：锚点不可校验，按不完整处理（不盲删）
+        if (beforeRaw == null || afterRaw == null) {
+            return com.board.ime.translation.TranslationAnchor(
+                sourceText = selected?.toString().orEmpty(),
+                selected = !selected.isNullOrEmpty(),
+                beforeText = "",
+                afterText = "",
+                incomplete = true,
+            )
         }
-        return (head + after).takeIf { it.isNotBlank() }
+        var incomplete = beforeRaw.length > translateReadChars ||
+            afterRaw.length > translateReadChars
+        var before = beforeRaw.takeLast(translateReadChars)
+        val after = afterRaw.take(translateReadChars)
+
+        // 未提交的组词不算原文：从光标前文本尾部剥掉；
+        // 剥不掉说明组词状态与编辑器不一致，锚点不可信。
+        val composing = controller.composing.toString()
+        if (composing.isNotEmpty()) {
+            if (before.endsWith(composing)) {
+                before = before.dropLast(composing.length)
+            } else {
+                incomplete = true
+            }
+        }
+
+        if (!selected.isNullOrEmpty()) {
+            val source = selected.toString()
+            if (source.length > translateReadChars) incomplete = true
+            return com.board.ime.translation.TranslationAnchor(
+                sourceText = source.take(translateReadChars),
+                selected = true,
+                beforeText = before,
+                afterText = after,
+                incomplete = incomplete,
+            )
+        }
+        return com.board.ime.translation.TranslationAnchor(
+            sourceText = before + after,
+            selected = false,
+            beforeText = before,
+            afterText = after,
+            incomplete = incomplete,
+        )
     }
 
     /**
-     * 用译文替换输入框内容。
+     * 用译文替换锚点原文。
      *
-     * 先 `discardComposition()`（只用引擎公开 API，不销毁 Rime 会话），
-     * 避免出现「未提交拼音 + 译文」的混合状态；再按当前光标位置整体替换。
+     * 先校验现状与打开面板时的锚点逐字一致（原文 / 选区 / 上下文
+     * 任一变化都什么都不删）；校验通过才丢弃组词、复核一次，
+     * 然后在 batch edit 里删原文并分块提交译文。
+     * 提交失败返回已上屏前缀长度，会话保留译文并可重试。
      */
-    private fun applyTextReplace(text: String) {
-        val connection = currentInputConnection ?: return
-        controller.discardComposition()
-        val selected = runCatching { connection.getSelectedText(0) }.getOrNull()
-        if (!selected.isNullOrEmpty()) {
-            connection.commitText(text, 1)
-            return
+    private fun applyTextReplace(
+        anchor: com.board.ime.translation.TranslationAnchor,
+        text: String,
+        partialPrefix: String?,
+    ): com.board.ime.translation.TranslationReplaceOutcome {
+        val connection = currentInputConnection
+            ?: return com.board.ime.translation.TranslationReplaceOutcome.CommitFailed(0)
+        if (sensitiveEditor) {
+            return com.board.ime.translation.TranslationReplaceOutcome.AnchorChanged
         }
-        val before = runCatching { connection.getTextBeforeCursor(translateReadChars, 0) }
-            .getOrNull()?.length ?: 0
-        val after = runCatching { connection.getTextAfterCursor(translateReadChars, 0) }
-            .getOrNull()?.length ?: 0
-        if (before > 0 || after > 0) connection.deleteSurroundingText(before, after)
-        connection.commitText(text, 1)
+        val current = captureTranslationAnchor()
+            ?: return com.board.ime.translation.TranslationReplaceOutcome.AnchorChanged
+        com.board.ime.translation.decideTranslationReplace(anchor, current, partialPrefix)
+            ?: return com.board.ime.translation.TranslationReplaceOutcome.AnchorChanged
+
+        applyingTranslationReplace = true
+        try {
+            // 校验通过才动组词；丢弃后复核，防组词丢弃改变了已上屏文本
+            controller.discardComposition()
+            val afterDiscard = captureTranslationAnchor()
+                ?: return com.board.ime.translation.TranslationReplaceOutcome.AnchorChanged
+            val decision = com.board.ime.translation.decideTranslationReplace(
+                anchor,
+                afterDiscard,
+                partialPrefix,
+            ) ?: return com.board.ime.translation.TranslationReplaceOutcome.AnchorChanged
+
+            val batching = runCatching { connection.beginBatchEdit() }.getOrDefault(false)
+            try {
+                if (decision is com.board.ime.translation.TranslationReplaceDecision.DeleteAndCommit &&
+                    (decision.deleteBefore > 0 || decision.deleteAfter > 0)
+                ) {
+                    val deleted = runCatching {
+                        connection.deleteSurroundingText(
+                            decision.deleteBefore,
+                            decision.deleteAfter,
+                        )
+                    }.getOrDefault(false)
+                    if (!deleted) {
+                        // 删除未执行：原文还在，译文保留可重试
+                        return com.board.ime.translation.TranslationReplaceOutcome
+                            .CommitFailed(partialPrefix?.length ?: 0)
+                    }
+                }
+                val result = connection.commitTextChunked(text)
+                return if (result.success) {
+                    // 面板译文上屏后译模式不自译这一行
+                    committedLiveLine = text.substringAfterLast('\n').trim()
+                    lastLiveSource = null
+                    liveGeneration++
+                    liveTranslateJob?.cancel()
+                    injectLiveTranslation(null)
+                    com.board.ime.translation.TranslationReplaceOutcome.Success
+                } else {
+                    com.board.ime.translation.TranslationReplaceOutcome
+                        .CommitFailed(result.committedChars)
+                }
+            } finally {
+                if (batching) runCatching { connection.endBatchEdit() }
+            }
+        } finally {
+            applyingTranslationReplace = false
+        }
     }
 
     // ---------------------------------------------------------------- 译模式
@@ -630,13 +853,24 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 停顿约 0.45 秒后把当前行自动翻译，译文作为候选显示，回车 / 点它替换原文。
      */
     private fun toggleTranslateMode() {
-        if (!translateMode && sensitiveEditor) {
-            Toast.makeText(this, "密码 / 敏感输入框不进行翻译", Toast.LENGTH_SHORT).show()
+        if (!translateMode && (sensitiveEditor || emailOrUrlEditor)) {
+            Toast.makeText(
+                this,
+                if (emailOrUrlEditor && !sensitiveEditor) {
+                    "邮箱 / 网址输入框不开启译模式"
+                } else {
+                    "密码 / 敏感输入框不进行翻译"
+                },
+                Toast.LENGTH_SHORT,
+            ).show()
             return
         }
         translateMode = !translateMode
         lastLiveSource = null
         liveHintShownFor = null
+        committedLiveLine = null
+        liveTooLongHintShown = false
+        liveGeneration++
         liveTranslateJob?.cancel()
         injectLiveTranslation(null)
         if (!translateMode) {
@@ -658,20 +892,61 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 组词 / 已上屏内容变化后调用：计算原文，停顿一下再自动翻译 */
     private fun scheduleLiveTranslation() {
-        if (!translateMode || sensitiveEditor) return
-        val snapshot = liveTranslationSource()
-        if (snapshot == null) {
+        if (!translateMode || sensitiveEditor || emailOrUrlEditor ||
+            applyingTranslationReplace
+        ) return
+        val snapshot = when (val result = liveTranslationSource()) {
+            is com.board.ime.translation.LiveSourceResult.Source ->
+                LiveSource(result.text, result.committedChars)
+
+            com.board.ime.translation.LiveSourceResult.None -> {
+                liveGeneration++
+                liveTranslateJob?.cancel()
+                lastLiveSource = null
+                injectLiveTranslation(null)
+                return
+            }
+
+            com.board.ime.translation.LiveSourceResult.LineTooLong -> {
+                // 当前行超过回看上限：不静默截断翻译尾巴，明确提示一次
+                liveGeneration++
+                liveTranslateJob?.cancel()
+                lastLiveSource = null
+                injectLiveTranslation(null)
+                if (!liveTooLongHintShown) {
+                    liveTooLongHintShown = true
+                    showHint(
+                        "当前行超过 $LIVE_TRANSLATE_READ_CHARS 字，译模式不翻译；" +
+                            "请选中一段用翻译面板",
+                    )
+                }
+                return
+            }
+        }
+        liveTooLongHintShown = false
+        // 旧译文不自译：当前行正是刚上屏的译文且没有待上屏译文时跳过。
+        // 点译文候选上屏也走这里（注入时已记住译文行）。
+        if (snapshot.text == committedLiveLine && controller.liveTranslation == null) {
+            liveGeneration++
             liveTranslateJob?.cancel()
-            lastLiveSource = null
+            lastLiveSource = snapshot
             injectLiveTranslation(null)
             return
         }
-        if (snapshot.text == lastLiveSource) return
-        if (snapshot.text == skipLiveSource) {
-            skipLiveSource = null
-            liveTranslateJob?.cancel()
-            lastLiveSource = snapshot.text
-            injectLiveTranslation(null)
+        if (snapshot.text != committedLiveLine && controller.liveTranslation == null) {
+            // 用户已改到别的内容：旧译文标记失效，之后打回同一句可再翻
+            committedLiveLine = null
+        }
+        if (snapshot == lastLiveSource) return
+        // 原文不变、只是组词刚上屏（committedChars 变了）：译文仍有效，
+        // 只更新覆盖字符数，不重新请求、更不能留旧 committedChars 删字
+        val existing = controller.liveTranslation
+        if (existing != null && !existing.retryAfterDelete &&
+            existing.source == snapshot.text &&
+            existing.committedChars != snapshot.committedChars
+        ) {
+            lastLiveSource = snapshot
+            injectLiveTranslation(existing.copy(committedChars = snapshot.committedChars))
             return
         }
         // 原文已经变了：旧译文立即作废，避免回车把过期译文上屏
@@ -679,6 +954,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         liveTranslateJob?.cancel()
         val provider = translationProvider()
         if (!provider.isConfigured()) return
+        // 发起前就记下原文：失败也不在每次状态变化时重复调接口，
+        // 原文变化后自然重试。
+        lastLiveSource = snapshot
+        val generation = ++liveGeneration
         val source = com.board.ime.translation.TranslationLanguage.fromCode(
             preferences.translationSourceLanguage,
         ) ?: com.board.ime.translation.TranslationLanguage.AUTO
@@ -690,11 +969,19 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             val outcome = provider.translate(
                 com.board.ime.translation.TranslationRequest(snapshot.text, source, target),
             )
+            // 已关模式 / 切编辑器 / 发起新请求：迟到结果不注入
+            if (generation != liveGeneration) return@launch
             when (outcome) {
                 is com.board.ime.translation.TranslationOutcome.Success -> {
                     // 等待期间原文又变了：这个结果已经过期，不显示
-                    if (liveTranslationSource()?.text != snapshot.text) return@launch
-                    lastLiveSource = snapshot.text
+                    val now = liveTranslationSource()
+                    if (now !is com.board.ime.translation.LiveSourceResult.Source ||
+                        !now.matches(snapshot.text, snapshot.committedChars)
+                    ) {
+                        // 等待期间原文 / 已上屏覆盖变了：按新口径重排一次
+                        scheduleLiveTranslation()
+                        return@launch
+                    }
                     injectLiveTranslation(
                         InputController.LiveTranslation(
                             source = snapshot.text,
@@ -723,46 +1010,51 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     /**
-     * 译模式要翻译的原文：**当前行**已上屏文字 +（有组词时的）首选中文。
+     * 译模式要翻译的原文：**当前行**已上屏文字 + 组词预计上屏文本。
      *
-     * 只读光标前有限字符并截到最近一个换行，避免每次停顿都去翻译整篇文档。
+     * 取对象判定（拆解取整串、邮箱不取域名、表达式 / 选区不翻、
+     * 超长不截断）在 [com.board.ime.translation.buildLiveTranslationSource]；
+     * 这里只负责把输入框 / 控制器状态喂进去。回看上限
+     * [LIVE_TRANSLATE_READ_CHARS]，多读 1 字探截断。
      */
-    private fun liveTranslationSource(): LiveSource? {
-        if (sensitiveEditor) return null
-        val connection = currentInputConnection ?: return null
-        val before = runCatching { connection.getTextBeforeCursor(LIVE_TRANSLATE_READ_CHARS, 0) }
-            .getOrNull()?.toString().orEmpty()
-        var head = before
-        val composing = controller.composing
-        if (composing.isNotEmpty() && head.endsWith(composing)) {
-            head = head.dropLast(composing.length)
+    private fun liveTranslationSource(): com.board.ime.translation.LiveSourceResult {
+        if (sensitiveEditor || emailOrUrlEditor) {
+            return com.board.ime.translation.LiveSourceResult.None
         }
-        val committedLine = head.substring(head.lastIndexOf('\n') + 1)
-        val composingText = if (controller.hasComposition) {
-            controller.candidates.firstOrNull()?.text.orEmpty()
-        } else {
-            ""
-        }
-        val text = (committedLine + composingText).trim()
-        if (text.isEmpty()) return null
-        return LiveSource(text = text, committedChars = committedLine.length)
+        // 取源口径只在控制器一份（自定义首位 / 拆解整串 / 长行 / 邮箱判定），
+        // 服务不再自己拼，避免调度时与上屏时算出两份原文互相判过期
+        return controller.liveTranslationSource()
     }
 
     /** 回车 / 点译文：原文没变才允许上屏，防止把过期译文替换掉刚改的内容 */
     private fun commitLiveTranslationIfFresh(): Boolean {
-        val translation = controller.liveTranslation ?: return false
-        if (liveTranslationSource()?.text != translation.source) {
+        // 邮箱 / 网址 / 敏感框里残留的译文不许回车上屏（控制器内另有同门）
+        if (sensitiveEditor || emailOrUrlEditor) {
             injectLiveTranslation(null)
+            lastLiveSource = null
+            return false
+        }
+        val translation = controller.liveTranslation ?: return false
+        if (translation.retryAfterDelete) return controller.commitLiveTranslation()
+        val now = liveTranslationSource()
+        if (now !is com.board.ime.translation.LiveSourceResult.Source ||
+            !now.matches(translation.source, translation.committedChars)
+        ) {
+            injectLiveTranslation(null)
+            lastLiveSource = null
             scheduleLiveTranslation()
             return false
         }
-        // 刚上屏的译文就是当前原文：通知状态变化时跳过这一轮，不必再翻一遍
-        skipLiveSource = translation.commit.substringAfterLast('\n').trim()
-        val committed = controller.commitLiveTranslation()
-        return committed
+        // 刚上屏的译文就是当前行：之后的状态变化跳过翻译，不自译
+        committedLiveLine = translation.commit.substringAfterLast('\n').trim()
+        return controller.commitLiveTranslation()
     }
 
     private fun injectLiveTranslation(value: InputController.LiveTranslation?) {
+        if (value != null) {
+            // 记住待上屏译文的最后一行：点候选上屏后据此识别「旧译文不自译」
+            committedLiveLine = value.commit.substringAfterLast('\n').trim()
+        }
         if (controller.liveTranslation == value) return
         injectingLiveTranslation = true
         controller.setLiveTranslation(value)
@@ -797,6 +1089,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private val dictionaryChangeListener: () -> Unit = {
         refreshNumericCustomPhrases()
         refreshMultilineCustomWords()
+        refreshCustomPhraseWords()
     }
 
     private var binding: BoardKeyboardBinding? = null
@@ -807,6 +1100,76 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private var rimePrepareStarted = false
 
+    /**
+     * 键盘种类切换的方案切换串行锁 + 代际：方案切换全部在后台执行
+     * （主线程同步 select_schema 会等 RimeRuntime 锁/加载词典，
+     * 键盘像退出、过一阵才换好）。连切多次只认最后一次，
+     * 过期任务在拿到锁后直接跳过，不把方案切回旧种类。
+     */
+    // 串行锁在 RimeDeployCoordinator 内，与设置页手动部署 / 词库导入 /
+    // 自定义短语 / 关会话操作共用同一把
+    @Volatile
+    private var schemaSwitchGeneration = 0L
+
+    /**
+     * 方案就绪门控：布局先换、方案后台切的窗口里，按键若直接喂引擎，
+     * 候选是旧方案的，方案切完 librime 重置会话又把组词清掉。
+     * 门控期间按键/选词排队，方案就绪后按原序分帧重喂，组词不丢。
+     *
+     * 引用计数 + token：每个部署任务 acquire 一个 token、finally release，
+     * 异常 / 取消 / 超时都兜底放行，门不会永关。depth 可任意线程增减
+     * （外部部署路径经 RimeDeployCoordinator 监听同步关门），
+     * 队列与重放只在主线程。
+     */
+    @Volatile
+    private var schemaGateDepth = 0
+    private val schemaGatePending: Boolean get() = schemaGateDepth > 0
+    private val gateTokens = mutableSetOf<Long>()
+    private var nextGateToken = 0L
+    /** 外部部署 token（协调器身份）→ 本服务门控 token，按身份配对不猜 FIFO */
+    private val externalGateTokens = mutableMapOf<Long, Long>()
+    /** token → 超时截止（单调时钟）；部署心跳续期，只兜底真挂死 */
+    private val gateDeadlines = mutableMapOf<Long, Long>()
+    private val gateStartedAt = mutableMapOf<Long, Long>()
+    /** token → 退避来源：超时记账分清方案切换与外部部署，互不清零 */
+    private val gateTokenSources = mutableMapOf<Long, SchemaRetryBackoff.Source>()
+    private var gateLongPressHintShown = false
+    @Volatile private var inputViewVisible = false
+    /** 等部署锁的内部切换 token：等待期不超时（最新代际保持排队），拿到锁才起算 */
+    private val gateWaitingTokens = mutableSetOf<Long>()
+    /** Rime 首次初始化失败过：打开键盘 / 切换 / 首键按退避重试 */
+    @Volatile private var rimeInitFailed = false
+    /** 剪贴板插入完成屏障：内容读完上屏前，后续按键排队保序 */
+    private var clipboardInsertBarrier = 0
+    private val pendingClipboardInsertIds = mutableSetOf<Long>()
+    private var clipboardInsertWaitingCommit: (() -> Unit)? = null
+    /** 剪贴板写串行：toggle/删除/清空按发起顺序，不交错 */
+    private val clipboardWriteMutex = Mutex()
+    private val queuedKeyActions = SchemaGateQueue()
+    private var replayScheduled = false
+    private var inReplayAction = false
+    private var queueDroppedCount = 0
+
+    /** 方案切换失败退避：冷却期内不逐键重试、不反复弹提示 */
+    private val schemaRetryBackoff = SchemaRetryBackoff()
+
+    /** 方案曾经成功就绪过（区分首次初始化的 lastKnownSchema=null 与失败后的 null） */
+    @Volatile
+    private var schemaEverReady = false
+
+    /** 最近确认的当前方案（后台切换/初始化完成后回填），null=未知 */
+    @Volatile
+    private var lastKnownSchema: String? = null
+
+    /**
+     * 本服务内部写 keyboard_kind / input_mode 时抑制偏好监听重入：
+     * SharedPreferences 监听在 apply() 调用线程同步回调，旧顺序下
+     * 写偏好先触发 setLetterMode（按旧布局提交组词+刷新），
+     * 再 applyKeyboardKind，等于切换路径跑两遍状态机。
+     */
+    @Volatile
+    private var suppressKindPreferenceListener = false
+
     /** 编辑器代际：切输入框/结束输入即递增，异步上屏前校验防串到别的编辑器 */
     @Volatile
     private var editorGeneration = 0L
@@ -814,6 +1177,14 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     /** 换行自定义词的匹配表：Rime 的 custom_phrase 放不下，由 Board 候选层直接上屏 */
     @Volatile
     private var multilineCustomWords: com.board.ime.dictionary.CustomWordIndex? = null
+
+    /**
+     * `custom_phrase` 全表缓存：隐私门内识别自定义词候选降序用。
+     * 引擎重建（切引擎种类）时回填新引擎，不等下次进入输入框刷新，
+     * 免得邮箱框里门短暂失效。
+     */
+    @Volatile
+    private var customPhraseWordsCache: List<com.board.ime.dictionary.CustomWord> = emptyList()
 
     /** 学习词的最后使用时间与 30 天淡出（纯本地，见 LearnedWordDecay） */
     private val learnedDecay by lazy { LearnedWordDecay(this) }
@@ -838,7 +1209,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     private val preferenceListener =
-        SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> applyPreferences() }
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key -> applyPreferences(key) }
 
     /**
      * 外观 / 尺寸参数（独立存储）的变更监听。
@@ -874,6 +1245,57 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     // ------------------------------------------------------------ 生命周期
+
+    /** 外部部署门控监听：token 身份配对，心跳续期，成功清退避 */
+    private val deployGateListener = object : RimeDeployCoordinator.GateListener {
+        override fun onGateClosed(token: Long) {
+            synchronized(externalGateTokens) {
+                if (token in externalGateTokens) return // 重放/重复关门不重复 acquire
+            }
+            // 部署重置会话前先提交现有组词（握手等主线程提交完再放部署走）
+            commitCompositionBeforeDeploy()
+            val serviceToken = acquireSchemaGate(SchemaRetryBackoff.Source.EXTERNAL)
+            synchronized(externalGateTokens) {
+                // 并发重复关门时只保留先到的一枚，后到的立即放行不泄漏
+                val existing = externalGateTokens.putIfAbsent(token, serviceToken)
+                if (existing != null) releaseSchemaGate(serviceToken)
+            }
+        }
+
+        override fun onGateOpened(token: Long, success: Boolean, cancelled: Boolean) {
+            val serviceToken = synchronized(externalGateTokens) {
+                externalGateTokens.remove(token)
+            } ?: return
+            if (cancelled) {
+                // 取消不是失败：不记退避也不清冷却
+            } else if (success) {
+                // 外部部署成功只清外部账，不清方案切换失败的冷却
+                schemaRetryBackoff.recordSuccess(SchemaRetryBackoff.Source.EXTERNAL)
+            } else {
+                schemaRetryBackoff.recordFailure(
+                    monoNow(), incidentId = serviceToken,
+                    source = SchemaRetryBackoff.Source.EXTERNAL,
+                )
+            }
+            releaseSchemaGate(serviceToken)
+            serviceScope.launch {
+                val actual = runCatching { RimeRuntime.currentSchema() }
+                    .getOrDefault("").ifEmpty { null }
+                mainHandler.post {
+                    // 期间又有部署关门时 actual 可能已是中间态，
+                    // 不回填过期方案（下一次开门会回填最新），防自愈误触发
+                    if (actual != null && !schemaGatePending) {
+                        lastKnownSchema = actual
+                        schemaEverReady = true
+                    }
+                    refreshInputView()
+                }
+            }
+        }
+
+        override fun onGateHeartbeat(token: Long, external: Boolean) =
+            renewSchemaGateDeadline(token, external)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -915,12 +1337,19 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             syncEngine?.onPhrasesApplied = { refreshPhrasesFromDatabase() }
         }
 
+        // 外部部署（设置页手动部署 / 词库导入 / 自定义短语 / 关会话操作）
+        // 统一过门控：部署真正开始（持锁后）同步关门排队按键，
+        // 结束按 token 身份开门并回填真实方案
+        RimeDeployCoordinator.registerGateListener(this, deployGateListener)
         preferences.registerListener(preferenceListener)
         settingsRepository.registerListener(uiSettingsListener)
         bootstrapDatabase()
         prepareRimeIfNeeded()
         // 设置页 / 同步改完自定义词后，立即刷新当前会话的 Board 侧映射（不必重进输入框）
         DictionaryChangeNotifier.register(dictionaryChangeListener)
+        // 预热 custom_phrase 识别表：首次直接进邮箱 / 网址框时隐私门已生效，
+        // 不等 onStartInputView 的异步刷新（竞态窗口内自定义词会短暂首位）
+        refreshCustomPhraseWords()
     }
 
     override fun onCreateInputView(): View {
@@ -946,18 +1375,65 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             emojiHeader = binding.emojiHeader,
             emojiPanel = binding.emojiPanel,
             candidateGridPanel = binding.candidateGridPanel,
+            keyboardSwitchBar = binding.keyboardSwitchBar,
         )
-        panel.onCandidateSelected = { index -> controller.pickCandidate(index) }
-        panel.onSegmentTap = { controller.onSegmentTap(it) }
-        panel.onSegmentMergeToggle = { controller.onSegmentMergeToggle(it) }
-        panel.onExpandedBackspace = { controller.expandedBackspace() }
-        panel.onClearComposition = { controller.clearExpandedComposition() }
-        panel.onComposingClicked = { controller.commitCompositionAsIs() }
+        panel.onCandidateSelected = { index -> pickCandidateGated(index) }
+        panel.onSegmentTap = { index ->
+            // 捕获组词：排队期间前面按键改了分段时旧下标作废，不选错段
+            val captured = controller.composing.toString()
+            if (!queueIfSchemaPending {
+                    if (controller.composing.toString() == captured) {
+                        controller.onSegmentTap(index)
+                    }
+                }
+            ) {
+                controller.onSegmentTap(index)
+            }
+        }
+        panel.onSegmentMergeToggle = { index ->
+            val captured = controller.composing.toString()
+            if (!queueIfSchemaPending {
+                    if (controller.composing.toString() == captured) {
+                        controller.onSegmentMergeToggle(index)
+                    }
+                }
+            ) {
+                controller.onSegmentMergeToggle(index)
+            }
+        }
+        panel.onExpandedBackspace = {
+            if (!queueCountIfSchemaPending(mergeKey = "expanded-backspace") { count ->
+                    repeat(count) { controller.expandedBackspace() }
+                }
+            ) {
+                controller.expandedBackspace()
+            }
+        }
+        panel.onClearComposition = {
+            if (!queueIfSchemaPending { controller.clearExpandedComposition() }) {
+                controller.clearExpandedComposition()
+            }
+        }
+        panel.onCandidatesCollapsed = {
+            if (!queueIfSchemaPending { controller.exitSegmentSelectionOnCollapse() }) {
+                controller.exitSegmentSelectionOnCollapse()
+            }
+        }
+        panel.onComposingClicked = {
+            if (!queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+                    controller.commitCompositionAsIs()
+                }
+            ) {
+                controller.commitCompositionAsIs()
+            }
+        }
         panel.onMoreAction = { action -> onMoreAction(action) }
-        panel.onToolboxSymbols = { controller.showSymbols() }
+        panel.onToolboxSymbols = {
+            if (!queueIfSchemaPending { controller.showSymbols() }) controller.showSymbols()
+        }
         panel.onClipboardInsert = { item -> insertClipboardItem(item) }
-        panel.onClipboardTogglePin = { item -> setClipboardPinned(item, !item.isPinned) }
-        panel.onClipboardToggleFavorite = { item -> setClipboardFavorite(item, !item.isFavorite) }
+        panel.onClipboardTogglePin = { item -> toggleClipboardPinned(item) }
+        panel.onClipboardToggleFavorite = { item -> toggleClipboardFavorite(item) }
         panel.onClipboardDelete = { item -> deleteClipboardItem(item) }
         panel.onClipboardClearHistory = { includeProtected -> clearClipboardHistory(includeProtected) }
         panel.onClipboardLoadContent = { id, onLoaded -> loadClipboardContent(id, onLoaded) }
@@ -973,7 +1449,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             observeClipboard(panel.searchQuery, remoteOnly)
         }
         panel.onCollapseKeyboard = { collapseKeyboard() }
-        panel.onSwitchKeyboard = { onSwitchKeyboard() }
+        panel.keyboardKindProvider = { controller.keyboardKind }
+        panel.onKeyboardKindSelected = { kind -> switchKeyboardKind(kind) }
         panel.onVoiceCancel = { voiceSession?.cancel() }
         panel.onVoiceStop = { voiceSession?.toggle() }
         panel.onTranslationClose = { translationSession().close() }
@@ -1000,11 +1477,23 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         panel.onTranslationInfo = { showTranslationInfoCard() }
         panel.onPhrasesClose = { panelController?.closePhrases() }
         panel.onPhrasesAdd = { addPhrase() }
-        panel.onPhrasesUse = { entry -> usePhrase(entry) }
+        panel.onPhrasesUse = { entry -> if (!queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) { usePhrase(entry) }) usePhrase(entry) }
         panel.onPhrasesEdit = { entry -> editPhrase(entry) }
         panel.onPhrasesDelete = { entry -> deletePhrase(entry) }
         panel.onPhrasesReorder = { order -> reorderPhrases(order) }
-        panel.onEmojiInsert = { emoji -> insertEmoji(emoji) }
+        // 表情隐私门接线：密码 / NO_SUGGESTIONS / 禁止个性化学习（sensitiveEditor）
+        // 与邮箱 / 网址框只上屏不记最近；provider 每次点选时读当前编辑器状态
+        panel.emojiRecentRecordingAllowedProvider = {
+            !sensitiveEditor && !emailOrUrlEditor
+        }
+        panel.onEmojiInsertWithRecordFlag = { emoji, recordRecent ->
+            if (!queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+                    insertEmoji(emoji, recordRecent)
+                }
+            ) {
+                insertEmoji(emoji, recordRecent)
+            }
+        }
         panel.onEmojiSearch = { query -> emojiRepository?.search(query).orEmpty() }
         panel.onEmojiAll = { emojiRepository?.all().orEmpty() }
         panel.onEmojiRecent = { emojiRepository?.recent().orEmpty() }
@@ -1038,25 +1527,82 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         return binding.root
     }
 
+    /** 切编辑器丢弃排队按键时明确提示数量，不静默 */
+    private fun discardQueuedKeysForEditorSwitch() {
+        val count = queuedKeyActions.size
+        queuedKeyActions.clear()
+        queueDroppedCount = 0
+        replayScheduled = false
+        clipboardInsertWaitingCommit = null
+        clipboardInsertBarrier = 0
+        pendingClipboardInsertIds.clear()
+        if (count > 0) {
+            showHint("切换输入框，方案切换中排队的 $count 个按键已丢弃")
+        }
+    }
+
+    private fun cancelThemeRevealOverlay() {
+        binding?.keyboardRoot?.let { com.board.ime.ui.ThemeReveal.cancel(it) }
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        if (!restarting) editorGeneration++
+        inputViewVisible = true
+        cancelThemeRevealOverlay()
+        if (!restarting) { editorGeneration++; discardQueuedKeysForEditorSwitch() }
         // 新的一次输入一定不是「收起键盘」造成的中断，清掉标记，避免残留
         hidingForCollapse = false
         sensitiveEditor = isSensitiveEditor(info)
-        if (!restarting || sensitiveEditor) {
-            // 新输入（或敏感框）：译模式不跨输入框保留，防自动读取/发送
+        emailOrUrlEditor = isEmailOrUrlEditor(info)
+        if (!restarting || sensitiveEditor || emailOrUrlEditor) {
+            // 新输入（或敏感 / 邮箱 / 网址框）：译模式不跨输入框保留，防自动读取/发送
             translateMode = false
+            liveGeneration++
             liveTranslateJob?.cancel()
             lastLiveSource = null
+            committedLiveLine = null
+            liveTooLongHintShown = false
             injectLiveTranslation(null)
+            // 语音待提交文本 / 翻译原文译文不跨编辑器保留，
+            // 防旧结果上屏到新输入框（尤其敏感框）
+            voiceSession?.cancel()
+            translation?.close()
         }
-        controller.onStartInput(currentInputConnection, info, keepLayer = restarting)
-        panelController?.resetToIdle()
+        if (restarting) {
+            // 旋转/重连同一编辑器：保留组词与面板，只换连接/隐私门
+            controller.onRestartInput(currentInputConnection, info)
+        } else {
+            controller.onStartInput(currentInputConnection, info, keepLayer = false)
+        }
+        // 同方案的配置变化（模糊音 / 繁体 / 双拼）部署失败后也要自愈：
+        // syncRimeOptionsIfChanged 按 desired vs applied 判定，触发了部署就
+        // 不再叠加方案自愈（部署本身会切到当前种类方案）
+        val optionsDeploying = syncRimeOptionsIfChanged()
+        // 布局与方案不一致（上次切换/部署失败，含 lastKnownSchema=null）时
+        // 打开键盘即重试自愈；失败退避冷却期内不重试，避免逐次打开都卡
+        if (!optionsDeploying && preferences.engineKind == EngineKind.RIME) {
+            when {
+                !rimePrepareStarted && rimeInitFailed -> prepareRimeIfNeeded()
+                !schemaGatePending && rimePrepareStarted &&
+                    lastKnownSchema != schemaFor(controller.keyboardKind) -> {
+                    if (schemaRetryBackoff.canRetry(monoNow())) {
+                        switchRimeSchemaAsync(controller.keyboardKind)
+                    } else {
+                        scheduleSchemaRetryAfterCooldown()
+                    }
+                }
+            }
+        }
+        if (!restarting) panelController?.resetToIdle()
+        // 隐藏期间暂停的重放：回来且门已开则续放
+        if (!queuedKeyActions.isEmpty() && !schemaGatePending) {
+            mainHandler.post { replayQueuedKeys() }
+        }
         stopClipboardObservation()
         refreshBlockedWords()
         refreshNumericCustomPhrases()
         refreshMultilineCustomWords()
+        refreshCustomPhraseWords()
         sweepLearnedDecay()
         applyTheme()
     }
@@ -1066,13 +1612,19 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         // 这样键盘再出来时还能接着刚才的输入（不清空 composing）。
         val collapseOnly = hidingForCollapse
         hidingForCollapse = false
-        if (!collapseOnly) editorGeneration++
+        inputViewVisible = false
+        cancelThemeRevealOverlay()
+        // 收起只暂停重放（队列保留）；真正切框才丢弃并提示
+        if (!collapseOnly) { editorGeneration++; discardQueuedKeysForEditorSwitch() }
         Log.d(TAG, "onFinishInputView finishing=$finishingInput collapse=$collapseOnly")
         // 键盘收起 / 结束输入时，若语音正在录音，立即取消并释放录音资源（不提交）
         voiceSession?.pressCancel()
         if (!collapseOnly) {
             controller.onFinishInput()
             panelController?.resetToIdle()
+            // 联想/英文个人词防抖落盘在结束输入时同步刷盘
+            controller.associationStore?.flush()
+            com.board.ime.engine.EnglishLexicon.flushPersonal()
         }
         stopClipboardObservation()
         super.onFinishInputView(finishingInput)
@@ -1087,17 +1639,43 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        controller.onSelectionChanged(candidatesStart, candidatesEnd)
+        controller.onSelectionChanged(candidatesStart, candidatesEnd, newSelStart, newSelEnd)
+        // 光标移走后译模式按新位置重算原文（旧译文由调度逻辑作废 / 更新）
+        if (translateMode) scheduleLiveTranslation()
     }
 
     /** 旋转屏幕 / 分屏：重新算尺寸，不改动输入状态 */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        cancelThemeRevealOverlay()
         applyTheme()
     }
 
     override fun onDestroy() {
         if (active === this) active = null
+        // 只注销自己的监听：旧实例销毁不抹新实例刚注册的
+        RimeDeployCoordinator.unregisterGateListener(this)
+        synchronized(gateTokens) {
+            gateTokens.clear()
+            gateDeadlines.clear()
+            gateStartedAt.clear()
+            gateTokenSources.clear()
+            gateWaitingTokens.clear()
+            schemaGateDepth = 0
+        }
+        synchronized(externalGateTokens) { externalGateTokens.clear() }
+        if (!queuedKeyActions.isEmpty()) {
+            // 排队动作闭包绑旧实例控制器，不能迁移到新实例重放；
+            // 明确提示丢弃，不无声消失
+            Log.w(TAG, "实例销毁丢弃排队按键 ${queuedKeyActions.size} 条")
+            runCatching {
+                android.widget.Toast.makeText(
+                    this, "方案切换中排队的按键已丢弃", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        queuedKeyActions.clear()
+        replayScheduled = false
         DictionaryChangeNotifier.unregister(dictionaryChangeListener)
         networkCallback?.let { cb ->
             runCatching {
@@ -1122,7 +1700,15 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         translationScope.cancel()
         phraseCollector?.cancel()
         phraseCollector = null
-        RimeRuntime.close()
+        controller.associationStore?.flush()
+        com.board.ime.engine.EnglishLexicon.flushPersonal()
+        // 部署正持锁时不 finalize：部署线程还在用会话，强关会竞态崩；
+        // 运行时保留给下一实例复用，部署完成自行开门
+        if (!RimeDeployCoordinator.isDeployActive()) {
+            RimeRuntime.close()
+        } else {
+            Log.w(TAG, "销毁时部署进行中，跳过 Rime finalize")
+        }
         binding = null
         panelController = null
         super.onDestroy()
@@ -1135,7 +1721,363 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     // ------------------------------------------------------------ 键盘回调
 
+    /**
+     * 键盘切换条打字让位：切换条是瞬时选择，一开始打字就收起，
+     * 让位给候选栏（有组词 / 候选时）或工具栏（英文直输、数字、符号等
+     * 无组词输入时）。面板自身的让位只认组词非空，英文 / 数字直输时
+     * 组词为空、切换条会一直占着工具栏，所以在按键入口先收；
+     * 随后的状态刷新会按新组词 / 候选把面板落到候选栏或工具栏。
+     */
+    private fun yieldKeyboardSwitchBarForTyping() {
+        val panel = panelController ?: return
+        if (panel.currentState == TopPanelState.KEYBOARD_SWITCH) {
+            panel.yieldKeyboardSwitchForTyping()
+        }
+    }
+
+    // ------------------------------------------------------------ 方案门控
+
+    /** 单调时钟：退避 / 门控超时不受系统时间回拨影响 */
+    private fun monoNow(): Long = SystemClock.elapsedRealtime()
+
+    /**
+     * 关门：返回 token，部署任务 finally 里 [releaseSchemaGate] 放行。
+     * 超时只兜底真挂死：部署心跳（协调器周期心跳 / 轮询主动心跳）
+     * 持续续期，大词库部署数分钟不会中途开门；但有绝对上限，
+     * 心跳在、部署却永远不结束时最终仍放行，键盘不锁死。
+     * 可任意线程调用（外部部署路径经协调器监听同步关门）。
+     */
+    private fun acquireSchemaGate(
+        source: SchemaRetryBackoff.Source = SchemaRetryBackoff.Source.SCHEMA,
+        waitingForDeployLock: Boolean = false,
+    ): Long {
+        val token: Long
+        synchronized(gateTokens) {
+            token = ++nextGateToken
+            gateTokens.add(token)
+            val now = monoNow()
+            gateStartedAt[token] = now
+            gateTokenSources[token] = source
+            gateDeadlines[token] = now + GATE_TIMEOUT_MS
+            if (waitingForDeployLock) gateWaitingTokens.add(token)
+            schemaGateDepth = gateTokens.size
+        }
+        mainHandler.postDelayed({ checkSchemaGateTimeout(token) }, GATE_TIMEOUT_MS)
+        return token
+    }
+
+    /**
+     * 内部切换真正拿到部署锁：等待期结束，超时/绝对上限从此刻起算，
+     * 之后靠心跳续期。等待期间不超时，最新代际一直排队不先放行。
+     */
+    private fun markGateDeployStarted(token: Long) {
+        synchronized(gateTokens) {
+            if (token !in gateTokens) return
+            gateWaitingTokens.remove(token)
+            val now = monoNow()
+            gateStartedAt[token] = now
+            gateDeadlines[token] = now + GATE_TIMEOUT_MS
+        }
+        mainHandler.postDelayed({ checkSchemaGateTimeout(token) }, GATE_TIMEOUT_MS)
+    }
+
+    /** 新代际取代旧的等待中切换：旧 token 立即放行（新 token 仍关门），不叠深度 */
+    private fun releaseSupersededWaitingGates(exceptToken: Long) {
+        val stale = synchronized(gateTokens) {
+            gateWaitingTokens.filter { it != exceptToken }
+        }
+        stale.forEach { releaseSchemaGate(it) }
+    }
+
+    /**
+     * 部署/自愈前提交组词握手：主线程直接提交；后台部署线程 post 到
+     * 主线程并等提交完成（上限 2s，超时不堵死部署），防会话重置吞组词。
+     */
+    private fun commitCompositionBeforeDeploy() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { controller.commitCompositionForDeploy() }
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        mainHandler.post {
+            runCatching { controller.commitCompositionForDeploy() }
+            latch.countDown()
+        }
+        runCatching { latch.await(2, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
+    /**
+     * 部署心跳：只续持有者自己那扇门。外部部署按协调器 token 查映射，
+     * 内部切换传自有 token；等锁的部署不发心跳，不能掩盖持锁者挂死。
+     */
+    private fun renewSchemaGateDeadline(token: Long, external: Boolean) {
+        val serviceToken = if (external) {
+            synchronized(externalGateTokens) { externalGateTokens[token] } ?: return
+        } else {
+            token
+        }
+        val now = monoNow()
+        synchronized(gateTokens) {
+            if (serviceToken !in gateTokens || serviceToken in gateWaitingTokens) return
+            val started = gateStartedAt[serviceToken] ?: now
+            gateDeadlines[serviceToken] =
+                minOf(now + GATE_TIMEOUT_MS, started + GATE_MAX_LIFETIME_MS)
+        }
+    }
+
+    private fun checkSchemaGateTimeout(token: Long) {
+        val remaining: Long
+        synchronized(gateTokens) {
+            if (token !in gateTokens) return
+            if (token in gateWaitingTokens) {
+                // 等部署锁：最新代际保持排队不超时，拿到锁后 markGateDeployStarted 起算
+                mainHandler.postDelayed({ checkSchemaGateTimeout(token) }, GATE_TIMEOUT_MS)
+                return
+            }
+            remaining = (gateDeadlines[token] ?: 0L) - monoNow()
+        }
+        if (remaining > 0) {
+            // 心跳续过期：到新截止再查
+            mainHandler.postDelayed({ checkSchemaGateTimeout(token) }, remaining)
+            return
+        }
+        releaseSchemaGate(token, timedOut = true)
+    }
+
+    /** 开门：token 幂等，深度归零后分帧重放排队动作 */
+    private fun releaseSchemaGate(token: Long, timedOut: Boolean = false) {
+        val drained: Boolean
+        val source: SchemaRetryBackoff.Source
+        synchronized(gateTokens) {
+            if (!gateTokens.remove(token)) return
+            gateDeadlines.remove(token)
+            gateStartedAt.remove(token)
+            gateWaitingTokens.remove(token)
+            source = gateTokenSources.remove(token) ?: SchemaRetryBackoff.Source.SCHEMA
+            schemaGateDepth = gateTokens.size
+            drained = gateTokens.isEmpty()
+        }
+        // 超时/提前放行也要清外部映射，不等部署真正结束才移除（防泄漏）
+        synchronized(externalGateTokens) {
+            externalGateTokens.entries.removeAll { it.value == token }
+        }
+        if (timedOut) {
+            Log.w(TAG, "方案门控超时自动放行 drained=$drained")
+            mainHandler.post {
+                // 与任务完成失败同 incident 去重，不叠退避档位
+                schemaRetryBackoff.recordFailure(monoNow(), incidentId = token, source = source)
+                if (schemaRetryBackoff.shouldHint(monoNow(), source)) {
+                    showHint(
+                        if (drained) {
+                            "键盘方案切换超时，已恢复输入"
+                        } else {
+                            "键盘方案切换较慢，仍在处理中"
+                        },
+                    )
+                }
+            }
+        }
+        if (drained) {
+            gateLongPressHintShown = false
+            mainHandler.post { replayQueuedKeys() }
+        }
+    }
+
+    /**
+     * 门控中（或正在重放）则排队返回 true；布局与方案不一致
+     * （上次切换失败，含 lastKnownSchema=null）时先自愈再排队，
+     * 退避冷却期内不重试、本键直接放行喂旧方案，不逐键卡顿。
+     */
+    private fun queueCountIfSchemaPending(
+        priority: SchemaGateQueue.Priority = SchemaGateQueue.Priority.NORMAL,
+        mergeKey: String? = null,
+        action: (Int) -> Unit,
+    ): Boolean {
+        if (inReplayAction) return false
+        if (!schemaGatePending && !replayScheduled && clipboardInsertBarrier == 0) {
+            if (preferences.engineKind == EngineKind.RIME && !rimePrepareStarted &&
+                rimeInitFailed
+            ) {
+                // 首键触发初始化重试（退避内不重试、本键放行不卡死）
+                if (!schemaRetryBackoff.canRetry(monoNow())) return false
+                prepareRimeIfNeeded()
+                if (!schemaGatePending) return false
+            } else if (preferences.engineKind == EngineKind.RIME && rimePrepareStarted &&
+                lastKnownSchema != schemaFor(controller.keyboardKind)
+            ) {
+                // 布局与方案不一致：冷却内也保持排队并排期重试，
+                // 不把按键喂给旧方案（冷却后自动自愈，队列保序重放）
+                if (schemaRetryBackoff.canRetry(monoNow())) {
+                    switchRimeSchemaAsync(controller.keyboardKind)
+                } else if (!schemaGatePending) {
+                    // 冷却内保持排队：等待 token 关门，冷却到期先发起自愈
+                    // （新 token 关门）再释放等待 token，队列不提前放行
+                    val token = acquireSchemaGate(waitingForDeployLock = true)
+                    mainHandler.postDelayed({
+                        if (preferences.engineKind == EngineKind.RIME &&
+                            rimePrepareStarted &&
+                            lastKnownSchema != schemaFor(controller.keyboardKind)
+                        ) {
+                            switchRimeSchemaAsync(controller.keyboardKind)
+                        }
+                        releaseSchemaGate(token)
+                    }, schemaRetryBackoff.cooldownRemainingMs(monoNow()) + 50L)
+                }
+            } else {
+                return false
+            }
+        }
+        val dropped = queuedKeyActions.offer(
+            SchemaGateQueue.Entry(editorGeneration, priority, mergeKey, action),
+        )
+        if (dropped) {
+            queueDroppedCount++
+            if (queueDroppedCount == 1 || queueDroppedCount % 20 == 0) {
+                showHint("方案切换中队列已满，已丢弃 $queueDroppedCount 个按键")
+            }
+        }
+        return true
+    }
+
+    /** 无参动作的便捷重载 */
+    private fun queueIfSchemaPending(
+        priority: SchemaGateQueue.Priority = SchemaGateQueue.Priority.NORMAL,
+        mergeKey: String? = null,
+        action: () -> Unit,
+    ): Boolean = queueCountIfSchemaPending(priority, mergeKey) { action() }
+
+    private var schemaRetryScheduled = false
+
+    /** 冷却到期自动自愈（只排一个） */
+    private fun scheduleSchemaRetryAfterCooldown() {
+        if (schemaRetryScheduled) return
+        schemaRetryScheduled = true
+        val delay = schemaRetryBackoff.cooldownRemainingMs(monoNow()) + 50L
+        mainHandler.postDelayed({
+            schemaRetryScheduled = false
+            if (preferences.engineKind != EngineKind.RIME) return@postDelayed
+            if (!rimePrepareStarted && rimeInitFailed) {
+                prepareRimeIfNeeded()
+            } else if (rimePrepareStarted &&
+                lastKnownSchema != schemaFor(controller.keyboardKind) &&
+                !schemaGatePending
+            ) {
+                switchRimeSchemaAsync(controller.keyboardKind)
+            }
+        }, delay)
+    }
+
+    /** 切换重试耗尽：布局回退到真实方案对应的种类，不让布局与方案长期不一致 */
+    private fun fallbackLayoutToKnownSchema() {
+        val known = lastKnownSchema ?: return
+        val kind = when (known) {
+            RimeRuntime.T9_SCHEMA -> KeyboardKind.T9
+            RimeRuntime.JP_SCHEMA -> KeyboardKind.JAPANESE
+            else -> KeyboardKind.QWERTY
+        }
+        if (kind == controller.keyboardKind) return
+        controller.applyKeyboardKind(kind)
+        suppressKindPreferenceListener = true
+        try {
+            preferences.keyboardKind = kind
+            persistLetterMode()
+        } finally {
+            suppressKindPreferenceListener = false
+        }
+        refreshInputView()
+        showHint("键盘方案切换失败，已恢复原键盘")
+    }
+
+    /**
+     * 选词过门：捕获点击时的候选文本与组词，重放时校验仍一致才选，
+     * 候选已变（排队按键先重放改了组词）则丢弃，不按过期下标选错词。
+     */
+    private fun pickCandidateGated(index: Int) {
+        val capturedText = controller.candidates.getOrNull(index)?.text
+        val capturedComposing = controller.composing.toString()
+        val queued = queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+            if (controller.composing.toString() != capturedComposing) return@queueIfSchemaPending
+            val current = controller.candidates
+            val target = when {
+                current.getOrNull(index)?.text == capturedText -> index
+                capturedText != null -> current.indexOfFirst { it.text == capturedText }
+                else -> -1
+            }
+            if (target >= 0) controller.pickCandidate(target)
+        }
+        if (!queued) controller.pickCandidate(index)
+    }
+
+    /**
+     * 分帧重放：每帧最多一小批，不把积压动作同步全量堵主线程；
+     * 重放期间新按键继续排队保序；新门控关上则暂停，等再次放行。
+     */
+    private fun replayQueuedKeys() {
+        if (inReplayAction) return
+        if (!inputViewVisible) {
+            // 键盘隐藏：暂停重放，队列保留，回来续放不串框
+            replayScheduled = !queuedKeyActions.isEmpty()
+            return
+        }
+        if (schemaGatePending) {
+            // 新门控关上：暂停重放，队列保留，等再次放行续放
+            replayScheduled = !queuedKeyActions.isEmpty()
+            return
+        }
+        if (queuedKeyActions.isEmpty()) {
+            replayScheduled = false
+            queueDroppedCount = 0
+            return
+        }
+        if (clipboardInsertWaitingCommit != null) {
+            replayScheduled = true
+            return
+        }
+        replayScheduled = true
+        val deadline = monoNow() + REPLAY_FRAME_BUDGET_MS
+        var executed = 0
+        while (!schemaGatePending && executed < REPLAY_FRAME_MAX_ACTIONS &&
+            monoNow() < deadline
+        ) {
+            queuedKeyActions.discardStale(editorGeneration)
+            val entry = queuedKeyActions.poll() ?: break
+            if (entry.editorGeneration != editorGeneration) continue
+            val count = entry.repeatCount.coerceAtMost(REPLAY_FRAME_MAX_ACTIONS)
+            if (entry.repeatCount > count) {
+                entry.repeatCount -= count
+                queuedKeyActions.addFirst(entry)
+            }
+            inReplayAction = true
+            try {
+                runCatching { entry.action(count) }
+                    .onFailure { Log.w(TAG, "重放排队按键失败：${it.message}") }
+            } finally {
+                inReplayAction = false
+            }
+            executed += count
+            if (clipboardInsertWaitingCommit != null) break
+        }
+        if (!queuedKeyActions.isEmpty() && !schemaGatePending) {
+            mainHandler.post { replayQueuedKeys() }
+        } else if (queuedKeyActions.isEmpty()) {
+            replayScheduled = false
+            queueDroppedCount = 0
+        }
+    }
+
     override fun onKey(key: KeySpec) {
+        // 剪贴板搜索不经引擎，门控期也直通，不被方案切换拖住
+        // 表情搜索与剪贴板搜索同理直通搜索框，不入队串到编辑器
+        val searching = panelController?.isSearching == true ||
+            panelController?.isEmojiSearching == true
+        if (!searching) {
+            val priority = if (key.type == KeyType.SPACE || key.type == KeyType.ENTER) {
+                SchemaGateQueue.Priority.HIGH
+            } else {
+                SchemaGateQueue.Priority.NORMAL
+            }
+            if (queueIfSchemaPending(priority) { onKey(key) }) return
+        }
         // 剪贴板搜索：按键先给搜索框，不打断、也不污染正在编辑的输入框
         val panel = panelController
         if (panel != null && panel.handleSearchKey(key)) {
@@ -1143,6 +2085,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             return
         }
         playKeyFeedback(key)
+        if (isTypingKeyType(key.type)) yieldKeyboardSwitchBarForTyping()
         // 译模式：回车换用译文（没有新鲜译文时仍按普通回车处理）
         if (key.type == KeyType.ENTER && translateMode && commitLiveTranslationIfFresh()) {
             return
@@ -1154,11 +2097,43 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     override fun onKeyLongPress(key: KeySpec) {
+        // 搜索态长按不串编辑器：句号进搜索词（剪贴板），其余消费
+        if (panelController?.isSearching == true || panelController?.isEmojiSearching == true) {
+            if (key.type == KeyType.PUNCTUATION) {
+                panelController?.handleSearchKey(
+                    KeySpec(KeyType.PERIOD, text = "。"),
+                )
+            }
+            return
+        }
+        // 门控期：文本类长按（句号 / 换行）排队；语音 / 译模式 / 系统选择器
+        // 是瞬时手势，排队重放会错位，直接拦截不执行
+        if (!inReplayAction && (schemaGatePending || replayScheduled)) {
+            when (key.type) {
+                KeyType.PUNCTUATION, KeyType.ENTER ->
+                    if (queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
+                            onKeyLongPress(key)
+                        }
+                    ) {
+                        return
+                    }
+                else -> {
+                    // 瞬时手势门控期丢弃要让用户知道原因，不静默无反应
+                    if (!gateLongPressHintShown) {
+                        gateLongPressHintShown = true
+                        showHint("方案切换中，稍后再试")
+                    }
+                    return
+                }
+            }
+        }
         if (key.type == KeyType.LANGUAGE) {
             getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
         } else if (key.type == KeyType.PUNCTUATION) {
+            yieldKeyboardSwitchBarForTyping()
             controller.onPunctuationPeriod()
         } else if (key.type == KeyType.ENTER) {
+            yieldKeyboardSwitchBarForTyping()
             controller.onEnterNewline()
         } else if (key.type == KeyType.SHIFT) {
             // 长按 Shift：开 / 关「译」模式
@@ -1175,20 +2150,39 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     override fun onKeyRepeat(key: KeySpec) {
+        // repeat 合并计数入队：长按退格几百个事件只占一条，不填满队列；
+        // 重放时按合并次数逐个执行（分帧截断在重放层）
+        if (panelController?.isSearching != true &&
+            panelController?.isEmojiSearching != true &&
+            queueCountIfSchemaPending(
+                SchemaGateQueue.Priority.LOW,
+                mergeKey = "repeat:${key.type}:${key.text.orEmpty()}",
+            ) { count -> repeat(count) { onKeyRepeat(key) } }
+        ) {
+            return
+        }
         playKeyFeedback(key)
+        // 搜索态长按退格连发先给面板搜索框，不删编辑器正文
+        val panel = panelController
+        if (panel != null && panel.handleSearchKey(key)) return
+        if (isTypingKeyType(key.type)) yieldKeyboardSwitchBarForTyping()
         controller.onKeyRepeat(key)
     }
 
     override fun onKeySwipeDown(key: KeySpec) {
+        if (queueIfSchemaPending { onKeySwipeDown(key) }) return
         playKeyFeedback(key)
+        yieldKeyboardSwitchBarForTyping()
         controller.onLetterSwipeDown(key.text.orEmpty())
     }
 
     /** 按住上滑：逗号键→句号；第一行字母键→右上角数字（q→1 … p→0） */
     override fun onKeySwipeUp(key: KeySpec) {
+        if (queueIfSchemaPending { onKeySwipeUp(key) }) return
         when (key.type) {
             KeyType.PUNCTUATION -> {
                 playKeyFeedback(key)
+                yieldKeyboardSwitchBarForTyping()
                 controller.onPunctuationPeriod()
             }
 
@@ -1197,11 +2191,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 when {
                     sub.isDigit() -> {
                         playKeyFeedback(key)
+                        yieldKeyboardSwitchBarForTyping()
                         controller.onLetterSwipeUpDigit(sub.toString())
                     }
 
                     com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT.containsKey(sub) -> {
                         playKeyFeedback(key)
+                        yieldKeyboardSwitchBarForTyping()
                         controller.onLetterSwipeUpPunctuation(sub.toString())
                     }
 
@@ -1219,6 +2215,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 不做按键音 / 震动：微信这个手势也没有任何反馈，光标移动本身就是反馈。
      */
     override fun onCursorMove(direction: Int, steps: Int) {
+        if (queueCountIfSchemaPending(mergeKey = "cursor:$direction:$steps") { count ->
+                controller.moveCursor(direction, steps * count)
+            }
+        ) {
+            return
+        }
         controller.moveCursor(direction, steps)
     }
 
@@ -1252,10 +2254,25 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                     com.board.ime.settings.ThemeMode.SYSTEM ->
                         com.board.ime.ui.KeyboardTheme.isSystemNight(this)
                 }
+                // 圆形晕开：先截旧主题快照，换色后从点击点扩散覆盖（同帧完成，无闪烁）
+                // 多指/长按 repeat 先取消，不绕覆盖层继续输入
+                binding?.keyboardView?.cancelActiveTouch()
+                val root = binding?.keyboardRoot
+                val snapshot = root?.let { com.board.ime.ui.ThemeReveal.capture(it) }
+                val tapX = (root as? com.board.ime.ui.TouchPointFrameLayout)?.lastDownX ?: -1f
+                val tapY = (root as? com.board.ime.ui.TouchPointFrameLayout)?.lastDownY ?: -1f
                 preferences.themeMode = if (darkNow) {
                     com.board.ime.settings.ThemeMode.LIGHT
                 } else {
                     com.board.ime.settings.ThemeMode.DARK
+                }
+                // 同步 AppCompat 夜间模式：只写偏好时设置页仍按旧模式渲染，
+                // 主题开关选中项与页面明暗对不上、点已选项像点不动（幂等）
+                AppTheme.apply(preferences.themeMode)
+                if (root != null) {
+                    com.board.ime.ui.ThemeReveal.play(root, snapshot, tapX, tapY)
+                } else {
+                    snapshot?.recycle()
                 }
                 showHint(if (darkNow) "已切换到浅色模式" else "已切换到深色模式")
             }
@@ -1298,7 +2315,9 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         maintainClipboardHistory()
         // 1) 立即抓一次系统剪贴板（listener 之前不在时也能补抓）
         //    pushToCloud=false：补抓只入库，**不能**因此上传，否则会把云端覆盖成自己的内容
-        captureClipboard(pushToCloud = false)
+        //    allowRestoreDeleted=false：补抓不是重新复制，当前系统条若刚被删/刚清空，
+        //    重开面板绝不能把它复活回来（真实重新复制走 listener，仍可复活）
+        captureClipboard(pushToCloud = false, allowRestoreDeleted = false)
         // 2) 后台自动 Pull 当前云端内容（不阻塞本地列表显示）
         syncEngine?.requestClipboardSync()
         observeClipboard(panelController?.searchQuery.orEmpty(), panelController?.isRemoteOnly == true)
@@ -1317,43 +2336,110 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     private fun insertClipboardItem(item: ClipboardSummary) {
-        // 组词中的话先按原样结束组词，插入内容不会覆盖拼音
-        if (controller.hasComposition) {
-            controller.commitCompositionAsIs()
-        }
-        // 完整内容可能在几十 MB 的文件里：后台读，读完回主线程上屏
+        // 串行去重：同一条正在插入时连点不重复上屏
+        if (!pendingClipboardInsertIds.add(item.id)) return
         val generation = editorGeneration
         val editorInfo = currentInputEditorInfo
-        serviceScope.launch {
-            val content = clipboardRepository?.loadContent(item.id)
-            mainHandler.post {
-                // 读内容期间切了 App/输入框：绝不把内容上屏到错误编辑器
-                if (generation != editorGeneration ||
-                    currentInputEditorInfo?.packageName != editorInfo?.packageName ||
-                    currentInputEditorInfo?.fieldId != editorInfo?.fieldId ||
-                    currentInputConnection == null
-                ) {
-                    return@post
-                }
-                if (content.isNullOrEmpty()) {
-                    Toast.makeText(
-                        this@BoardInputMethodService,
-                        "这条内容已不可读（文件可能已被清理）",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                } else {
-                    controller.commitText(content)
+        var loadedContent: String? = null
+        var loadFinished = false
+        var markerReached = false
+        clipboardInsertBarrier++
+        fun commitLoaded() {
+            pendingClipboardInsertIds.remove(item.id)
+            clipboardInsertBarrier = (clipboardInsertBarrier - 1).coerceAtLeast(0)
+            if (generation != editorGeneration ||
+                currentInputEditorInfo?.packageName != editorInfo?.packageName ||
+                currentInputEditorInfo?.fieldId != editorInfo?.fieldId ||
+                currentInputConnection == null
+            ) {
+                mainHandler.post { replayQueuedKeys() }
+                return
+            }
+            val content = loadedContent
+            if (content.isNullOrEmpty()) {
+                // 先读后提交：读失败不先提交组词，组词原样保留
+                Toast.makeText(
+                    this@BoardInputMethodService,
+                    "这条内容已不可读（文件可能已被清理）",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                mainHandler.post { replayQueuedKeys() }
+                return
+            }
+            // 内容读好才结束组词（原样），顺序冻结在标记位置
+            if (controller.hasComposition) controller.commitCompositionAsIs()
+            if (!controller.commitText(content)) {
+                Toast.makeText(
+                    this@BoardInputMethodService,
+                    "上屏失败，内容仍在剪贴板历史中",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                serviceScope.launch {
+                    clipboardWriteMutex.withLock {
+                        clipboardRepository?.markUsed(item.id)
+                        clipboardRepository?.markRead(item.id)
+                    }
                 }
             }
-            clipboardRepository?.markUsed(item.id)
-            // 用户点开/使用了这条 → 取消「未读」保护（Phase 1-F）
-            clipboardRepository?.markRead(item.id)
+            mainHandler.post { replayQueuedKeys() }
         }
+        // 顺序标记入队：标记前按键先重放，标记后按键在屏障后排队，
+        // 内容异步读完也不会被后续按键超车（顺序不反转）
+        val dropped = queuedKeyActions.offer(
+            SchemaGateQueue.Entry(generation, SchemaGateQueue.Priority.HIGH, null) {
+                markerReached = true
+                if (loadFinished) {
+                    commitLoaded()
+                } else {
+                    // 暂停重放等内容读完，读完回调直接提交并续放
+                    clipboardInsertWaitingCommit = { commitLoaded() }
+                }
+            },
+        )
+        if (dropped) {
+            pendingClipboardInsertIds.remove(item.id)
+            clipboardInsertBarrier = (clipboardInsertBarrier - 1).coerceAtLeast(0)
+            showHint("方案切换中队列已满，剪贴板插入已丢弃")
+            return
+        }
+        replayScheduled = true
+        serviceScope.launch {
+            loadedContent = clipboardRepository?.loadContent(item.id)
+            mainHandler.post {
+                loadFinished = true
+                val waiting = clipboardInsertWaitingCommit
+                if (markerReached && waiting != null) {
+                    clipboardInsertWaitingCommit = null
+                    waiting()
+                } else if (!schemaGatePending) {
+                    replayQueuedKeys()
+                }
+            }
+        }
+        // 门开着就立即重放（标记在队首附近时直接提交/等待）
+        if (!schemaGatePending) mainHandler.post { replayQueuedKeys() }
+        // 读内容超时兜底：10s 未完成按不可读处理，屏障不永堵
+        mainHandler.postDelayed({
+            if (!loadFinished) {
+                loadFinished = true
+                loadedContent = null
+                val waiting = clipboardInsertWaitingCommit
+                if (markerReached && waiting != null) {
+                    clipboardInsertWaitingCommit = null
+                    waiting()
+                } else if (!schemaGatePending) {
+                    replayQueuedKeys()
+                }
+            }
+        }, 10_000L)
     }
 
     /** 用户查看了某条内容（点按 / 长按 / 预览）→ 取消未读保护，恢复正常 1 小时生命周期 */
     private fun markClipboardSeen(id: Long) {
-        serviceScope.launch { clipboardRepository?.markRead(id) }
+        serviceScope.launch {
+            clipboardWriteMutex.withLock { clipboardRepository?.markRead(id) }
+        }
     }
 
     /**
@@ -1418,22 +2504,31 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
 
-    private fun setClipboardPinned(item: ClipboardSummary, pinned: Boolean) {
-        serviceScope.launch { clipboardRepository?.setPinned(item.id, pinned) }
+    private fun toggleClipboardPinned(item: ClipboardSummary) {
+        // 原子翻转（SQL 内 NOT），连点两次 = 翻两次，不读旧快照
+        serviceScope.launch {
+            clipboardWriteMutex.withLock { clipboardRepository?.togglePinned(item.id) }
+        }
     }
 
-    private fun setClipboardFavorite(item: ClipboardSummary, favorite: Boolean) {
-        serviceScope.launch { clipboardRepository?.setFavorite(item.id, favorite) }
+    private fun toggleClipboardFavorite(item: ClipboardSummary) {
+        serviceScope.launch {
+            clipboardWriteMutex.withLock { clipboardRepository?.toggleFavorite(item.id) }
+        }
     }
 
     private fun deleteClipboardItem(item: ClipboardSummary) {
-        serviceScope.launch { clipboardRepository?.remove(item.id) }
+        serviceScope.launch {
+            clipboardWriteMutex.withLock { clipboardRepository?.remove(item.id) }
+        }
     }
 
     /** 清空历史；默认保留固定 / 收藏，只有勾选后才一起删 */
     private fun clearClipboardHistory(includeProtected: Boolean) {
         serviceScope.launch {
-            val removed = clipboardRepository?.clearHistory(includeProtected) ?: 0
+            val removed = clipboardWriteMutex.withLock {
+                clipboardRepository?.clearHistory(includeProtected) ?: 0
+            }
             val message = if (includeProtected) {
                 "已清空全部剪贴板历史（含固定 / 收藏）"
             } else {
@@ -1473,8 +2568,15 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     /** 把系统剪贴板里的文本记录到 Room（按内容哈希去重、敏感内容不入库） */
-    /** @param pushToCloud 打开面板时的补抓要传 false：只入库，不产生上传 */
-    private fun captureClipboard(pushToCloud: Boolean = true) {
+    /**
+     * @param pushToCloud 打开面板时的补抓要传 false：只入库，不产生上传
+     * @param allowRestoreDeleted 打开面板时的补抓要传 false：命中已删条目不复活；
+     *        系统监听回调（真实重新复制）保持默认 true
+     */
+    private fun captureClipboard(
+        pushToCloud: Boolean = true,
+        allowRestoreDeleted: Boolean = true,
+    ) {
         val manager = clipboardManager ?: return
         val clip = runCatching { manager.primaryClip }.getOrNull() ?: return
         if (clip.itemCount == 0) return
@@ -1484,7 +2586,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         // Phase 1-E：图片**优先按 MIME 判定**，绝不把图片 URI 当普通文本处理
         val imageUri = clipImageUri(clip)
         if (imageUri != null) {
-            captureClipboardImage(imageUri, pushToCloud && !systemSensitive)
+            captureClipboardImage(imageUri, pushToCloud && !systemSensitive, allowRestoreDeleted)
             return
         }
 
@@ -1499,6 +2601,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 text,
                 enqueuePush = pushToCloud,
                 forceLocalOnly = systemSensitive,
+                allowRestoreDeleted = allowRestoreDeleted,
             )
             if (result == ClipboardCaptureResult.SKIPPED_SENSITIVE) {
                 mainHandler.post {
@@ -1550,7 +2653,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      *
      * autoSync=OFF 时作为暂停：**不 Capture、不上传**。
      */
-    private fun captureClipboardImage(uri: Uri, pushToCloud: Boolean) {
+    private fun captureClipboardImage(
+        uri: Uri,
+        pushToCloud: Boolean,
+        allowRestoreDeleted: Boolean = true,
+    ) {
         if (!isAutoSyncOn()) {
             com.board.ime.sync.SyncLog.event(
                 com.board.ime.sync.SyncEvent.IGNORED_TYPE,
@@ -1563,6 +2670,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 contentResolver,
                 uri,
                 enqueuePush = pushToCloud,
+                allowRestoreDeleted = allowRestoreDeleted,
             )
             if (result == ClipboardCaptureResult.INSERTED) requestAutoSync()
         }
@@ -1869,6 +2977,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 panel.closeToolbox()
                 return true
             }
+            // 键盘切换条：返回键回工具栏，不关键盘、不切换
+            if (panel != null && panel.currentState == TopPanelState.KEYBOARD_SWITCH) {
+                panel.closeKeyboardSwitch()
+                return true
+            }
         }
         // 回车 = 上屏译文：翻译面板打开时替换输入框；译模式下替换当前行
         if (keyCode == android.view.KeyEvent.KEYCODE_ENTER || keyCode == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER) {
@@ -1890,10 +3003,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private fun buildController(kind: EngineKind, letterMode: InputMode) {
         val newEngine: InputEngine = when (kind) {
-            EngineKind.RIME -> RimeEngine()
-            EngineKind.BASIC -> BasicEngine(letterMode)
+            EngineKind.RIME -> RimeEngine(englishPersonalFile = java.io.File(filesDir, "english_personal.tsv"))
+            EngineKind.BASIC -> BasicEngine(letterMode, java.io.File(filesDir, "english_personal.tsv"))
         }
         rimeEngine = newEngine as? RimeEngine
+        // 新引擎回填 custom_phrase 识别表缓存：隐私门不因切引擎短暂失效
+        rimeEngine?.setCustomPhraseWords(customPhraseWordsCache)
         // 开发者模式：候选调试快照落盘，设置→日志详情可看（只记当前组词候选）
         rimeEngine?.onCandidateDebug = { snapshot ->
             if (preferences.developerMode) {
@@ -2004,6 +3119,22 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         val desired = preferences.engineKind
         if (appliedEngineKind == desired) return
         buildController(desired, initialLetterMode())
+        // 新控制器 / 引擎默认是「联想开启」：立刻按当前编辑器重接隐私门，
+        // 不能等下次进入输入框才关（密码 / 禁止个性化学习框会漏学习）
+        val info = currentInputEditorInfo
+        sensitiveEditor = isSensitiveEditor(info)
+        emailOrUrlEditor = isEmailOrUrlEditor(info)
+        if (sensitiveEditor || emailOrUrlEditor) {
+            translateMode = false
+            liveGeneration++
+            liveTranslateJob?.cancel()
+            lastLiveSource = null
+            committedLiveLine = null
+            injectLiveTranslation(null)
+        }
+        if (info != null) {
+            controller.onStartInput(currentInputConnection, info, keepLayer = true)
+        }
         if (desired == EngineKind.RIME) {
             prepareRimeIfNeeded()
         }
@@ -2011,34 +3142,90 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private fun prepareRimeIfNeeded() {
         if (rimePrepareStarted || preferences.engineKind != EngineKind.RIME) return
+        // 失败重试走退避：冷却内不重复初始化（打开键盘/切换/首键都会再触发）
+        if (rimeInitFailed && !schemaRetryBackoff.canRetry(monoNow())) {
+            scheduleSchemaRetryAfterCooldown()
+            return
+        }
         rimePrepareStarted = true
-        serviceScope.launch {
-            val installed = RimeRuntime.initialize(
-                this@BoardInputMethodService,
-                BuildConfig.VERSION_NAME,
-            )
-            // 先按设置生成方案文件（影子 schema / 模糊音 / 双拼 / 繁体），再部署
-            runCatching { dictionaryRepository.syncRimeSchemaConfig() }
-            appliedRimeOptions = dictionaryRepository.currentSchemaOptions()
-            val deployed = installed && RimeRuntime.deploy(fullCheck = RimeRuntime.dataWasReinstalled)
-            val opened = deployed && RimeRuntime.openSession(schemaFor(preferences.keyboardKind))
-            if (!opened) {
-                // 初始化失败不锁死：下次打开键盘可重试
-                rimePrepareStarted = false
+        // 重试时关门排队按键（首次初始化用户还没打字，不关门）；
+        // 等部署锁期间不超时，拿到锁后心跳续期
+        val gateToken = if (rimeInitFailed) {
+            commitCompositionBeforeDeploy()
+            acquireSchemaGate(waitingForDeployLock = true).also {
+                releaseSupersededWaitingGates(it)
             }
-            mainHandler.post {
-                if (opened) {
-                    Log.i(
-                        TAG,
-                        "Rime 就绪：librime=${RimeRuntime.librimeVersion} schema=${RimeRuntime.currentSchema()}",
+        } else {
+            0L
+        }
+        val job = serviceScope.launch {
+            var opened = false
+            var actualSchema: String? = null
+            try {
+                val result = RimeDeployCoordinator.withDeploy(
+                    gate = false,
+                    heartbeatToken = gateToken,
+                ) {
+                    if (gateToken != 0L) markGateDeployStarted(gateToken)
+                    val installed = RimeRuntime.initialize(
+                        this@BoardInputMethodService,
+                        BuildConfig.VERSION_NAME,
+                    )
+                    runCatching { dictionaryRepository.syncRimeSchemaConfig() }
+                    val deployed = installed &&
+                        RimeRuntime.deploy(fullCheck = RimeRuntime.dataWasReinstalled)
+                    val openedInner = deployed &&
+                        RimeRuntime.openSession(schemaFor(preferences.keyboardKind))
+                    if (openedInner) {
+                        appliedRimeOptions = dictionaryRepository.currentSchemaOptions()
+                    }
+                    openedInner to if (openedInner) RimeRuntime.currentSchema() else null
+                }
+                opened = result.first
+                actualSchema = result.second
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+                Log.e(TAG, "Rime 初始化异常：${throwable.message}", throwable)
+            } finally {
+                if (!opened) {
+                    // 初始化失败不锁死：记退避，下次打开键盘/切换/首键重试
+                    rimePrepareStarted = false
+                    rimeInitFailed = true
+                    schemaRetryBackoff.recordFailure(
+                        monoNow(), incidentId = gateToken,
                     )
                 } else {
-                    Log.w(TAG, "Rime 未就绪：${RimeRuntime.lastError}")
+                    rimeInitFailed = false
                 }
-                refreshInputView()
+                mainHandler.post {
+                    if (actualSchema != null) {
+                        lastKnownSchema = actualSchema
+                        schemaEverReady = true
+                        schemaRetryBackoff.recordSuccess()
+                    }
+                    if (opened) {
+                        Log.i(TAG, "Rime 就绪：schema=$actualSchema")
+                    } else {
+                        Log.w(TAG, "Rime 未就绪：${RimeRuntime.lastError}")
+                        if (schemaRetryBackoff.shouldHint(monoNow())) {
+                            showHint("中文引擎初始化失败，稍后自动重试")
+                        }
+                    }
+                    refreshInputView()
+                    if (gateToken != 0L) releaseSchemaGate(gateToken)
+                    if (opened && actualSchema != schemaFor(controller.keyboardKind) &&
+                        !schemaGatePending
+                    ) {
+                        switchRimeSchemaAsync(controller.keyboardKind)
+                    }
+                }
             }
-        }.invokeOnCompletion { cause ->
-            if (cause != null) rimePrepareStarted = false
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                rimePrepareStarted = false
+                if (gateToken != 0L) releaseSchemaGate(gateToken)
+            }
         }
     }
 
@@ -2048,38 +3235,138 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
 
-    /** 工具栏「切换键盘」：全键盘 → 九键 → 日语 循环，持久化并切换 Rime 方案 */
-    private fun onSwitchKeyboard() {
-        val next = preferences.keyboardKind.next()
-        preferences.keyboardKind = next
+    /**
+     * 切换条点选键盘种类：先切布局并立即刷新（键盘窗口不退出、新布局
+     * 当帧可见），再持久化，Rime 方案切换全部丢后台。
+     * 组词在 applyKeyboardKind 内安全清理（提交首选/混合串上屏）。
+     *
+     * 旧顺序是写偏好（监听同步重入 setLetterMode）→ 切种类 →
+     * 主线程同步 select_schema → 最后才 refreshInputView：
+     * select_schema 要等 RimeRuntime 锁（后台部署/同步持锁时更久）
+     * 并加载目标方案词典，主线程被堵住，新布局迟迟不画，
+     * 真机表现为键盘退出、过一阵才换好。
+     */
+    private fun switchKeyboardKind(next: KeyboardKind) {
+        // 不以 preferences 提前返回：设置里改过种类时 controller 可能还没同步，
+        // applyKeyboardKind 内部对同种类有守卫，重复设置偏好无害
         controller.applyKeyboardKind(next)
-        // 同步语言偏好：日语键盘记「日」、九键记「中」、全键盘保留用户上次的语言
-        persistLetterMode()
-        switchRimeSchemaIfReady(next)
         refreshInputView()
+        suppressKindPreferenceListener = true
+        try {
+            preferences.keyboardKind = next
+            // 同步语言偏好：日语键盘记「日」、九键记「中」、全键盘保留用户上次的语言
+            persistLetterMode()
+        } finally {
+            suppressKindPreferenceListener = false
+        }
+        switchRimeSchemaAsync(next)
     }
 
-    /** 键盘种类变化后，Rime 已就绪时切换方案 */
-    private fun switchRimeSchemaIfReady(kind: KeyboardKind) {
-        if (!rimePrepareStarted || preferences.engineKind != EngineKind.RIME) return
-        val schema = schemaFor(kind)
-        if (RimeRuntime.currentSchema() == schema) return
-
-        // 快速路径：board_t9 / board_jp 首次部署时已编译，直接在当前会话里 select_schema，
-        // 毫秒级、同步完成 —— 保证「切到九键后立刻按键」也走九键方案，而不是旧的全拼方案
-        // 把数字当普通字符上屏。
-        if (RimeRuntime.isReady && RimeRuntime.selectSchema(schema)) {
-            Log.i(TAG, "切换键盘方案 $schema（快速）")
+    /**
+     * 键盘种类变化后在后台切换 Rime 方案（快速 select 与慢速部署都不占主线程）。
+     * 串行 + 代际：连切多次只执行最后一次的目标方案。
+     */
+    private fun switchRimeSchemaAsync(kind: KeyboardKind) {
+        if (preferences.engineKind != EngineKind.RIME) return
+        if (!rimePrepareStarted) {
+            // 首次初始化失败：切换触发重试，初始化按当前种类方案开会话
+            prepareRimeIfNeeded()
             return
         }
+        // 自愈/切换前提交现有组词，防会话重置吞掉（种类切换已在
+        // applyKeyboardKind 提交过，这里无组词即无操作）
+        commitCompositionBeforeDeploy()
+        val gateToken = acquireSchemaGate(waitingForDeployLock = true)
+        releaseSupersededWaitingGates(gateToken)
+        val generation = ++schemaSwitchGeneration
+        launchSchemaSwitch(kind, gateToken, generation, attempt = 1)
+    }
 
-        // 慢速兜底：方案尚未部署（例如首次切换到该键盘）时，后台重新部署 + 重开会话
-        serviceScope.launch {
-            runCatching { dictionaryRepository.syncRimeSchemaConfig() }
-            if (!RimeRuntime.isReady) return@launch
-            val switched = RimeRuntime.applySchemaChange(schema)
-            Log.i(TAG, "切换键盘方案 $schema（部署） = $switched")
-            mainHandler.post { refreshInputView() }
+    private fun launchSchemaSwitch(
+        kind: KeyboardKind,
+        gateToken: Long,
+        generation: Long,
+        attempt: Int,
+    ) {
+        val schema = schemaFor(kind)
+        val job = serviceScope.launch {
+            var ok = false
+            var actual: String? = null
+            try {
+                RimeDeployCoordinator.withDeploy(gate = false, heartbeatToken = gateToken) {
+                    // 拿到部署锁才起算门控超时；等待期最新代际保持排队
+                    markGateDeployStarted(gateToken)
+                    if (generation != schemaSwitchGeneration) return@withDeploy
+                    ok = runCatching { RimeRuntime.currentSchema() }.getOrDefault("") == schema
+                    var innerAttempt = 0
+                    while (!ok && innerAttempt < 2) {
+                        innerAttempt++
+                        ok = if (RimeRuntime.isReady && RimeRuntime.selectSchema(schema)) {
+                            Log.i(TAG, "切换键盘方案 $schema（快速）")
+                            true
+                        } else {
+                            runCatching { dictionaryRepository.syncRimeSchemaConfig() }
+                            if (generation != schemaSwitchGeneration) return@withDeploy
+                            if (!RimeRuntime.isReady) {
+                                false
+                            } else {
+                                val switched = RimeRuntime.applySchemaChange(schema)
+                                Log.i(TAG, "切换键盘方案 $schema（部署 attempt=$innerAttempt） = $switched")
+                                switched &&
+                                    runCatching { RimeRuntime.currentSchema() }
+                                        .getOrDefault("") == schema
+                            }
+                        }
+                    }
+                    actual = runCatching { RimeRuntime.currentSchema() }
+                        .getOrDefault("").ifEmpty { null }
+                }
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+                Log.e(TAG, "切换键盘方案异常：${throwable.message}", throwable)
+            } finally {
+                mainHandler.post {
+                    if (generation != schemaSwitchGeneration) {
+                        releaseSchemaGate(gateToken)
+                        return@post
+                    }
+                    lastKnownSchema = actual
+                    if (ok) {
+                        schemaEverReady = true
+                        schemaRetryBackoff.recordSuccess()
+                        refreshInputView()
+                        releaseSchemaGate(gateToken)
+                        syncRimeOptionsIfChanged()
+                    } else if (attempt < MAX_SCHEMA_SWITCH_ATTEMPTS) {
+                        // 失败保持排队：门不放行，冷却后同 token/代际重试，
+                        // 按键不喂旧方案；重试耗尽才布局回退并放行
+                        schemaRetryBackoff.recordFailure(
+                            monoNow(), incidentId = gateToken + attempt,
+                        )
+                        if (schemaRetryBackoff.shouldHint(monoNow())) {
+                            showHint("键盘方案切换失败，正在重试")
+                        }
+                        synchronized(gateTokens) { gateWaitingTokens.add(gateToken) }
+                        mainHandler.postDelayed({
+                            if (generation == schemaSwitchGeneration) {
+                                launchSchemaSwitch(kind, gateToken, generation, attempt + 1)
+                            } else {
+                                releaseSchemaGate(gateToken)
+                            }
+                        }, schemaRetryBackoff.cooldownRemainingMs(monoNow()) + 50L)
+                    } else {
+                        schemaRetryBackoff.recordFailure(
+                            monoNow(), incidentId = gateToken + attempt,
+                        )
+                        fallbackLayoutToKnownSchema()
+                        refreshInputView()
+                        releaseSchemaGate(gateToken)
+                    }
+                }
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) releaseSchemaGate(gateToken)
         }
     }
 
@@ -2328,12 +3615,78 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             docked = docked,
         )
 
-    private fun applyPreferences() {
-        ensureEngineKind()
-        controller.setLetterMode(letterModeFor(preferences.keyboardKind, preferences.mode))
-        applyTheme()
-        syncRimeOptionsIfChanged()
-        // 音效开关 / 音量 / 风格变化立即生效（不必重启输入法）
+    /**
+     * 偏好变化按 key 分发，只做受影响的那一小块。
+     *
+     * 旧实现任何 key 都全量 applyTheme（几何 / 主题 / 布局 / 候选刷新）+
+     * 同步 Rime 方案判定：服务自己写的 recent_symbols（每点一个符号）、
+     * input_mode（每次切中英）、toolbar_tools 等都会触发一整轮刷新。
+     * 现在：无关 key 直接返回，音效只配音效，方案类只同步方案，
+     * 外观类才 applyTheme。key 为 null（clear）时全量兜底。
+     * （BoardPreferences 的 key 常量是 private companion，这里用落盘字面量，
+     * 与 BoardPreferences 里的定义一一对应，改名时两处同步。）
+     */
+    private fun applyPreferences(key: String? = null) {
+        when (key) {
+            null -> {
+                ensureEngineKind()
+                controller.setLetterMode(letterModeFor(preferences.keyboardKind, preferences.mode))
+                applyTheme()
+                syncRimeOptionsIfChanged()
+                configureSound()
+            }
+            "engine_kind" -> {
+                ensureEngineKind()
+                refreshInputView()
+            }
+            "input_mode", "keyboard_kind" -> {
+                // 本服务 switchKeyboardKind 内部写入：布局/语言已先行切换，
+                // 这里再 setLetterMode 会按旧状态重跑一遍提交与刷新
+                if (suppressKindPreferenceListener) return
+                if (key == "keyboard_kind" &&
+                    preferences.keyboardKind != controller.keyboardKind
+                ) {
+                    // 外部（设置页/同步）改种类：真切换布局+方案，不只改语言
+                    switchKeyboardKind(preferences.keyboardKind)
+                    return
+                }
+                val target = letterModeFor(preferences.keyboardKind, preferences.mode)
+                if (controller.letterMode != target) {
+                    controller.setLetterMode(target)
+                    refreshInputView()
+                }
+            }
+            "theme_mode",
+            "candidate_text_size",
+            "minimal_mode",
+            // 与配色/外观同一防抖时序，键盘可见时不连跳
+            -> scheduleThemeRefresh()
+            "sound_enabled",
+            "sound_volume",
+            "sound_style",
+            -> configureSound()
+            "traditional_output" -> {
+                refreshToolActiveStates()
+                syncRimeOptionsIfChanged()
+            }
+            "shuangpin_scheme",
+            "fuzzy_enabled",
+            "rime_fuzzy_groups",
+            -> syncRimeOptionsIfChanged()
+            "voice_long_press_ms" ->
+                binding?.keyboardView?.longPressDelayMs =
+                    preferences.voiceLongPressDelayMs.toLong()
+            "candidate_english_gloss_enabled",
+            "association_enabled",
+            -> refreshInputView()
+            // 其余（自动空格 / 双击空格 / 自动大写 / 符号回弹 / 震动 / 翻译语言 /
+            // 工具栏布局 / 最近符号表情 / 头像等）都是按键时现读偏好，
+            // 或由写入方自己刷新了 UI，这里不做任何全量刷新
+            else -> Unit
+        }
+    }
+
+    private fun configureSound() {
         KeyboardSoundManager.configure(preferences.soundEnabled, preferences.soundVolume)
         KeyboardSoundManager.setStyle(KeyboardSoundManager.SoundStyle.fromName(preferences.soundStyle))
     }
@@ -2343,24 +3696,95 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      *
      * 只在 Rime 已经启动过、且配置真的变化时才做；部署在后台线程，不阻塞按键。
      */
-    private fun syncRimeOptionsIfChanged() {
-        if (!rimePrepareStarted) return
+    /**
+     * @return 是否触发了部署（调用方据此避免叠加方案自愈）
+     */
+    private fun syncRimeOptionsIfChanged(): Boolean {
+        if (preferences.engineKind != EngineKind.RIME) return false
+        if (!rimePrepareStarted) {
+            if (rimeInitFailed) prepareRimeIfNeeded()
+            return rimeInitFailed
+        }
         val desired = dictionaryRepository.currentSchemaOptions()
-        if (desired == appliedRimeOptions) return
-        appliedRimeOptions = desired
-        serviceScope.launch {
-            Log.i(
-                TAG,
-                "Rime 设置变化：双拼=${desired.shuangpin.label} 繁体=${desired.traditional} " +
-                    "分组=${desired.fuzzyGroups.size}",
-            )
-            runCatching { dictionaryRepository.syncRimeSchemaConfig() }
-            if (!RimeRuntime.isReady) return@launch
-            // 按「当前键盘种类」重新选中方案：改双拼只影响全键盘，日语 / 九键仍各用各的方案
-            val schema = schemaFor(preferences.keyboardKind)
-            val switched = RimeRuntime.applySchemaChange(schema)
-            Log.i(TAG, "Rime 方案切换 $schema = $switched")
-            mainHandler.post { refreshInputView() }
+        if (desired == appliedRimeOptions) return false
+        commitCompositionBeforeDeploy()
+        val gateToken = acquireSchemaGate(waitingForDeployLock = true)
+        releaseSupersededWaitingGates(gateToken)
+        val generation = ++schemaSwitchGeneration
+        launchSyncRimeOptions(desired, gateToken, generation, attempt = 1)
+        return true
+    }
+
+    private fun launchSyncRimeOptions(
+        desired: RimeSchemaOptions,
+        gateToken: Long,
+        generation: Long,
+        attempt: Int,
+    ) {
+        val job = serviceScope.launch {
+            var switched = false
+            var actual: String? = null
+            try {
+                RimeDeployCoordinator.withDeploy(gate = false, heartbeatToken = gateToken) {
+                    markGateDeployStarted(gateToken)
+                    if (generation != schemaSwitchGeneration) return@withDeploy
+                    Log.i(
+                        TAG,
+                        "Rime 设置变化：双拼=${desired.shuangpin.label} 繁体=${desired.traditional} " +
+                            "分组=${desired.fuzzyGroups.size}",
+                    )
+                    runCatching { dictionaryRepository.syncRimeSchemaConfig() }
+                    if (generation != schemaSwitchGeneration) return@withDeploy
+                    if (!RimeRuntime.isReady) return@withDeploy
+                    val schema = schemaFor(preferences.keyboardKind)
+                    switched = RimeRuntime.applySchemaChange(schema)
+                    Log.i(TAG, "Rime 方案切换 $schema = $switched")
+                    actual = runCatching { RimeRuntime.currentSchema() }
+                        .getOrDefault("").ifEmpty { null }
+                }
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+                Log.e(TAG, "Rime 设置部署异常：${throwable.message}", throwable)
+            } finally {
+                mainHandler.post {
+                    if (generation != schemaSwitchGeneration) {
+                        releaseSchemaGate(gateToken)
+                        return@post
+                    }
+                    lastKnownSchema = actual
+                    if (switched) {
+                        appliedRimeOptions = desired
+                        schemaEverReady = true
+                        schemaRetryBackoff.recordSuccess()
+                        refreshInputView()
+                        releaseSchemaGate(gateToken)
+                    } else if (attempt < MAX_SCHEMA_SWITCH_ATTEMPTS) {
+                        schemaRetryBackoff.recordFailure(
+                            monoNow(), incidentId = gateToken + attempt,
+                        )
+                        synchronized(gateTokens) { gateWaitingTokens.add(gateToken) }
+                        mainHandler.postDelayed({
+                            if (generation == schemaSwitchGeneration) {
+                                launchSyncRimeOptions(desired, gateToken, generation, attempt + 1)
+                            } else {
+                                releaseSchemaGate(gateToken)
+                            }
+                        }, schemaRetryBackoff.cooldownRemainingMs(monoNow()) + 50L)
+                    } else {
+                        schemaRetryBackoff.recordFailure(
+                            monoNow(), incidentId = gateToken + attempt,
+                        )
+                        if (schemaRetryBackoff.shouldHint(monoNow())) {
+                            showHint("键盘方案部署失败，稍后自动重试")
+                        }
+                        refreshInputView()
+                        releaseSchemaGate(gateToken)
+                    }
+                }
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) releaseSchemaGate(gateToken)
         }
     }
 
@@ -2446,6 +3870,22 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
                 .getOrDefault(emptyList())
             val index = com.board.ime.dictionary.CustomWordIndex(words)
             mainHandler.post { multilineCustomWords = index }
+        }
+    }
+
+    /**
+     * `custom_phrase` 全表：进入输入框 / 词库变化时刷新，注入引擎供
+     * 隐私门（邮箱 / 网址 / NO_SUGGESTIONS / 禁止个性化学习）内把
+     * 自定义词候选降序 / 过滤。按键路径只查引擎内存表，不查库。
+     */
+    private fun refreshCustomPhraseWords() {
+        serviceScope.launch {
+            val words = runCatching { dictionaryRepository.customPhraseWords() }
+                .getOrDefault(emptyList())
+            mainHandler.post {
+                customPhraseWordsCache = words
+                rimeEngine?.setCustomPhraseWords(words)
+            }
         }
     }
 
@@ -2539,6 +3979,17 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         /** 写系统剪贴板时的标签（只在系统的剪贴板浮层里显示） */
         const val CLIPBOARD_LABEL = "Board"
 
+        /** 方案门控超时自动放行（部署挂死时键盘不锁死） */
+        private const val GATE_TIMEOUT_MS = 30_000L
+        private const val MAX_SCHEMA_SWITCH_ATTEMPTS = 3
+
+        /** 门控绝对上限：心跳续期也超不过，挂死最终放行 */
+        private const val GATE_MAX_LIFETIME_MS = 600_000L
+
+        /** 排队按键分帧重放：每帧动作数与时间预算 */
+        private const val REPLAY_FRAME_MAX_ACTIONS = 16
+        private const val REPLAY_FRAME_BUDGET_MS = 8L
+
         /** 外观 / 尺寸变更的合并窗口：60ms 内多次拖动只重绘一次 */
         private const val THEME_REFRESH_DELAY_MS = 60L
 
@@ -2558,8 +4009,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         private const val DECAY_EXPORT_FILE = "board_decay_export.txt"
         private const val DECAY_TOMBSTONE_FILE = "board_decay_tombstone.txt"
 
-        /** 译模式只翻译当前行：最多回看这么多字符，并在最近一个换行处截断 */
-        private const val LIVE_TRANSLATE_READ_CHARS = 240
+        /**
+         * 译模式只翻译当前行：最多回看这么多字符（多读 1 字探截断）。
+         * 当前行超过上限时不翻译并提示，绝不只翻尾巴残留行首。
+         */
+        private const val LIVE_TRANSLATE_READ_CHARS =
+            com.board.ime.translation.LIVE_TRANSLATE_READ_CHARS
 
         /** 候选栏里的译文最多显示多少字（完整译文在替换 / 回车时上屏） */
         private const val LIVE_DISPLAY_MAX_CHARS = 18
@@ -2573,4 +4028,36 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         @Volatile
         var active: BoardInputMethodService? = null
     }
+}
+
+/** 邮箱 / 网址类输入框判定（纯函数，便于单测；与控制器内同口径） */
+internal fun isEmailOrUrlInputType(inputType: Int): Boolean {
+    if ((inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
+    return when (inputType and InputType.TYPE_MASK_VARIATION) {
+        InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+        InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+        InputType.TYPE_TEXT_VARIATION_URI,
+        -> true
+
+        else -> false
+    }
+}
+
+/**
+ * 是否「打字」键：按下即应让键盘切换条让位给候选栏 / 工具栏。
+ * 含英文 / 数字直输（CHARACTER）、九键、符号、标点、空格、回车、退格；
+ * 切层 / 切语言 / Shift / 语音等不算打字，切换条保持。
+ */
+internal fun isTypingKeyType(type: KeyType): Boolean = when (type) {
+    KeyType.CHARACTER, KeyType.T9_DIGIT, KeyType.SYMBOL,
+    KeyType.COMMA, KeyType.PERIOD, KeyType.PUNCTUATION,
+    KeyType.SPACE, KeyType.ENTER, KeyType.ENTER_NEWLINE,
+    KeyType.BACKSPACE,
+    -> true
+
+    KeyType.SHIFT, KeyType.LANGUAGE, KeyType.TO_NUMBERS, KeyType.TO_LETTERS,
+    KeyType.TO_SYMBOLS, KeyType.TO_MORE_SYMBOLS, KeyType.TO_EXTRA_SYMBOLS,
+    KeyType.TO_MAIN_SYMBOLS, KeyType.VOICE, KeyType.RESET,
+    KeyType.NOT_IMPLEMENTED,
+    -> false
 }

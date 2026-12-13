@@ -21,7 +21,11 @@ enum class ClipboardCaptureResult {
     /** 新内容，已入库 */
     INSERTED,
 
-    /** 已有同内容：复活（如果被删过）并把「最近使用时间」刷新 */
+    /**
+     * 已有同内容：刷新「最近使用时间」（被删过且本次允许复活时一并复活）。
+     * 命中墓碑且不允许复活（面板补抓）也返回这个值——条目原样保持删除状态，
+     * 调用方无需区分（补抓路径本就不对 UPDATED 做任何动作）。
+     */
     UPDATED,
 
     /** 疑似验证码 / 密码，按策略不入库 */
@@ -223,6 +227,14 @@ class ClipboardRepository(
         enqueuePush: Boolean = true,
         /** 系统标记敏感（EXTRA_IS_SENSITIVE）：只留本机，永不同步 */
         forceLocalOnly: Boolean = false,
+        /**
+         * 命中已软删除的同内容行时，是否允许复活。
+         *
+         * - true（默认）：真实重新复制（系统监听回调 / 分享 / 导入）→ 复活；
+         * - false：打开面板时补抓当前系统剪贴板——那不是重新复制，
+         *   命中已删行**直接返回**，绝不复活（否则刚删 / 刚清空的当前条重开面板就回来）。
+         */
+        allowRestoreDeleted: Boolean = true,
     ): ClipboardCaptureResult {
         // ⚠️ 同样**原样**处理（不 trim）：`hash` 必须与协议 / `applyRemote` 对齐，
         // 否则 Board 自己写回的正文在回调里会被算成另一个 hash → 误判为新内容 → 多一条 LOCAL。
@@ -265,6 +277,11 @@ class ClipboardRepository(
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(hash)
             if (existing != null) {
+                // 墓碑：面板补抓命中已删行 → 原样保持删除，不 touch、不复活、不上传
+                if (ClipboardTombstone.blocksCapture(existing.isDeleted, allowRestoreDeleted)) {
+                    Log.i(TAG, "补抓命中已删除条目（hash=${SyncLog.shortHash(hash)}），不复活")
+                    return@withLock ClipboardCaptureResult.UPDATED
+                }
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 // 老数据的文件型条目没有搜索索引（content 已清空），顺手补上
                 if (existing.contentStorage == ClipboardContentStorage.FILE &&
@@ -356,7 +373,11 @@ class ClipboardRepository(
      * （说明是本机自己复制过的），保留它原来的 LOCAL 来源 —— 判断依据是
      * 「内容由哪台设备产生」，不是「有没有上传成功」。
      *
-     * @return 写入或命中的本地条目（列表投影）
+     * @param eventAt 远端事件发生时间（payload timestamp / 增量日志 createdAt）；
+     *        命中已删行时与墓碑 `deletedAt` 比较：不晚于删除（或时间未知）不复活，
+     *        严格晚于删除才复活（见 [ClipboardTombstone.blocksRemote]）
+     * @return 写入或命中的本地条目（列表投影）；被墓碑挡住时返回 null
+     *        （调用方据此不要标 remoteCurrent、不要写系统剪贴板）
      */
     suspend fun applyRemote(
         content: String,
@@ -364,6 +385,7 @@ class ClipboardRepository(
         remoteHash: String? = null,
         originDeviceId: String? = null,
         originType: String? = null,
+        eventAt: Long? = null,
     ): ClipboardSummary? {
         // ⚠️ **原样存储，绝不 trim**。
         // SyncClipboard 协议里的 hash 是对**原样正文**算的；一旦这里 trim，
@@ -382,6 +404,18 @@ class ClipboardRepository(
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(hash)
             if (existing != null) {
+                // 墓碑：删除之前产生的远端旧内容不许把已删条目复活
+                if (ClipboardTombstone.blocksRemote(
+                        existing.isDeleted, existing.deletedAt, existing.updatedAt, eventAt,
+                    )
+                ) {
+                    SyncLog.event(
+                        SyncEvent.SKIP_SAME_HASH,
+                        "远端文本 hash=${SyncLog.shortHash(hash)} 命中本地墓碑" +
+                            "（eventAt=$eventAt deletedAt=${existing.deletedAt}），不复活",
+                    )
+                    return null
+                }
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 return dao.findSummaryById(existing.id)
             }
@@ -421,6 +455,8 @@ class ClipboardRepository(
         resolver: android.content.ContentResolver,
         uri: android.net.Uri,
         enqueuePush: Boolean = true,
+        /** 同 [capture]：面板补抓传 false，命中已删图片不复活；真实复制 / 分享保持 true */
+        allowRestoreDeleted: Boolean = true,
     ): ClipboardCaptureResult? {
         // 0) **Board 自己写回的图片**（CLOUD 落库 → 系统剪贴板 → 系统回调）：
         //    直接按 URI 里的 hash 定位到**原来那条历史**，只刷新时间。
@@ -428,7 +464,10 @@ class ClipboardRepository(
         //    （图片的远端 hash 与本端重编码 hash 不同，仅靠 hash 短路在这一步会漏。）
         ClipboardOwnership.ownImageHash(uri.scheme, uri.pathSegments)?.let { hash ->
             val existing = dao.findSummaryByHash(hash)
-            if (existing != null) {
+            // 墓碑：面板补抓到 Board 自己写回、但用户已删的图片 → 不 touch、不复活
+            if (existing != null &&
+                !ClipboardTombstone.blocksCapture(existing.isDeleted, allowRestoreDeleted)
+            ) {
                 dao.touchAndRestore(id = existing.id, updatedAt = System.currentTimeMillis())
             }
             // 关键：这个 URI 是 **Board 自己**写回系统剪贴板的（FileProvider 固定路径），
@@ -441,7 +480,11 @@ class ClipboardRepository(
         }
 
         val processed = ClipboardImageCodec.processUri(resolver, uri) ?: return null
-        return captureImage(processed, enqueuePush = enqueuePush)
+        return captureImage(
+            processed,
+            enqueuePush = enqueuePush,
+            allowRestoreDeleted = allowRestoreDeleted,
+        )
     }
 
     /** 把一张**已按本端规则编码好**的图片写入本地历史（可产生上传任务） */
@@ -450,6 +493,8 @@ class ClipboardRepository(
         sourceDeviceId: String? = null,
         source: ClipboardCaptureSource = ClipboardCaptureSource.LOCAL,
         enqueuePush: Boolean = true,
+        /** 同 [capture]：面板补抓传 false，命中已删图片直接返回不复活 */
+        allowRestoreDeleted: Boolean = true,
     ): ClipboardCaptureResult {
         val store = imageStore ?: return ClipboardCaptureResult.SKIPPED_EMPTY
         val hash = processed.hash
@@ -475,6 +520,11 @@ class ClipboardRepository(
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(hash)
             if (existing != null) {
+                // 墓碑：面板补抓命中已删图片 → 原样保持删除，不 touch、不复活、不上传
+                if (ClipboardTombstone.blocksCapture(existing.isDeleted, allowRestoreDeleted)) {
+                    Log.i(TAG, "补抓命中已删除图片（hash=${SyncLog.shortHash(hash)}），不复活")
+                    return@withLock ClipboardCaptureResult.UPDATED
+                }
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 if (enqueuePush) enqueueClipboardPush(existing.id)
                 return@withLock ClipboardCaptureResult.UPDATED
@@ -508,13 +558,18 @@ class ClipboardRepository(
      * 落库用的是**远端 hash**（下次 pull 才能短路，不重复下载）；
      * 回环抑制登记的是**本端重新编码后的 hash**。
      *
-     * @return 写入/命中结果；存储不可用或解码失败返回 null
+     * @param eventAt 远端事件发生时间（payload timestamp）；命中已删行时与墓碑
+     *        `deletedAt` 比较，规则同 [applyRemote]
+     * @return 写入/命中结果；存储不可用或解码失败返回 null。
+     *         被墓碑挡住时返回 `summary=null`（调用方据此不要标 remoteCurrent、
+     *         不要写系统剪贴板），[RemoteImageApplied.localHash] 仍有效供回环抑制
      */
     suspend fun applyRemoteImage(
         remoteBytes: ByteArray,
         remoteHash: String,
         originDeviceId: String? = null,
         originType: String? = null,
+        eventAt: Long? = null,
     ): RemoteImageApplied? {
         val store = imageStore ?: return null
         val processed = ClipboardImageCodec.processRaw(remoteBytes) ?: return null
@@ -528,6 +583,18 @@ class ClipboardRepository(
             val now = System.currentTimeMillis()
             val existing = dao.findSummaryByHash(remoteHash)
             if (existing != null) {
+                // 墓碑：删除之前产生的远端旧图片不许把已删条目复活
+                if (ClipboardTombstone.blocksRemote(
+                        existing.isDeleted, existing.deletedAt, existing.updatedAt, eventAt,
+                    )
+                ) {
+                    SyncLog.event(
+                        SyncEvent.SKIP_SAME_HASH,
+                        "远端图片 hash=${SyncLog.shortHash(remoteHash)} 命中本地墓碑" +
+                            "（eventAt=$eventAt deletedAt=${existing.deletedAt}），不复活",
+                    )
+                    return@withLock RemoteImageApplied(null, localHash)
+                }
                 dao.touchAndRestore(id = existing.id, updatedAt = now)
                 return@withLock RemoteImageApplied(dao.findSummaryById(existing.id), localHash)
             }
@@ -638,7 +705,16 @@ class ClipboardRepository(
      */
     suspend fun markRemoteCurrent(hash: String): Long? {
         val target = dao.findSummaryByHash(hash) ?: return null
+        // 服务器当前内容已换成这条：旧标记照清；但这条已被用户删除时不给墓碑打标记
+        // （「云端」筛选本就过滤已删，打了也只是脏状态，还可能在复活后误显）
         dao.clearRemoteCurrent()
+        if (target.isDeleted) {
+            SyncLog.event(
+                SyncEvent.DONE,
+                "云端当前内容 hash=${SyncLog.shortHash(hash)} 本地已删除，不打标记（已重置旧标记）",
+            )
+            return null
+        }
         dao.setRemoteCurrent(target.id)
         SyncLog.event(SyncEvent.DONE, "云端当前内容 → hash=${SyncLog.shortHash(hash)}（已重置旧标记）")
         return target.id
@@ -741,6 +817,14 @@ class ClipboardRepository(
     /** 固定 / 取消固定 */
     suspend fun setPinned(id: Long, pinned: Boolean) {
         dao.updatePinned(id = id, pinned = pinned, updatedAt = System.currentTimeMillis())
+    }
+
+    suspend fun togglePinned(id: Long) {
+        dao.togglePinned(id = id, updatedAt = System.currentTimeMillis())
+    }
+
+    suspend fun toggleFavorite(id: Long) {
+        dao.toggleFavorite(id = id, updatedAt = System.currentTimeMillis())
     }
 
     /** 被插入输入框：算一次「使用」，顶到最近 */

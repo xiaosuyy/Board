@@ -1,19 +1,22 @@
 package com.board.ime.dictionary
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * `RimeDictionaryBridge` 生成的 Rime 补丁内容回归测试。
  *
- * 锁死候选排序修复：额外词源必须 `initial_quality` 为负（排在基础常用词之后），
- * 且显式开启用户词典学习；避免以后又被改回会把生僻词排到前面的配置。
+ * 导入词源 `initial_quality` 为 0（负值会让导入词在候选页选举阶段被挤掉，
+ * 与 board_ext 同策略），靠权重封顶保证不压基础常用词；
+ * 且显式开启用户词典学习。
  */
 class RimeDictionaryBridgePatchTest {
 
     @Test
-    fun `extra dictionary patch lowers quality and enables user learning`() {
+    fun `extra dictionary patch keeps quality zero and enables user learning`() {
         val dir = java.nio.file.Files.createTempDirectory("board-rime-patch").toFile()
         val source = DictionarySource(
             id = 1L,
@@ -32,7 +35,7 @@ class RimeDictionaryBridgePatchTest {
         assertTrue("必须显式开启用户词典学习", text.contains("\"translator/enable_user_dict\": true"))
         // 用户导入的大词库必须为负，排在基础常用词之后（board_modern 是内置补充词库，
         // 语义与 board_common 同类，允许同权竞争，不在此约束内）。
-        assertTrue("额外词源质量必须为负", text.contains("initial_quality: -1000"))
+        assertTrue("导入词质量为0不被分页挤掉", !text.contains("initial_quality: -1000"))
     }
 
     @Test
@@ -75,11 +78,11 @@ class RimeDictionaryBridgePatchTest {
 
         // librime: 编码长度 > spelling_hints（默认 0）时 comment 永不生成，
         // 精确优先重排就拿不到候选真实编码。三个词源都必须给足。
-        assertTrue("主 translator 需要 spelling_hints", text.contains("\"translator/spelling_hints\": 30"))
+        assertTrue("主 translator 需要 spelling_hints", text.contains("\"translator/spelling_hints\": 100"))
         assertEquals(
             "board_common / board_modern / board_ext 都需要 spelling_hints",
             3,
-            text.split("    spelling_hints: 30").size - 1,
+            text.split("    spelling_hints: 100").size - 1,
         )
         // 跨词库纯按词频融合：initial_quality 统一为 0，扩展词库压到 -1
         assertTrue("主 translator initial_quality 归零", text.contains("\"translator/initial_quality\": 0"))
@@ -110,5 +113,97 @@ class RimeDictionaryBridgePatchTest {
         assertTrue("必须挂接 board_modern 词源", text.contains("script_translator@board_modern"))
         assertTrue("board_modern 必须指向 board_modern 词典", text.contains("dictionary: board_modern"))
         assertTrue("board_modern 必须列入 schema/dependencies（否则不编译 table.bin）", text.contains("- board_modern"))
+    }
+
+    @Test
+    fun `disabled source is not wired into patch`() {
+        val dir = java.nio.file.Files.createTempDirectory("board-rime-patch-disabled").toFile()
+        val source = DictionarySource(
+            id = 2L,
+            sourceId = "0123456789abcdef",
+            name = "disabled.dict.txt",
+            path = "/tmp/does-not-matter",
+            hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            entryCount = 100,
+            enabled = false,
+            ready = true,
+        )
+        assertTrue(RimeDictionaryBridge.applySchemaPatch(dir, listOf(source)))
+        val text = java.io.File(dir, "luna_pinyin_simp.custom.yaml").readText()
+        assertFalse("停用数据源不能挂 translator", text.contains("board_extra_"))
+        assertFalse(RimeDictionaryBridge.canAutoDeploy(source))
+    }
+
+    @Test
+    fun `normalize entry filters blocked disabled and codeless lines`() {
+        assertNull(RimeDictionaryBridge.normalizeEntry("屏蔽词\tping bi ci\t0\tBLOCKED\t1"))
+        assertNull(RimeDictionaryBridge.normalizeEntry("停用词\tting yong ci\t0\tCUSTOM\t0"))
+        assertNull(RimeDictionaryBridge.normalizeEntry("学习词\txue xi ci\t9\tLEARNED\t1"))
+        assertNull(RimeDictionaryBridge.normalizeEntry("无编码\t\t10"))
+        assertNull(RimeDictionaryBridge.normalizeEntry("只有词"))
+    }
+
+    @Test
+    fun `normalize entry keeps float weight capped and normalizes code`() {
+        // 浮点权重保住，超大权重封顶到 MAX_EXTRA_WEIGHT
+        assertEquals(
+            "甲\tjia\t12.6",
+            RimeDictionaryBridge.normalizeEntry("甲\tjia\t12.6"),
+        )
+        assertEquals(
+            "乙\tyi\t100",
+            RimeDictionaryBridge.normalizeEntry("乙\tyi\t99999"),
+        )
+        assertEquals(
+            "吕\tlv\t10",
+            RimeDictionaryBridge.normalizeEntry("吕\tlü\t10"),
+        )
+        assertEquals(
+            "西安\txi an\t10",
+            RimeDictionaryBridge.normalizeEntry("西安\txi'an\t10"),
+        )
+    }
+
+    @Test
+    fun `patch completion split common on modern off and ext correction on`() {
+        val dir = java.nio.file.Files.createTempDirectory("board-rime-patch-completion").toFile()
+        RimeDictionaryBridge.applySchemaPatch(dir, emptyList())
+        val text = java.io.File(dir, "luna_pinyin_simp.custom.yaml").readText()
+        assertTrue(
+            "board_common 保留 completion",
+            text.contains("board_common:\n    dictionary: board_common\n    enable_correction: true\n    enable_completion: true"),
+        )
+        assertTrue(
+            "board_modern 55万条关 completion（性能），纠错保留",
+            text.contains("board_modern:\n    dictionary: board_modern\n    enable_correction: true\n    enable_completion: false"),
+        )
+        assertTrue(
+            "board_ext 开纠错",
+            text.contains("board_ext:\n    dictionary: board_ext\n    enable_correction: true\n    enable_completion: false"),
+        )
+    }
+
+    @Test
+    fun `assets patch stays in sync with generated patch`() {
+        // assets 版与生成版 translator 配置必须一致（completion/correction/
+        // spelling_hints=100），否则无生成 patch 时行为漂移。
+        val assets = generateSequence(java.io.File(System.getProperty("user.dir"))) { it.parentFile }
+            .take(6)
+            .map { java.io.File(it, "src/main/assets/rime/luna_pinyin_simp.custom.yaml") }
+            .firstOrNull { it.isFile }
+            ?: generateSequence(java.io.File(System.getProperty("user.dir"))) { it.parentFile }
+                .take(6)
+                .map { java.io.File(it, "android/app/src/main/assets/rime/luna_pinyin_simp.custom.yaml") }
+                .firstOrNull { it.isFile }
+        assertTrue("找不到 assets patch", assets != null)
+        val text = assets!!.readText()
+        assertTrue(text.contains("translator/spelling_hints: 100"))
+        assertEquals(3, text.split("    spelling_hints: 100").size - 1)
+        assertTrue(!text.contains("spelling_hints: 30"))
+        assertTrue(text.contains("dictionary: board_common\n    enable_correction: true"))
+        // common completion 开、modern/ext 关，与生成版一致
+        assertEquals(1, text.split("    enable_completion: true").size - 1)
+        assertEquals(2, text.split("    enable_completion: false").size - 1)
+        assertEquals(3, text.split("    enable_correction: true").size - 1)
     }
 }

@@ -78,9 +78,8 @@ object KeyboardLayouts {
                 },
             ),
             // 底行：123 · 符号 · 空格 · 中/EN · 搜索
-            // 已删掉原来的「，。」标点键（逗号点按 / 句号上滑），
-            // 「符号」左移到原标点键的位置，空格键吸收腾出的宽度，
-            // 整行仍为 10 单位不变。
+            // 空格左边不放撇号键（英文撇号走 123 层 / 符号层，缩略词候选也能补），
+            // 腾出的宽度全给空格，整行仍为 10 单位不变。
             KeyRow(
                 keys = listOf(
                     KeySpec(KeyType.TO_NUMBERS, label = "123", units = 1.15f),
@@ -107,7 +106,7 @@ object KeyboardLayouts {
     /**
      * 数字层：九宫格数字小键盘。
      *
-     * 左列 @ % ？、中间 1-9、右列 ⌫ / 空格 / +，底部 ← 符号 0 . 搜索。
+     * 左列 - * #（负号/电话键）、中间 1-9、右列 ⌫ / 空格 / +，底部 ← 符号 0 . , 搜索。
      * 参考图左列是 @ % - + 四个小格；按需求这里左列只保留
      * @ % ？三个键（+ 仍在右列第三行，不放进左列）。
      */
@@ -115,35 +114,29 @@ object KeyboardLayouts {
         listOf(
             KeyRow(
                 keys = listOf(
-                    padSide("@"), padKey("1"), padKey("2"), padKey("3"),
+                    padSide("-"), padKey("1"), padKey("2"), padKey("3"),
                     KeySpec(KeyType.BACKSPACE, units = PAD_SIDE_UNIT),
                 ),
             ),
             KeyRow(
                 keys = listOf(
-                    padSide("%"), padKey("4"), padKey("5"), padKey("6"),
+                    padSide("*"), padKey("4"), padKey("5"), padKey("6"),
                     KeySpec(KeyType.SPACE, units = PAD_SIDE_UNIT),
                 ),
             ),
             KeyRow(
                 keys = listOf(
-                    // 全角「？」的字形在字宽内偏左，显示用半角 ? 才能和 @ % 对齐；上屏仍是全角
-                    KeySpec(
-                        KeyType.SYMBOL,
-                        text = "？",
-                        label = "?",
-                        units = PAD_SIDE_UNIT,
-                        stackId = NUM_PAD_STACK,
-                    ),
+                    padSide("#"),
                     padKey("7"), padKey("8"), padKey("9"), padSym("+"),
                 ),
             ),
             KeyRow(
                 keys = listOf(
                     KeySpec(KeyType.TO_LETTERS, label = "←", units = PAD_SIDE_UNIT),
-                    KeySpec(KeyType.TO_SYMBOLS, label = "符号", units = PAD_DIGIT_UNIT),
-                    padKey("0"),
-                    KeySpec(KeyType.SYMBOL, text = ".", units = PAD_DIGIT_UNIT),
+                    KeySpec(KeyType.TO_SYMBOLS, label = "符号", units = PAD_SIDE_UNIT),
+                    KeySpec(KeyType.CHARACTER, text = "0", units = 2.0f),
+                    KeySpec(KeyType.SYMBOL, text = ".", units = 1.3f),
+                    KeySpec(KeyType.SYMBOL, text = ",", units = 1.3f),
                     KeySpec(KeyType.ENTER, units = PAD_SIDE_UNIT),
                 ),
             ),
@@ -165,7 +158,7 @@ object KeyboardLayouts {
         listOf(
             KeyRow(keys = "1234567890".map { KeySpec(KeyType.CHARACTER, text = it.toString()) }),
             if (chinese) {
-                KeyRow(keys = listOf("、", "，", "。", "：", "；", "（", "）", "￥", "＆", "＠").map { s(it) })
+                KeyRow(keys = listOf("、", "，", "。", "：", "；", "（", "）", "￥", "-", "@").map { s(it) })
             } else {
                 KeyRow(keys = listOf("-", "/", ":", ";", "(", ")", "$", "&", "@", "\"").map { s(it) })
             },
@@ -276,15 +269,26 @@ object KeyboardLayouts {
      * - 固定第一行是 10 个最常用中文标点；最近使用里命中这些的**不再重复置顶**
      * - 真正置顶的是第二 / 三页才会出现的符号（箭头、货币、数学等），
      *   它们被提到第一行后，固定标点顺延，凑满整行 10 个
+     * - ～ … — 是受保护符号：最近符号再多也不许把它们挤出第一行
+     *   （旧实现 5 个最近符号会把 ；：～…— 全部挤掉），
+     *   被挤掉的只能是 、；： 这类第二行附近还有替代的标点
      */
-    fun symbolsMainWithRecent(recent: List<String>): KeyboardLayout {
+    fun symbolsMainWithRecent(recent: List<String>, fromNumericPad: Boolean = false): KeyboardLayout {
         val base = listOf("，", "。", "？", "！", "、", "；", "：", "～", "…", "—")
+        val alreadyOnPage = base + listOf(
+            "“", "”", "‘", "’", "（", "）", "【", "】", "《", "》",
+            "·", "￥", "×", "÷", "°", "±",
+        )
         val recents = recent
             .map { it.trim() }
-            .filter { it.length == 1 && it !in base }
+            .filter { it.length == 1 && it !in alreadyOnPage }
             .distinct()
             .take(RECENT_SYMBOL_COUNT)
-        val firstRow = (recents + base).take(10).map { s(it) }
+        val protectedTail = listOf("～", "…", "—")
+        val flexibleBase = base.filter { it !in protectedTail }
+        val firstRow = (recents +
+            flexibleBase.take(10 - protectedTail.size - recents.size) +
+            protectedTail).map { s(it) }
         return KeyboardLayout(
             listOf(
                 KeyRow(keys = firstRow),
@@ -300,7 +304,7 @@ object KeyboardLayouts {
                 ),
                 // 常用符号优先（对齐搜狗/讯飞）：第一页即最常用的中文标点，
                 // 西文编程符号 / 箭头 / 货币 / 数学放后续两页，不再把半角符号压在首屏。
-                symbolBottomRow(KeyType.TO_MORE_SYMBOLS),
+                symbolBottomRow(KeyType.TO_MORE_SYMBOLS, fromNumericPad),
             ),
         )
     }
@@ -314,7 +318,14 @@ object KeyboardLayouts {
      * 第二页 = iOS 的 #+= 层：行1 [ ] { } # % ^ * + =，行2 _ \ | ~ < > € £ ¥ •，
      * 行3 123 返回键 + . , ? ! ' + 退格，行4 骨架与其他层一致（末键进第三页更多符号）。
      */
-    val symbolsMore: KeyboardLayout = KeyboardLayout(
+    val symbolsMore: KeyboardLayout = symbolsMoreLayout()
+
+    /**
+     * 符号第二页。[fromNumericPad] 为 true（从数字九宫格进符号页）时
+     * 底行首键回数字盘，与第一页一致；否则回字母层。
+     * 控制器在数字 / 电话编辑器下应传 true（同 symbolsMainWithRecent）。
+     */
+    fun symbolsMoreLayout(fromNumericPad: Boolean = false): KeyboardLayout = KeyboardLayout(
         listOf(
             KeyRow(keys = listOf("[", "]", "{", "}", "#", "%", "^", "*", "+", "=").map { s(it) }),
             KeyRow(keys = listOf("_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•").map { s(it) }),
@@ -327,14 +338,17 @@ object KeyboardLayouts {
                     add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
                 },
             ),
-            symbolBottomRow(KeyType.TO_EXTRA_SYMBOLS),
+            symbolBottomRow(KeyType.TO_EXTRA_SYMBOLS, fromNumericPad),
         ),
     )
 
     // ------------------------------------------------------------ 符号第三页（更多符号）
 
     /** 第三页：箭头 / 图形 / 数学 / 生僻符号（iOS 两层之外的补充，一个符号都不丢）。 */
-    val symbolsExtra: KeyboardLayout = KeyboardLayout(
+    val symbolsExtra: KeyboardLayout = symbolsExtraLayout()
+
+    /** 符号第三页。[fromNumericPad] 语义同 [symbolsMoreLayout]：底行首键回数字盘。 */
+    fun symbolsExtraLayout(fromNumericPad: Boolean = false): KeyboardLayout = KeyboardLayout(
         listOf(
             KeyRow(keys = listOf("→", "←", "↑", "↓", "★", "☆", "✓", "℃", "℉", "§").map { s(it) }),
             KeyRow(keys = listOf("＋", "－", "×", "÷", "＝", "≈", "≠", "≤", "≥", "∞").map { s(it) }),
@@ -347,14 +361,20 @@ object KeyboardLayouts {
                     add(KeySpec(KeyType.BACKSPACE, units = 1.5f))
                 },
             ),
-            symbolBottomRow(KeyType.TO_MAIN_SYMBOLS),
+            symbolBottomRow(KeyType.TO_MAIN_SYMBOLS, fromNumericPad),
         ),
     )
 
     /** 符号层底部行：← + 翻页 + 空格 + 搜索（中英切换只在字母界面） */
-    private fun symbolBottomRow(pageToggle: KeyType): KeyRow = KeyRow(
+    private fun symbolBottomRow(pageToggle: KeyType, fromNumericPad: Boolean = false): KeyRow = KeyRow(
         keys = listOf(
-            KeySpec(KeyType.TO_LETTERS, label = "←", units = 1.3f),
+            // 从数字九宫格进符号页时底行首键回数字层（控制器需把 TO_NUMBERS
+            // 在数字/电话编辑器下映射回 NUMBER_PAD，见汇报）
+            if (fromNumericPad) {
+                KeySpec(KeyType.TO_NUMBERS, label = "123", units = 1.3f)
+            } else {
+                KeySpec(KeyType.TO_LETTERS, label = "←", units = 1.3f)
+            },
             KeySpec(pageToggle, units = 1.5f),
             KeySpec(KeyType.SPACE, units = 4.8f),
             KeySpec(KeyType.ENTER, units = 2.4f),
@@ -363,7 +383,7 @@ object KeyboardLayouts {
 
     init {
         // 布局是手工维护的常量表，这里在类加载时做一次断言，避免以后改错单位。
-        val all = listOf(letters, t9, numericPad, numbersRow(chinese = false), numbersRow(chinese = true), symbolsAscii, symbolsCjk, symbolsMore, symbolsExtra)
+        val all = listOf(letters, t9, numericPad, numbersRow(chinese = false), numbersRow(chinese = true), symbolsAscii, symbolsCjk, symbolsMore, symbolsExtra, symbolsMoreLayout(fromNumericPad = true), symbolsExtraLayout(fromNumericPad = true), symbolsMainWithRecent(listOf("→", "★", "✓", "℃", "§"), fromNumericPad = true))
         all.forEach { layout ->
             layout.rows.forEachIndexed { index, row ->
                 check(kotlin.math.abs(row.totalUnits - ROW_UNITS) < 0.001f) {

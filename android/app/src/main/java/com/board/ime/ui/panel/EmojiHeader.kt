@@ -74,6 +74,8 @@ class EmojiHeader @JvmOverloads constructor(
         addView(titleHost, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(searchSlot, LayoutParams(theme.toolHitSize, LayoutParams.MATCH_PARENT))
 
+        backSlot.contentDescription = "返回"
+        searchSlot.contentDescription = "搜索表情"
         backSlot.onSlotClick = { onBack?.invoke() }
         searchSlot.onSlotClick = { onToggleSearch?.invoke() }
 
@@ -95,6 +97,7 @@ class EmojiHeader @JvmOverloads constructor(
         if (searching == value) return
         searching = value
         searchSlot.setIcon(if (value) PanelIcon.CLOSE else PanelIcon.SEARCH)
+        searchSlot.contentDescription = if (value) "退出搜索" else "搜索表情"
         renderText()
     }
 

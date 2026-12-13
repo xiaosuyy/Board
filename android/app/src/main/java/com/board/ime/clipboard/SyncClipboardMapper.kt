@@ -149,6 +149,8 @@ object SyncClipboardMapper {
             hasData = true,
             dataName = dataNameFor(hash),
             size = ClipboardHasher.utf8Length(content),
+            // 与 toPayload 对齐：没有事件时间，对端墓碑判定只能按「未知」处理（不复活已删条目）
+            timestamp = maxOf(item.createdAt, item.updatedAt),
         )
     }
 

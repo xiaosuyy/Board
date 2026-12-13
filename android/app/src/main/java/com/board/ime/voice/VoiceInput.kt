@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.inputmethod.InputConnection
+import com.board.ime.commit.commitTextChunked
 
 /**
  * 语音输入状态机。
@@ -63,8 +64,22 @@ class VoiceInputController(
     private var languageRetried = false
     private var languageTag: String = ""
 
+    /**
+     * 会话代次门：取消 / 重开后旧会话已排队的回调（post 到主线程的
+     * Final / Partial / 音量）一律丢弃，防「取消后旧结果复活」与串话。
+     */
+    private val gate = VoiceSessionGate()
+
     /** 云端引擎的回调在工作线程上，统一 post 回主线程 */
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * 音量回调合并：录音线程每 100ms 报一次，主线程忙时不逐个排队
+     * （排队只会让声波动画滞后重放旧音量）。同一时刻最多一个待执行
+     * 的音量 post，执行时取最新值。
+     */
+    private val pendingVolume = java.util.concurrent.atomic.AtomicReference<Float?>(null)
+    private val volumePostScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 只在本地引擎（模型已就绪）时可用；**不回退**系统识别服务，避免任何联网 */
     fun isAvailable(): Boolean = cloud() != null
@@ -75,23 +90,44 @@ class VoiceInputController(
     fun start(languageTag: String, allowLanguageRetry: Boolean = true) {
         if (released) return
         if (listening) return
+        this.languageTag = languageTag
+        if (allowLanguageRetry) languageRetried = false
 
         // 只走本地离线引擎（模型未就绪时上层已拦截，这里兜底不再回退系统/云端）
         val engine = cloud()
         if (engine == null) {
+            // 新一次尝试作废旧会话的迟到事件，再报当前错误
+            gate.invalidate()
             emit(VoiceState.ERROR, "离线语音模型未就绪，请先下载模型")
             return
         }
         listening = true
-        engine.onEvent = { event -> onEngineEvent(event) }
-        // 音量在工作线程回调 → 切回主线程再驱动动画
-        engine.onVolume = { volume -> mainHandler.post { onVolume?.invoke(volume) } }
+        val generation = gate.begin()
+        // 回调捕获本会话代次：旧引擎线程迟到的事件带的是旧代次，会被门丢弃
+        engine.onEvent = { event -> onEngineEvent(generation, event) }
+        // 音量在工作线程回调 → 切回主线程再驱动动画（同样过代次门）；
+        // 合并排队：主线程还没消费上一帧时只更新最新值，不堆 post
+        engine.onVolume = { volume ->
+            pendingVolume.set(volume)
+            if (volumePostScheduled.compareAndSet(false, true)) {
+                mainHandler.post {
+                    volumePostScheduled.set(false)
+                    val latest = pendingVolume.getAndSet(null)
+                    if (latest != null && gate.isCurrent(generation)) {
+                        onVolume?.invoke(latest)
+                    }
+                }
+            }
+        }
         emit(VoiceState.LISTENING, "")
         runCatching {
             engine.start(VoiceLanguage.forChineseMode(languageTag.startsWith("zh")))
         }.onFailure {
-            listening = false
-            emit(VoiceState.ERROR, "无法启动语音识别")
+            if (gate.isCurrent(generation)) {
+                gate.invalidate()
+                listening = false
+                emit(VoiceState.ERROR, "无法启动语音识别")
+            }
         }
     }
 
@@ -102,8 +138,9 @@ class VoiceInputController(
         runCatching { recognizer?.stopListening() }
     }
 
-    /** 取消（丢弃结果） */
+    /** 取消（丢弃结果）：先作废代次，已排队到主线程的旧结果也不会复活 */
     fun cancel() {
+        gate.invalidate()
         listening = false
         runCatching { cloudEngine?.cancel() }
         runCatching { recognizer?.cancel() }
@@ -112,6 +149,7 @@ class VoiceInputController(
     /** onDestroy 调用：先停/取消，再 destroy，最后置空 */
     fun release() {
         released = true
+        gate.invalidate()
         if (listening) {
             runCatching { recognizer?.cancel() }
         }
@@ -121,6 +159,7 @@ class VoiceInputController(
         runCatching { recognizer?.destroy() }
         recognizer = null
         onState = null
+        onVolume = null
     }
 
     /**
@@ -128,13 +167,18 @@ class VoiceInputController(
      *
      * partial 只更新面板；final 变成 RESULT，等用户点文本才上屏 —— 与 Phase 2.2 完全一致。
      */
-    private fun onEngineEvent(event: VoiceRecognitionEvent) {
-        // 云端引擎的回调发生在 OkHttp / 录音工作线程上：**必须切回主线程**再动 UI
+    private fun onEngineEvent(generation: Long, event: VoiceRecognitionEvent) {
+        // 云端引擎的回调发生在 OkHttp / 录音工作线程上：**必须切回主线程**再动 UI。
+        // 执行时再过代次门：排队期间用户已取消 / 重开的，旧事件直接丢弃。
         mainHandler.post {
+            if (released) return@post
             when (event) {
-                is VoiceRecognitionEvent.Partial -> emit(VoiceState.LISTENING, event.text)
+                is VoiceRecognitionEvent.Partial ->
+                    if (gate.isCurrent(generation)) emit(VoiceState.LISTENING, event.text)
 
                 is VoiceRecognitionEvent.Final -> {
+                    // 终局事件只交付一次；取消后迟到的 Final 在这里被丢弃，不复活
+                    if (!gate.consumeTerminal(generation)) return@post
                     // 关键：复位 listening，否则下次长按会被 start() 的 `if (listening) return` 拦截，
                     // 造成「第二次录音无法启动」的卡死。
                     listening = false
@@ -142,9 +186,11 @@ class VoiceInputController(
                 }
 
                 // 用户已点停止、正在等收尾：保持"识别中"外观（麦克风仍在），不会被当成错误
-                is VoiceRecognitionEvent.Stopping -> emit(VoiceState.PROCESSING, event.text)
+                is VoiceRecognitionEvent.Stopping ->
+                    if (gate.isCurrent(generation)) emit(VoiceState.PROCESSING, event.text)
 
                 is VoiceRecognitionEvent.Failed -> {
+                    if (!gate.consumeTerminal(generation)) return@post
                     listening = false
                     emit(VoiceState.ERROR, event.failure.message)
                 }
@@ -183,6 +229,7 @@ class VoiceInputController(
 
         /** partial 只用于预览，绝不在这里上屏 */
         override fun onPartialResults(partialResults: Bundle?) {
+            if (!listening || released) return
             val text = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
@@ -191,7 +238,10 @@ class VoiceInputController(
         }
 
         override fun onResults(results: Bundle?) {
+            // 取消后迟到的结果不复活
+            if (!listening || released) return
             listening = false
+            gate.invalidate()
             val text = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
@@ -205,11 +255,12 @@ class VoiceInputController(
         }
 
         override fun onError(error: Int) {
+            if (!listening || released) return
             listening = false
+            gate.invalidate()
             // 语言不被支持时，用设备默认语言重试一次（不硬编码“永远支持 zh-CN”）
             if (!languageRetried && isLanguageError(error)) {
                 languageRetried = true
-                listening = false
                 runCatching { recognizer?.cancel() }
                 start(languageTag = "", allowLanguageRetry = false)
                 return
@@ -279,6 +330,8 @@ class VoiceInputSession(
         val inputConnection: InputConnection?
         /** 丢掉当前 Rime 组词（不把拼音上屏），只用引擎公开 API */
         fun discardComposition()
+        /** 语音文本上屏（宿主过门控队列保序）；true=已上屏或已排队 */
+        fun commitExternalText(text: String): Boolean
         fun showVoicePanel()
         fun hideVoicePanel()
         fun updateVoicePanel(state: VoiceState, text: String)
@@ -358,20 +411,39 @@ class VoiceInputSession(
 
     /**
      * 上屏**一次**：先丢弃未完成的 Rime 组词（避免 "zhongguo你好"），
-     * 再按当前光标位置 commitText；提交后清空并退出语音状态（重复点击不会重复输入）。
+     * 再按当前光标位置分块 commitText；全部成功才清空并退出语音状态
+     * （重复点击不会重复输入）。
+     *
+     * 提交失败（无连接 / commitText 返回 false / IPC 异常）**不丢文本**：
+     * 未上屏的后缀保留在 [pendingText]，面板留在 RESULT，用户点文字即可重试。
      */
     private fun commitPending() {
         autoCommit = false
         val text = pendingText
         if (text.isEmpty()) return
-        pendingText = ""
-        state = VoiceState.IDLE
-        host.discardComposition()
-        host.inputConnection?.commitText(text, CURSOR_AT_END)
-        host.hideVoicePanel()
+        if (host.inputConnection == null) {
+            onCommitFailed(text)
+            return
+        }
+        if (host.commitExternalText(text)) {
+            pendingText = ""
+            state = VoiceState.IDLE
+            host.hideVoicePanel()
+        } else {
+            onCommitFailed(text)
+        }
     }
 
-    /** 用户点返回：不提交任何文字，直接退出 */
+    /** 提交失败：保留未上屏文本并留在结果面板，等用户点文字重试 */
+    private fun onCommitFailed(remaining: String) {
+        pendingText = remaining
+        state = VoiceState.RESULT
+        host.showVoicePanel()
+        host.updateVoicePanel(VoiceState.RESULT, remaining)
+        host.notify("上屏失败，文字已保留，点文字重试")
+    }
+
+    /** 用户点返回：不提交任何文字，直接退出（迟到的识别结果由代次门丢弃） */
     fun cancel() {
         autoCommit = false
         pendingText = ""
@@ -382,6 +454,7 @@ class VoiceInputSession(
 
     fun release() {
         autoCommit = false
+        pendingText = ""
         state = VoiceState.IDLE
         controller.release()
     }
@@ -424,6 +497,9 @@ class VoiceInputSession(
             host.requestVoicePrivacyConsent()
             return
         }
+        // 真正开录才清上一轮待提交文本：隐私确认被取消时旧结果仍可上屏，
+        // 新会话则不继承残留 pending（不串话）
+        pendingText = ""
         state = VoiceState.LISTENING
         host.showVoicePanel()
         host.updateVoicePanel(VoiceState.LISTENING, "")
@@ -433,11 +509,25 @@ class VoiceInputSession(
     }
 
     private fun handleState(newState: VoiceState, text: String) {
+        // 状态守卫（代次门之外的第二道）：不在识别中的会话不接受结果，
+        // 取消 / 已提交后迟到的 RESULT / ERROR 不复活、不串进新会话。
+        // 例外：start() 同步发出的 ERROR（引擎不可用）此时状态已是 LISTENING。
+        val inSession = state == VoiceState.LISTENING || state == VoiceState.PROCESSING
+        if (!inSession && newState != VoiceState.IDLE) return
         state = newState
         when (newState) {
             VoiceState.LISTENING, VoiceState.PROCESSING -> host.updateVoicePanel(newState, text)
 
             VoiceState.RESULT -> {
+                if (text.isBlank()) {
+                    // 空结果不进 RESULT（否则面板卡在无字可点的状态）
+                    autoCommit = false
+                    pendingText = ""
+                    state = VoiceState.ERROR
+                    host.showVoicePanel()
+                    host.updateVoicePanel(VoiceState.ERROR, "没有听清，请再试一次")
+                    return
+                }
                 // 长按空格：松开即上屏；点击工具：等用户点文本再上屏
                 pendingText = text
                 if (autoCommit) {
@@ -449,6 +539,7 @@ class VoiceInputSession(
 
             VoiceState.ERROR -> {
                 autoCommit = false
+                pendingText = ""
                 // 失败也留在面板里：只显示原因 + 左侧返回，不依赖 Toast、不自动关闭
                 host.showVoicePanel()
                 host.updateVoicePanel(VoiceState.ERROR, text)
@@ -470,8 +561,6 @@ class VoiceInputSession(
     companion object {
         const val LANGUAGE_ZH = "zh-CN"
         const val LANGUAGE_EN = "en-US"
-        private const val CURSOR_AT_END = 1
-
         /** 模型不可用：面板上两行说明（不依赖 Toast、不依赖通知权限） */
         const val UNAVAILABLE_MESSAGE =
             "离线语音模型不可用\n请重新安装应用，或到「设置 → 语音」检查模型状态"

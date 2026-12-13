@@ -84,6 +84,7 @@ class VoiceHeader @JvmOverloads constructor(
 
         addView(textView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
 
+        backSlot.contentDescription = "返回"
         backSlot.onSlotClick = { onBack?.invoke() }
 
         textView.setOnTouchListener { _, event ->

@@ -101,6 +101,27 @@ class KeyboardLayoutIosLayersTest {
     }
 
     @Test
+    fun `letter bottom row has no apostrophe key and space takes the width`() {
+        val bottom = KeyboardLayouts.letters.rows[3].keys
+        assertEquals(
+            listOf(
+                KeyType.TO_NUMBERS, KeyType.TO_SYMBOLS, KeyType.SPACE,
+                KeyType.LANGUAGE, KeyType.ENTER,
+            ),
+            bottom.map { it.type },
+        )
+        assertTrue(bottom.none { it.text == "'" })
+        assertEquals(4.65f, bottom[2].units, 0.001f)
+        // 英文撇号仍有路径：123 层（英文）与符号第二页都有 '
+        val enNumbers = KeyboardLayouts.numbersRow(chinese = false)
+            .rows.flatMap { it.keys }.mapNotNull { it.text }
+        val symbolsMore = KeyboardLayouts.symbolsMore
+            .rows.flatMap { it.keys }.mapNotNull { it.text }
+        assertTrue("'" in enNumbers)
+        assertTrue("'" in symbolsMore)
+    }
+
+    @Test
     fun `every row of every layer is exactly ten units wide`() {
         val layouts = listOf(
             KeyboardLayouts.letters,
@@ -116,5 +137,37 @@ class KeyboardLayoutIosLayersTest {
                 assertEquals(10f, row.totalUnits, 0.001f)
             }
         }
+    }
+
+    @Test
+    fun `recent symbols never push out protected punctuation`() {
+        val layer = KeyboardLayouts.symbolsMainWithRecent(
+            listOf("→", "★", "✓", "℃", "§"),
+        )
+        val firstRow = texts(layer, 0)
+        assertEquals(10, firstRow.size)
+        assertTrue("～…— 必须留在第一行: $firstRow",
+            firstRow.containsAll(listOf("～", "…", "—")))
+        assertEquals(listOf("～", "…", "—"), firstRow.takeLast(3))
+    }
+
+    @Test
+    fun `symbol pages two and three can return to numeric pad`() {
+        for (layer in listOf(
+            KeyboardLayouts.symbolsMoreLayout(fromNumericPad = true),
+            KeyboardLayouts.symbolsExtraLayout(fromNumericPad = true),
+        )) {
+            assertEquals(KeyType.TO_NUMBERS, layer.rows[3].keys.first().type)
+            assertEquals("123", layer.rows[3].keys.first().label)
+        }
+        // 默认（从字母层进）底行首键仍回字母层
+        assertEquals(
+            KeyType.TO_LETTERS,
+            KeyboardLayouts.symbolsMore.rows[3].keys.first().type,
+        )
+        assertEquals(
+            KeyType.TO_LETTERS,
+            KeyboardLayouts.symbolsExtra.rows[3].keys.first().type,
+        )
     }
 }

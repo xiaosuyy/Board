@@ -23,22 +23,19 @@ import kotlin.math.roundToInt
 /**
  * 设置页底部的键盘实时预览。
  *
- * 结构**与真实键盘一致**：一块固定高度的顶部面板（工具栏 / 候选栏二选一，
- * 与 TopPanelController 相同）→ 分隔线 → 字母键盘。
- * 面板里用的是真实的 [ToolbarView] / [CandidateBar]，不是另画的示意条；
+ * 结构与真实键盘一致：顶部面板（工具栏 / 候选栏二选一）→ 字母键盘，
+ * 用的是真实的 [ToolbarView] / [CandidateBar]。
  * 所有颜色、圆角、字号、键高 / 间距调整都会立刻反映到这里。
+ * 预览容器只包裹键盘本体高度，不在键盘上方留空带。
  *
  * 尺寸走与输入法服务**同一条计算链路**（[KeyboardLayoutCalculator]）：
  * 竖屏预览按真实屏幕宽度 1:1 渲染，键高、底部留白、功能键宽度都与真键盘相同，
  * 不是缩小后的小卡片。横屏 / 悬浮作用域超出竖屏宽度时才按比例缩小塞进设置页。
  *
- * 点一下顶部面板可在「待机工具栏」和「输入候选」之间切换（两者在真实键盘里互斥）。
  */
 class KeyboardPreviewView(context: Context) : FrameLayout(context) {
 
-    /** 背后示例图：模拟「键盘背后的 App 内容」，毛玻璃强度决定它有多糊 */
-    private val backdrop = BackdropView(context)
-    /** 键盘内容本体（顶部面板 + 分隔线 + 字母键盘），叠在 backdrop 之上 */
+    /** 键盘内容本体（顶部面板 + 分隔线 + 字母键盘）；托盘外不画背板，透明透出设置页背景 */
     private val content = LinearLayout(context)
     private val panelHost = FrameLayout(context)
     private val toolbar = ToolbarView(context)
@@ -46,7 +43,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
     private val divider = View(context)
     private val keyboard = KeyboardView(context)
 
-    /** true = 显示输入中的候选栏；false = 显示待机工具栏（真实键盘的默认状态） */
+    /** true = 显示候选栏；false = 显示待机工具栏（真实键盘默认状态） */
     private var showCandidates = false
 
     /** 预览层下标：字母 / 123 横排 / #+= / 九键 / 数字盘，点按预览键盘区域循环切换（真实布局，非静态图） */
@@ -97,7 +94,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
 
         panelHost.addView(toolbar, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         panelHost.addView(candidateBar, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        // 透明覆盖层：只负责「点一下切换面板状态」，预览本身不参与真实输入
+        // 透明覆盖层：点一下切换工具栏 / 候选栏，预览本身不参与真实输入
         panelHost.addView(
             View(context).apply {
                 isClickable = true
@@ -114,8 +111,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         content.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0))
         content.addView(keyboard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // 先垫背景示例图、再叠键盘本体：键盘底色半透明时透出它，模糊强度决定它多糊
-        addView(backdrop, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // 只加键盘本体，不垫背景层：托盘圆角外透明，与设置页背景一致
         // 键盘本体贴底：预览容器可能高于键盘，键盘钉在底部（调高度时底部固定、向上生长）
         addView(
             content,
@@ -134,8 +130,8 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * 预览容器高度 = 键盘本体（顶部面板 + 键盘）高度，不额外撑高。
-     * 否则 MATCH_PARENT 的 backdrop 会把预览撑成整块可用高度，键盘贴底后上方多出一块空白。
+     * 预览容器高度 = 键盘本体高度，不额外撑高，
+     * 否则键盘贴底后上方多出一块空白深色带。
      */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val contentHeightSpec = android.view.View.MeasureSpec.makeMeasureSpec(
@@ -145,13 +141,6 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         measureChildWithMargins(content, widthMeasureSpec, 0, contentHeightSpec, 0)
         val contentHeight = content.measuredHeight
         val width = resolveSize(suggestedMinimumWidth, widthMeasureSpec)
-        measureChildWithMargins(
-            backdrop,
-            widthMeasureSpec,
-            0,
-            android.view.View.MeasureSpec.makeMeasureSpec(contentHeight, android.view.View.MeasureSpec.EXACTLY),
-            0,
-        )
         setMeasuredDimension(width, contentHeight)
     }
 
@@ -234,35 +223,10 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         keyboard.applyTheme(theme)
         keyboard.applyMetrics(metricsFor(geometry, appearance, floating, keyboardLift, screenWidthPx, screenHeightPx))
 
-        // 毛玻璃：背后示例图跟随主题深浅，模糊强度跟着「键盘背景不透明度」走
-        backdrop.setDark(theme.isDark)
-        applyBackdropBlur(appearance.effectiveBlurStrength)
-
         themed = true
         applyPanelState()
         requestLayout()
         invalidate()
-    }
-
-    /** 对背后示例图应用模糊（Android 12+）；低版本降级为不模糊、只透出半透明底色 */
-    private fun applyBackdropBlur(strength: Float) {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
-            backdrop.setRenderEffect(null)
-            return
-        }
-        val maxRadius = MAX_BLUR_RADIUS_DP * resources.displayMetrics.density
-        val radius = strength.coerceIn(0f, 1f) * maxRadius
-        backdrop.setRenderEffect(
-            if (radius <= 0f) {
-                null
-            } else {
-                android.graphics.RenderEffect.createBlurEffect(
-                    radius,
-                    radius,
-                    android.graphics.Shader.TileMode.CLAMP,
-                )
-            },
-        )
     }
 
     /** 工具栏图标与真实键盘保持一致（读取用户自己的工具栏配置） */
@@ -335,9 +299,6 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
         /** 兜底工具栏：只在调用方没注入真实工具栏配置时使用 */
         private val SAMPLE_TOOLS = listOf(ToolId.SWITCH_KEYBOARD, ToolId.EMOJI, ToolId.CLIPBOARD, ToolId.VOICE, ToolId.TRANSLATE)
 
-        /** 预览背后示例图的最大模糊半径（dp），与输入法服务保持一致 */
-        private const val MAX_BLUR_RADIUS_DP = 25f
-
         /**
          * 生成缩小密度的 Context：dpi 乘以 [scale]，dp / sp 资源全部等比缩小。
          *
@@ -353,44 +314,3 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
     }
 }
 
-/**
- * 预览专用的「背后 App 内容」示例：中性灰卡片 + 文字行，深浅跟随主题。
- * 模糊前能看清文字与卡片，模糊后糊成一片 —— 拖动「键盘背景不透明度」时，
- * 背后内容自动模糊成毛玻璃。
- */
-private class BackdropView(context: android.content.Context) : android.view.View(context) {
-
-    private val backgroundPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-    private val cardPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-    private val linePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        style = android.graphics.Paint.Style.FILL
-    }
-
-    private var dark = false
-
-    fun setDark(value: Boolean) {
-        if (dark == value) return
-        dark = value
-        invalidate()
-    }
-
-    override fun onDraw(canvas: android.graphics.Canvas) {
-        super.onDraw(canvas)
-        if (width <= 0 || height <= 0) return
-
-        val (bgStart, bgEnd) = if (dark) {
-            0xFF1C1C1E.toInt() to 0xFF26262A.toInt()
-        } else {
-            0xFFF2F2F4.toInt() to 0xFFE6E6E9.toInt()
-        }
-        backgroundPaint.shader = android.graphics.LinearGradient(
-            0f, 0f, width.toFloat(), height.toFloat(),
-            intArrayOf(bgStart, bgEnd),
-            null,
-            android.graphics.Shader.TileMode.CLAMP,
-        )
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backgroundPaint)
-        backgroundPaint.shader = null
-
-    }
-}

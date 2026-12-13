@@ -7,6 +7,8 @@
 #  3. 最常见优先：不改变基础词库词频（essay.txt 预置词频 + by_weight），
 #     模糊音只以 derive（权重更低）形式追加，绝不压过精确匹配的常用词。
 #
+# 与 RimeDictionaryBridge 生成版 patch 的 translator 配置保持一致
+# （completion/correction/spelling_hints=100）；改一处必须同步另一处。
 # 注意：模糊音必须排在简拼（abbreviation）之前，简拼才会带上模糊音；
 # 顺序与官方 pinyin.yaml 顶部注释一致。
 patch:
@@ -20,7 +22,7 @@ patch:
   translator/enable_correction: true
   # comment = 候选真实编码，供候选层精确优先重排；spelling_hints 是
   # 生成 comment 的门槛（默认 0 = 永不生成），必须给足。
-  translator/spelling_hints: 30
+  translator/spelling_hints: 100
   translator/always_show_comments: true
   translator/comment_format:
     - xform/^(.+)$/$1/
@@ -61,12 +63,13 @@ patch:
   board_common:
     dictionary: board_common
     enable_correction: true
-    enable_completion: false
+    # 未打完补全覆盖常用词库（4 万条，性能可控；与生成版 patch 一致）
+    enable_completion: true
     enable_sentence: false
     enable_user_dict: true
     enable_encoder: false
     initial_quality: 0
-    spelling_hints: 30
+    spelling_hints: 100
     always_show_comments: true
     comment_format:
       - xform/^(.+)$/$1/
@@ -76,25 +79,27 @@ patch:
   board_modern:
     dictionary: board_modern
     enable_correction: true
+    # 55.5 万条不开前缀补全（性能），保留 common+主词库补全；与生成版一致
     enable_completion: false
     enable_sentence: false
     enable_user_dict: true
     enable_encoder: false
     initial_quality: 0
-    spelling_hints: 30
+    spelling_hints: 100
     always_show_comments: true
     comment_format:
       - xform/^(.+)$/$1/
-  # board_ext：扩展词库（雾凇拼音 cn_dicts/ext），只填覆盖缺口，不开纠错
+  # board_ext：扩展词库（雾凇拼音 cn_dicts/ext），只填覆盖缺口；
+  # 纠错开启（与生成版 patch 一致）：生僻词打错也能出，派生有封顶兜底
   board_ext:
     dictionary: board_ext
-    enable_correction: false
+    enable_correction: true
     enable_completion: false
     enable_sentence: false
     enable_user_dict: true
     enable_encoder: false
     initial_quality: 0
-    spelling_hints: 30
+    spelling_hints: 100
     always_show_comments: true
     comment_format:
       - xform/^(.+)$/$1/

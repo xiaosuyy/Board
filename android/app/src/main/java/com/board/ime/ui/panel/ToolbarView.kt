@@ -116,10 +116,18 @@ class ToolbarView @JvmOverloads constructor(
     // ---- 拖动状态 ----
     private var dragIndex = -1
     private var dragTarget = -1
+
+    // 边拖边变：其他工具的实时让位偏移（px），目标变化时 150ms 动画滑动
+    private var shiftOffsets = FloatArray(0)
+    private var shiftAnimator: android.animation.ValueAnimator? = null
+    private var returningTool: ToolId? = null
+    private var returnX = 0f
+    private var returnY = 0f
     private var dragX = 0f
     private var dragY = 0f
     private var downX = 0f
     private var downY = 0f
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val longPress = Runnable { beginDrag() }
@@ -135,7 +143,7 @@ class ToolbarView @JvmOverloads constructor(
     fun setTools(list: List<ToolId>) {
         if (tools == list) return
         tools = list
-        cancelDrag()
+        cancelDrag(animateReturn = false)
         rebuildBounds()
         invalidate()
     }
@@ -144,7 +152,7 @@ class ToolbarView @JvmOverloads constructor(
     fun setMinimal(value: Boolean) {
         if (minimal == value) return
         minimal = value
-        cancelDrag()
+        cancelDrag(animateReturn = false)
         rebuildBounds()
         invalidate()
     }
@@ -263,50 +271,49 @@ class ToolbarView @JvmOverloads constructor(
             val rect = toolBounds[index]
             val tool = laidOut.getOrNull(index) ?: continue
             if (dragIndex == index) continue // 被拖起来的那个单独画
+            val shiftX = shiftOffsets.getOrElse(index) { 0f }
             // iOS 式：静止时图标无底圈，按下时才出现圆形底色
             if (pressedTool == index) {
                 pillPaint.color = theme.panelSurfacePressed
                 canvas.drawCircle(
-                    rect.centerX(), rect.centerY(),
+                    rect.centerX() + shiftX, rect.centerY(),
                     minOf(rect.width(), rect.height()) / 2f - 3f * resources.displayMetrics.density,
                     pillPaint,
                 )
             }
             painter.draw(
-                canvas, rect.centerX(), rect.centerY(), theme.toolIconSize, tool.icon,
+                canvas, rect.centerX() + shiftX, rect.centerY(), theme.toolIconSize, tool.icon,
                 if (tool in activeTools) theme.accent else theme.iconColor,
             )
         }
 
-        // 拖动反馈：插入位置画一条很轻的竖条 + 手指下画半透明图标
+        // 取消后滑回原位的图标
+        returningTool?.let { tool ->
+            dragPaint.color = theme.panelSurfacePressed
+            dragPaint.alpha = 255
+            canvas.drawCircle(returnX, returnY, theme.toolIconSize * 0.85f, dragPaint)
+            painter.draw(
+                canvas, returnX, returnY, theme.toolIconSize * 1.1f, tool.icon,
+                if (tool in activeTools) theme.accent else theme.iconColor,
+            )
+        }
+
+        // 拖动反馈：其他工具已实时让位（shiftOffsets），被拖图标跟手指走，
+        // 放大 1.1 + 圆形底色作阴影/高亮
         if (dragIndex >= 0) {
-            val slot = if (toolBounds.isEmpty()) {
-                null
-            } else {
-                toolBounds.getOrNull(dragTarget.coerceIn(0, toolBounds.size - 1))
-            }
-            if (slot != null) {
-                dragPaint.color = theme.iconColor
-                dragPaint.alpha = 70
-                val markerX = when {
-                    dragTarget >= toolBounds.size -> slot.left
-                    else -> slot.centerX()
-                }
-                canvas.drawRoundRect(
-                    markerX - 1.5f * resources.displayMetrics.density,
-                    slot.top,
-                    markerX + 1.5f * resources.displayMetrics.density,
-                    slot.bottom,
-                    theme.radiusSmall * 2f,
-                    theme.radiusSmall * 2f,
-                    dragPaint,
-                )
-            }
             val tool = laidOut.getOrNull(dragIndex)
             if (tool != null) {
-                dragPaint.color = theme.iconColor
-                dragPaint.alpha = 170
-                painter.draw(canvas, dragX, dragY, theme.toolIconSize * 1.1f, tool.icon, dragPaint.color)
+                dragPaint.color = theme.panelSurfacePressed
+                dragPaint.alpha = 255
+                canvas.drawCircle(
+                    dragX, dragY,
+                    theme.toolIconSize * 0.85f,
+                    dragPaint,
+                )
+                painter.draw(
+                    canvas, dragX, dragY, theme.toolIconSize * 1.1f, tool.icon,
+                    if (tool in activeTools) theme.accent else theme.iconColor,
+                )
             }
         }
     }
@@ -314,8 +321,27 @@ class ToolbarView @JvmOverloads constructor(
     // ---------------------------------------------------------------- 触摸
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // 多指：第二根手指不干扰；主手指抬起（还有其他手指按着）按放下处理
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) return true
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+            if (event.getPointerId(event.actionIndex) != activePointerId) return true
+            handler.removeCallbacks(longPress)
+            if (dragIndex >= 0) {
+                dragX = event.x
+                dragY = event.y
+                dragTarget = targetIndexFor(event.x)
+                commitDrag()
+                cancelDrag()
+            }
+            pressed = null
+            pressedTool = -1
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            invalidate()
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
                 downX = event.x
                 downY = event.y
                 dragX = event.x
@@ -335,7 +361,11 @@ class ToolbarView @JvmOverloads constructor(
                 dragX = event.x
                 dragY = event.y
                 if (dragIndex >= 0) {
-                    dragTarget = targetIndexFor(event.x)
+                    val target = targetIndexFor(event.x)
+                    if (target != dragTarget) {
+                        dragTarget = target
+                        animateShifts()
+                    }
                     invalidate()
                     return true
                 }
@@ -355,8 +385,12 @@ class ToolbarView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 handler.removeCallbacks(longPress)
                 if (dragIndex >= 0) {
+                    dragX = event.x
+                    dragY = event.y
+                    dragTarget = targetIndexFor(event.x)
                     commitDrag()
                     cancelDrag()
                     invalidate()
@@ -394,6 +428,8 @@ class ToolbarView @JvmOverloads constructor(
         if (pressedTool < 0) return
         dragIndex = pressedTool
         dragTarget = pressedTool
+        shiftOffsets = FloatArray(toolBounds.size)
+        parent?.requestDisallowInterceptTouchEvent(true)
         pressedTool = -1
         dragX = downX
         dragY = downY
@@ -405,18 +441,80 @@ class ToolbarView @JvmOverloads constructor(
         val tool = laidOut.getOrNull(dragIndex) ?: return
         val inside = dragY >= 0f && dragY <= height && dragX >= toolLeftLimit()
         if (inside) {
-            if (dragTarget != dragIndex) onReorder?.invoke(dragIndex, dragTarget)
+            // dragTarget 是「移除前」的插入点（计数包含被拖工具自己，见 targetIndexFor），
+            // 而 ToolLayout.reorderToolbar 的 to 是「移除后」的下标：
+            // 向左拖（target > index）必须减一，否则落点永远多偏一位
+            // （拖到 B、C 之间会落到 C 左边）。向右拖计数不含自己，无需修正。
+            val to = if (dragTarget > dragIndex) dragTarget - 1 else dragTarget
+            if (to != dragIndex) onReorder?.invoke(dragIndex, to)
         } else {
             onMoveToMore?.invoke(tool)
         }
     }
 
-    private fun cancelDrag() {
+    private fun cancelDrag(animateReturn: Boolean = true) {
         handler.removeCallbacks(longPress)
         if (dragIndex >= 0) {
+            // 取消/落位后：让位偏移动画回零（落位时数据已重建，偏移回零即新位置）
+            val from = shiftOffsets.copyOf()
+            val fromX = dragX
+            val fromY = dragY
+            val home = toolBounds.getOrNull(dragIndex)
+            val returningToolCapture = laidOut.getOrNull(dragIndex)
             dragIndex = -1
             dragTarget = -1
+            shiftAnimator?.cancel()
+            if (animateReturn && home != null && (from.any { it != 0f } || fromX != home.centerX())) {
+                // 被拖图标滑回原位期间单独绘制
+                returningTool = returningToolCapture
+                shiftAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 180
+                    interpolator = android.view.animation.DecelerateInterpolator(1.4f)
+                    addUpdateListener { anim ->
+                        val f = anim.animatedValue as Float
+                        shiftOffsets = FloatArray(from.size) { from[it] * (1f - f) }
+                        returnX = fromX + (home.centerX() - fromX) * f
+                        returnY = fromY + (home.centerY() - fromY) * f
+                        if (f >= 1f) returningTool = null
+                        invalidate()
+                    }
+                    start()
+                }
+            } else {
+                shiftOffsets = FloatArray(0)
+            }
             invalidate()
+        }
+    }
+
+    /** 其他工具实时让位：按「移除被拖项、插入目标位」后的视觉槽位计算偏移并动画 */
+    private fun animateShifts() {
+        if (dragIndex < 0 || toolBounds.isEmpty()) return
+        val to = if (dragTarget > dragIndex) dragTarget - 1 else dragTarget
+        val targetOffsets = FloatArray(toolBounds.size)
+        var slot = 0
+        for (i in toolBounds.indices) {
+            if (i == dragIndex) continue
+            if (slot == to) slot++
+            targetOffsets[i] = toolBounds[slot].left - toolBounds[i].left
+            slot++
+        }
+        val from = shiftOffsets.copyOf()
+        if (from.size != targetOffsets.size) {
+            shiftOffsets = targetOffsets
+            invalidate()
+            return
+        }
+        shiftAnimator?.cancel()
+        shiftAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 180
+            interpolator = android.view.animation.DecelerateInterpolator(1.4f)
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                shiftOffsets = FloatArray(from.size) { from[it] + (targetOffsets[it] - from[it]) * f }
+                invalidate()
+            }
+            start()
         }
     }
 

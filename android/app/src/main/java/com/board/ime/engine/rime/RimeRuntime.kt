@@ -36,6 +36,27 @@ object RimeRuntime {
     const val USER_DICT_NAME = "luna_pinyin"
 
     /**
+     * 全部会产生学习记录的用户词典。
+     *
+     * 主词库与 board_common / board_modern / board_ext 在 luna 方案里
+     * 都开了 `enable_user_dict`，九键（board_t9）与日语（board_jp）
+     * 方案的 translator 也开了 —— 学习记录因此散落在六个 userdb 里。
+     * 导出 / 导入 / 清空 / 衰减必须**全部覆盖**，只处理 luna_pinyin
+     * 会让其余五个里的学习加成永远清不掉、也同步不过去。
+     */
+    val USER_DICT_NAMES: List<String> = listOf(
+        USER_DICT_NAME,
+        "board_common",
+        "board_modern",
+        "board_ext",
+        "board_t9",
+        "board_jp",
+    )
+
+    /** 九键 userdb：编码是纯数字序列，与拼音 / 罗马字编码分开分发 */
+    const val T9_USER_DICT_NAME = "board_t9"
+
+    /**
      * 自定义短语词典（schema 里的 `table_translator@custom_phrase`，`user_dict: custom_phrase`）。
      * 文件是 `<user_data_dir>/custom_phrase.txt`，每行 `词条<TAB>编码`，优先级高于普通词库。
      */
@@ -108,7 +129,16 @@ object RimeRuntime {
      * @param fallback 会话不可用时的返回值
      */
     fun <T> withSession(fallback: T, block: (Long) -> T): T {
-        lock.lock()
+        // tryLock 降级：部署持锁时按键路径（主线程）只等一小会儿，
+        // 等不到就降级返回 fallback，不把主线程冻在持锁会话上
+        // （门控绝对超时放行后重放按键正是这条路径）。
+        val acquired = try {
+            lock.tryLock(30, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) return fallback
         return try {
             val id = sessionId
             if (id == 0L) {
@@ -274,10 +304,11 @@ object RimeRuntime {
         }
     }
 
-    fun currentSchema(): String {
+    fun currentSchema(): String = lock.withLock {
+        // 与 selectSchema/closeSessionLocked 同锁：无锁读会读到 sessionId 后
+        // 会话已被后台销毁，nativeGetCurrentSchema(已销毁 id) 是未定义行为
         val id = sessionId
-        if (id == 0L) return ""
-        return RimeNative.nativeGetCurrentSchema(id).orEmpty()
+        if (id == 0L) "" else RimeNative.nativeGetCurrentSchema(id).orEmpty()
     }
 
     /**
@@ -298,7 +329,11 @@ object RimeRuntime {
     }
 
     /** 重启会话（写了自定义短语、清空学习记录之后调用） */
-    fun restartSession(): Boolean {
+    fun restartSession(): Boolean = RimeDeployCoordinator.withDeployBlocking {
+        restartSessionLocked()
+    }
+
+    private fun restartSessionLocked(): Boolean {
         lock.withLock {
             closeSessionLocked()
             return if (initialized) openSessionLocked() else false
@@ -312,11 +347,107 @@ object RimeRuntime {
     fun customPhraseFile(): File? = userDataDir()?.let { File(it, "$CUSTOM_PHRASE_DICT.txt") }
 
     /**
-     * 导出学习记录（用户词典）到文本文件。
-     * @return 条目数；失败返回 -1
+     * 导出学习记录（**全部**用户词典合并）到文本文件。
+     *
+     * 六个 userdb 各导出一份再按「词 + 编码」合并（次数取最大，
+     * 墓碑负数只在全部为负时保留），调用方拿到的是完整学习记录：
+     * 镜像刷新、同步、衰减扫除都以这一份为准。
+     * @return 合并后的条目数；Rime 未初始化或全部导出失败返回 -1
      */
-    fun exportUserDict(destination: File): Int = withSessionReleased {
-        RimeNative.nativeExportUserDict(USER_DICT_NAME, destination.absolutePath)
+    fun exportUserDict(destination: File): Int =
+        // 关会话操作统一经协调器串行 + 门控，不与部署并发清组词
+        RimeDeployCoordinator.withDeployBlocking { exportUserDictLocked(destination) }
+
+    private fun exportUserDictLocked(destination: File): Int = withSessionReleased {
+        val dir = destination.parentFile ?: userDataDir()
+        val texts = ArrayList<String>()
+        var anyOk = false
+        USER_DICT_NAMES.forEach { name ->
+            val tmp = File(dir, ".board_export_$name.tmp")
+            try {
+                val count = RimeNative.nativeExportUserDict(name, tmp.absolutePath)
+                if (count >= 0) {
+                    anyOk = true
+                    if (tmp.isFile) texts += tmp.readText()
+                }
+            } catch (throwable: Throwable) {
+                Log.w(TAG, "导出用户词典 $name 失败：${throwable.message}")
+            } finally {
+                tmp.delete()
+            }
+        }
+        if (!anyOk) {
+            -1
+        } else {
+            val merged = mergeUserDictTexts(texts)
+            destination.parentFile?.mkdirs()
+            destination.writeText(merged)
+            merged.count { it == '\n' }
+        }
+    }
+
+    /**
+     * 合并多份 userdb 导出文本（纯逻辑）：同「词 + 编码」次数取最大。
+     * 某一库里是墓碑（负数）、另一库里还活着时以活着的为准 ——
+     * 衰减扫除拿到活记录后会把墓碑写回全部 userdb，不会漏删。
+     */
+    internal fun mergeUserDictTexts(texts: List<String>): String {
+        val best = LinkedHashMap<Pair<String, String>, Int>()
+        texts.forEach { text ->
+            text.lineSequence().forEach { rawLine ->
+                val line = rawLine.trimEnd()
+                if (line.isBlank() || line.startsWith("#")) return@forEach
+                val columns = line.split('\t')
+                if (columns.size < 2) return@forEach
+                val word = columns[0].trim()
+                val code = columns[1].trim()
+                if (word.isEmpty() || code.isEmpty()) return@forEach
+                val count = columns.getOrNull(2)?.trim()?.removePrefix("c=")?.trim()
+                    ?.toIntOrNull() ?: 0
+                val key = word to code
+                val existing = best[key]
+                if (existing == null || count > existing) best[key] = count
+            }
+        }
+        if (best.isEmpty()) return ""
+        return best.entries
+            .sortedWith(compareBy({ it.key.first }, { it.key.second }))
+            .joinToString(separator = "\n", postfix = "\n") { (key, count) ->
+                "${key.first}\t${key.second}\t$count"
+            }
+    }
+
+    /**
+     * 把导入文本按编码形态分发到各 userdb（纯逻辑）：
+     * - 纯数字编码是九键学习记录，只进 board_t9（写进拼音 userdb
+     *   会在打数字时冒出莫名候选）
+     * - 其余（拼音 / 罗马字）进 luna + common + modern + ext + jp，
+     *   保证在任何方案里选过的词、衰减墓碑都覆盖到
+     */
+    internal fun splitImportByDict(text: String): Map<String, String> {
+        val digitLines = ArrayList<String>()
+        val letterLines = ArrayList<String>()
+        text.lineSequence().forEach { rawLine ->
+            val line = rawLine.trimEnd()
+            if (line.isBlank() || line.startsWith("#")) return@forEach
+            val columns = line.split('\t')
+            if (columns.size < 2) return@forEach
+            val word = columns[0].trim()
+            val code = columns[1].trim()
+            if (word.isEmpty() || code.isEmpty()) return@forEach
+            if (code.all { it.isDigit() }) digitLines += line else letterLines += line
+        }
+        val result = LinkedHashMap<String, String>()
+        if (letterLines.isNotEmpty()) {
+            val body = letterLines.joinToString(separator = "\n", postfix = "\n")
+            USER_DICT_NAMES.filter { it != T9_USER_DICT_NAME }
+                .forEach { result[it] = body }
+        }
+        if (digitLines.isNotEmpty()) {
+            result[T9_USER_DICT_NAME] =
+                digitLines.joinToString(separator = "\n", postfix = "\n")
+        }
+        return result
     }
 
     /**
@@ -328,18 +459,51 @@ object RimeRuntime {
      *
      * @return 条目数；失败返回 -1
      */
-    fun importUserDict(source: File, reload: Boolean = true): Int {
+    fun importUserDict(source: File, reload: Boolean = true): Int =
+        RimeDeployCoordinator.withDeployBlocking { importUserDictLocked(source, reload) }
+
+    private fun importUserDictLocked(source: File, reload: Boolean): Int {
         if (!initialized) return -1
         val count = lock.withLock {
             closeSessionLocked()
-            RimeNative.nativeImportUserDict(USER_DICT_NAME, source.absolutePath)
+            importToAllUserDicts(source)
         }
         if (reload) {
-            reloadEngine()
+            reloadEngineLocked()
         } else {
             lock.withLock { if (initialized) openSessionLocked() }
         }
         return count
+    }
+
+    /**
+     * 把一份学习记录文本导入**全部** userdb（调用方已关会话）。
+     * @return 导入的「词 + 编码」条数；全部失败返回 -1
+     */
+    private fun importToAllUserDicts(source: File): Int {
+        val text = runCatching { source.readText() }.getOrElse { return -1 }
+        val byDict = splitImportByDict(text)
+        if (byDict.isEmpty()) return 0
+        val dir = source.parentFile ?: userDataDir() ?: return -1
+        var anyOk = false
+        byDict.forEach { (name, body) ->
+            val tmp = File(dir, ".board_import_$name.tmp")
+            try {
+                tmp.writeText(body)
+                val imported = RimeNative.nativeImportUserDict(name, tmp.absolutePath)
+                if (imported >= 0) anyOk = true
+                else Log.w(TAG, "导入用户词典 $name 返回 $imported")
+            } catch (throwable: Throwable) {
+                Log.w(TAG, "导入用户词典 $name 失败：${throwable.message}")
+            } finally {
+                tmp.delete()
+            }
+        }
+        if (!anyOk) return -1
+        return text.lineSequence().count { line ->
+            val columns = line.split('\t')
+            columns.size >= 2 && columns[0].isNotBlank() && columns[1].isNotBlank()
+        }
     }
 
     /**
@@ -348,7 +512,10 @@ object RimeRuntime {
      * 用于「导入学习词 / 清空学习记录」等直接改动磁盘 userdb 的场景 —— 只有重建 Engine
      * 才能让内存里的用户词典重新加载。失败返回 false（不抛异常）。
      */
-    fun reloadEngine(): Boolean {
+    fun reloadEngine(): Boolean =
+        RimeDeployCoordinator.withDeployBlocking { reloadEngineLocked() }
+
+    private fun reloadEngineLocked(): Boolean {
         val context = storedContext ?: return false
         val version = storedVersion
         lock.withLock {
@@ -363,22 +530,36 @@ object RimeRuntime {
         return ok
     }
 
-    /** 清空学习记录：删除 userdb 目录后**重建引擎**（本地操作，不涉及网络） */
-    fun clearUserLearning(): Boolean {
+    /**
+     * 清空学习记录：删除**全部** userdb 后**重建引擎**（本地操作，不涉及网络）。
+     *
+     * 只删 `<词典名>.userdb` 目录与同名快照文本，绝不按前缀删 ——
+     * `luna_pinyin.schema.yaml`（影子方案）等同前缀文件不能被误伤。
+     * [knownUserDir] 供设置页在 Rime 未初始化时传入目录，此时也能清掉
+     * 磁盘上的学习记录（内存里没有引擎，不需要重建）。
+     * @return 是否真的删掉了至少一个 userdb
+     */
+    fun clearUserLearning(knownUserDir: File? = null): Boolean =
+        RimeDeployCoordinator.withDeployBlocking { clearUserLearningLocked(knownUserDir) }
+
+    private fun clearUserLearningLocked(knownUserDir: File?): Boolean {
         val removed = lock.withLock {
             closeSessionLocked()
-            val dir = userDataDir()
+            val dir = userDataDir() ?: knownUserDir
             var r = false
-            dir?.listFiles()?.forEach { file ->
-                if (file.name.startsWith(USER_DICT_NAME)) {
-                    if (file.deleteRecursively()) r = true
+            if (dir != null) {
+                USER_DICT_NAMES.forEach { name ->
+                    listOf(File(dir, "$name.userdb"), File(dir, "$name.userdb.txt"))
+                        .forEach { file ->
+                            if (file.exists() && file.deleteRecursively()) r = true
+                        }
                 }
             }
             Log.i(TAG, "清空学习记录：removed=$r dir=${dir?.absolutePath}")
             r
         }
         // 删除磁盘 userdb 后必须重建引擎，内存里的用户词典才会真正清空并重新加载
-        reloadEngine()
+        if (initialized) reloadEngineLocked()
         return removed
     }
 

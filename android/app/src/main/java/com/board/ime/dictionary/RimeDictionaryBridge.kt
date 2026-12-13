@@ -1,6 +1,7 @@
 package com.board.ime.dictionary
 
 import android.util.Log
+import com.board.ime.database.entity.DictionaryCodes
 import com.board.ime.engine.rime.RimeRuntime
 import com.board.ime.engine.rime.RimeSchemaOptions
 import com.board.ime.engine.rime.ShuangpinScheme
@@ -94,9 +95,6 @@ object RimeDictionaryBridge {
     fun rimeDictFile(userDir: File, source: DictionarySource): File =
         File(userDir, rimeDictName(source))
 
-    fun isStaged(userDir: File, source: DictionarySource): Boolean =
-        rimeDictFile(userDir, source).isFile
-
     /** Rime 的部署产物路径（用于确认 table.bin 真的生成了） */
     fun tableFile(userDir: File, source: DictionarySource): File =
         File(File(userDir, "build"), logicalDictionaryName(source) + ".table.bin")
@@ -120,31 +118,46 @@ object RimeDictionaryBridge {
         val logical = logicalDictionaryName(source)
 
         return try {
-            if (DictionaryStore.isCompressedStore(stored)) {
-                GZIPInputStream(stored.inputStream().buffered(), BUFFER).bufferedReader().use { reader ->
-                    BufferedWriter(target.writer(), BUFFER).use { writer ->
-                        writer.write(header(logical, source))
-                        var inBody = false
-                        var entries = 0
-                        reader.forEachLine { line ->
-                            if (!inBody) {
-                                if (line.trim() == "...") inBody = true
-                                return@forEachLine
+            // gz 与未迁移的旧文件走同一条过滤管线：旧文件直接拷贝会把
+            // 屏蔽词 / 停用词 / 无编码死词原样喂给 Rime 变成候选，
+            // 头部 name 也对不上逻辑词典名。
+            val input = if (DictionaryStore.isCompressedStore(stored)) {
+                GZIPInputStream(stored.inputStream().buffered(), BUFFER)
+            } else {
+                stored.inputStream().buffered()
+            }
+            var entries = 0
+            input.bufferedReader().use { reader ->
+                BufferedWriter(target.writer(), BUFFER).use { writer ->
+                    writer.write(header(logical, source))
+                    var inBody = false
+                    var sawHeaderEnd = false
+                    reader.forEachLine { line ->
+                        if (!inBody) {
+                            when {
+                                line.trim() == "..." -> {
+                                    inBody = true
+                                    sawHeaderEnd = true
+                                }
+                                // 无 YAML 头的旧文件：首个制表符行即词条
+                                line.contains('\t') -> inBody = true
+                                else -> return@forEachLine
                             }
-                            if (line.isNotBlank()) {
-                                writer.write(normalizeEntry(line))
-                                writer.write("\n")
-                                entries++
-                            }
+                            if (sawHeaderEnd) return@forEachLine
                         }
-                        Log.i(TAG, "已解压待部署：${target.name}（$entries 条，${target.length()} B）")
+                        if (line.isNotBlank()) {
+                            val normalized = normalizeEntry(line) ?: return@forEachLine
+                            writer.write(normalized)
+                            writer.write("\n")
+                            entries++
+                        }
                     }
                 }
-            } else {
-                // 兼容未迁移的旧文件：直接拷贝
-                stored.copyTo(target, overwrite = true)
             }
-            if (target.length() <= 0L) {
+            Log.i(TAG, "已解压待部署：${target.name}（$entries 条，${target.length()} B）")
+            if (entries == 0 || target.length() <= 0L) {
+                // 一条有效词都没有：部署了也是空词典，不能标记 ready 假装接入
+                Log.w(TAG, "数据源无有效词条，跳过部署：${source.name}")
                 target.delete()
                 return null
             }
@@ -224,21 +237,56 @@ object RimeDictionaryBridge {
      * 整份词典作废 —— 表现为 deploy 报成功但 build/ 里**没有任何产物**。
      * 所以这里按内容判断列序并归一化（已存的 gz 因此不用重新导入即可生效）。
      */
-    private fun normalizeEntry(line: String): String {
+    internal fun normalizeEntry(line: String): String? {
         val fields = line.split('\t')
-        if (fields.size < 3) return line
+        if (fields.size < 2) return null
         val first = fields[0].trim()
         val second = fields[1].trim()
         val firstIsCjk = first.any { it.code in 0x4E00..0x9FFF }
         val secondIsCjk = second.any { it.code in 0x4E00..0x9FFF }
         // 编码在前（第一个字段不是汉字、第二个是汉字）→ 交换
-        val text = if (!firstIsCjk && secondIsCjk) second else first
-        val rawCode = if (!firstIsCjk && secondIsCjk) first else second
-        // 词频取最后一个能解析成整数的字段（避开 zh-CN 之类的列）
-        val weight = fields.lastOrNull { it.trim().toIntOrNull() != null }?.trim()?.toIntOrNull() ?: 0
-        // code 必须是空格分隔的音节，否则（真机实测）prism 会把整串当成一个音节
-        val code = PinyinSyllables.segment(rawCode)
-        return "$text\t$code\t${if (weight > 0) weight else weightForEntry(code)}"
+        val swapped = !firstIsCjk && secondIsCjk
+        val text = DictionaryCodes.sanitizeWordForLine(if (swapped) second else first)
+        val rawCode = if (swapped) first else second
+        if (text.isEmpty()) return null
+
+        // Board 导出的带类型列文件（词条\t编码\t词频\t类型\t启用）：
+        // 屏蔽词 / 学习词 / 停用词绝不能进 Rime 词典变成候选
+        val typeField = fields.getOrNull(3)?.trim()
+        if (!swapped && typeField != null) {
+            val type = WordType.entries.firstOrNull {
+                it.name.equals(typeField, ignoreCase = true) || it.label == typeField
+            }
+            if (type == WordType.BLOCKED || type == WordType.LEARNED ||
+                type == WordType.SYSTEM
+            ) {
+                return null
+            }
+            if (type != null && !DictionaryCodec.parseEnabled(fields.getOrNull(4))) {
+                return null
+            }
+        }
+
+        // 编码归一化：ü→v、撇号→空格、去 tab/换行污染；无编码是死词，不计数不部署
+        val code = PinyinSyllables.segment(DictionaryCodes.normalize(rawCode))
+        if (code.isBlank()) return null
+
+        // 权重：标准排布在第 3 列（可为浮点 / 百分比，保住相对排序）；
+        // 外部排布（编码\t词条\tzh-CN\t\t词频）取最后一个能解析的字段。
+        val rawWeight = if (swapped) {
+            fields.drop(2).lastOrNull { DictionaryCodec.parseWeight(it) != 0.0 }
+                ?.let { DictionaryCodec.parseWeight(it) } ?: 0.0
+        } else {
+            DictionaryCodec.parseWeight(fields.getOrNull(2))
+        }
+        val weight = if (rawWeight > 0) {
+            // 封顶到与 board_ext 同量级：导入词只补覆盖面，
+            // 自带的大词频不能压过基础常用词（见 EXTRA_QUALITY 说明）
+            minOf(rawWeight, MAX_EXTRA_WEIGHT)
+        } else {
+            weightForEntry(code).toDouble()
+        }
+        return "$text\t$code\t${DictionaryCodec.formatWeight(weight)}"
     }
 
     /**
@@ -250,6 +298,7 @@ object RimeDictionaryBridge {
      */
     private fun weightForEntry(code: String): Int =
         ExtraDictWeighting.weightForSyllables(code.count { it == ' ' } + 1)
+
     /** 清理临时解压出来的工作文件（**gz 保留**）：词典本体 + 占位方案 */
     fun removeStaged(userDir: File, source: DictionarySource) {
         runCatching { rimeDictFile(userDir, source).takeIf { it.exists() }?.delete() }
@@ -268,7 +317,7 @@ object RimeDictionaryBridge {
     }
 
     fun canAutoDeploy(source: DictionarySource): Boolean =
-        source.entryCount in 1..AUTO_DEPLOY_MAX_ENTRIES
+        source.enabled && source.entryCount in 1..AUTO_DEPLOY_MAX_ENTRIES
 
     fun isRimeReady(): Boolean = RimeRuntime.userDataDir() != null
 
@@ -289,7 +338,11 @@ object RimeDictionaryBridge {
         userDir: File,
         sources: List<DictionarySource>,
         options: RimeSchemaOptions = RimeSchemaOptions(),
+        extraQuality: Double = EXTRA_QUALITY,
     ): Boolean {
+        // 数据源 enabled 必须被消费：停用的词库不挂 translator，
+        // 重新写 patch 后它的候选就消失（而不是只改个标志位没人看）
+        val sources = sources.filter { it.enabled }
         val file = File(userDir, "$DEFAULT_SCHEMA.custom.yaml")
         if (file.isFile) {
             val existing = runCatching { file.readText() }.getOrDefault("")
@@ -318,7 +371,7 @@ object RimeDictionaryBridge {
             // ------------------------------------------------------------------
             append("  \"speller/alphabet\": \"zyxwvutsrqponmlkjihgfedcba@0123456789._-\"\n")
             append("  \"recognizer/patterns/custom_code\": \"^[0-9@][0-9A-Za-z@._-]*$\"\n")
-            appendBoardTranslators(sources)
+            appendBoardTranslators(sources, extraQuality = extraQuality)
         }
         return try {
             file.writeText(body)
@@ -339,8 +392,10 @@ object RimeDictionaryBridge {
         scheme: ShuangpinScheme,
         sources: List<DictionarySource>,
         options: RimeSchemaOptions,
+        extraQuality: Double = EXTRA_QUALITY,
     ): Boolean {
         if (!scheme.isDoublePinyin) return true
+        val sources = sources.filter { it.enabled }
         val file = File(userDir, "${scheme.schemaId}.custom.yaml")
         if (file.isFile) {
             val existing = runCatching { file.readText() }.getOrDefault("")
@@ -378,7 +433,7 @@ object RimeDictionaryBridge {
             sources.forEach { source ->
                 append("    - script_translator@").append(translatorName(source)).append('\n')
             }
-            appendBoardTranslators(sources, includeTranslatorList = false)
+            appendBoardTranslators(sources, includeTranslatorList = false, extraQuality = extraQuality)
         }
         return try {
             file.writeText(body)
@@ -404,7 +459,7 @@ object RimeDictionaryBridge {
         // librime 1.16.1 源码（script_translator.cc GetOriginalSpelling）：
         // 只有候选编码长度 <= spelling_hints 时才生成 comment，默认值 0
         // 意味着永远不生成——这是重排此前一直拿不到数据的原因，必须显式给足。
-        append("  \"translator/spelling_hints\": 30\n")
+        append("  \"translator/spelling_hints\": 100\n")
         // 精确候选默认不带 comment（拼写与预编辑相同就不生成），展开面板
         // 按音节拆解选词需要每个候选的真实编码，强制全部生成。
         append("  \"translator/always_show_comments\": true\n")
@@ -423,6 +478,7 @@ object RimeDictionaryBridge {
     private fun StringBuilder.appendBoardTranslators(
         sources: List<DictionarySource>,
         includeTranslatorList: Boolean = true,
+        extraQuality: Double = EXTRA_QUALITY,
     ) {
         // 现代常用词补充词源：board_common（essay.txt 高频 2–4 字词）+ board_modern（现代大词库）
         if (includeTranslatorList) {
@@ -437,7 +493,8 @@ object RimeDictionaryBridge {
         append("  board_common:\n")
         append("    dictionary: board_common\n")
         append("    enable_correction: true\n")
-        append("    enable_completion: false\n")
+        // 未打完补全覆盖常用词库（4 万条，性能可控）
+        append("    enable_completion: true\n")
         append("    enable_sentence: false\n")
         // 用户词典学习：选过的词会被记录并加权，越用越靠前（与主词库一致）。
         // 此前关闭导致现代词库的词永远学不会、排序不随使用改善。
@@ -447,7 +504,7 @@ object RimeDictionaryBridge {
         // comment 必须是候选真实编码，候选层靠它把精确候选排在纠错派生候选
         // 之前（见 CandidateRanking）；界面不显示 comment。
         // spelling_hints 是生成 comment 的门槛（默认 0 = 永不生成），必须给足。
-        append("    spelling_hints: 30\n")
+        append("    spelling_hints: 100\n")
         append("    always_show_comments: true\n")
         append("    comment_format:\n")
         append("      - xform/^(.+)$/$1/\n")
@@ -455,12 +512,19 @@ object RimeDictionaryBridge {
         append("  board_modern:\n")
         append("    dictionary: board_modern\n")
         append("    enable_correction: true\n")
+        // modern 不开 completion（性能评估后只关它、保留 common）：
+        // board_modern 55.5 万条，是 board_common（4.0 万条）的约 14 倍；
+        // 每键已有主词库/common/modern/ext 四个 translator 且都开纠错，
+        // 再让最大词库做前缀补全展开，短前缀（x / xi）时匹配集最大、
+        // 恰是每键必经路径。关掉只损失「未打完前缀补出 modern 独有长词」，
+        // 精确/简拼/纠错不受影响；想去等高频长词在 common 里有，
+        // 主词库与 common 的 completion 仍覆盖日常补全。
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
         append("    enable_user_dict: true\n")
         append("    enable_encoder: false\n")
         append("    initial_quality: 0\n")
-        append("    spelling_hints: 30\n")
+        append("    spelling_hints: 100\n")
         append("    always_show_comments: true\n")
         append("    comment_format:\n")
         append("      - xform/^(.+)$/$1/\n")
@@ -471,13 +535,14 @@ object RimeDictionaryBridge {
         // 避免生僻词以纠错派生形式污染候选。
         append("  board_ext:\n")
         append("    dictionary: board_ext\n")
-        append("    enable_correction: false\n")
+        // 纠错开启：生僻词打错也能出；派生候选有封顶+精确优先兜底，不污染首选
+        append("    enable_correction: true\n")
         append("    enable_completion: false\n")
         append("    enable_sentence: false\n")
         append("    enable_user_dict: true\n")
         append("    enable_encoder: false\n")
         append("    initial_quality: 0\n")
-        append("    spelling_hints: 30\n")
+        append("    spelling_hints: 100\n")
         append("    always_show_comments: true\n")
         append("    comment_format:\n")
         append("      - xform/^(.+)$/$1/\n")
@@ -493,13 +558,18 @@ object RimeDictionaryBridge {
             sources.forEach { source ->
                 append("  ").append(translatorName(source)).append(":\n")
                 append("    dictionary: ").append(logicalDictionaryName(source)).append('\n')
-                append("    enable_completion: false\n")
+                append("    enable_correction: true\n")
+                append("    enable_completion: true\n")
                 append("    enable_sentence: false\n")
                 append("    enable_user_dict: false\n")
                 append("    enable_encoder: false\n")
-                append("    initial_quality: ").append(EXTRA_QUALITY).append('\n')
+                // initial_quality 默认 0 而非 -1000：-1000 会让导入词在 page_size=100
+                // 选举阶段被基础候选挤掉、根本进不了候选页；排序靠权重封顶+精确优先。
+                // 调用方可经 extraQuality 参数调整（见 EXTRA_QUALITY 说明）。
+                append("    initial_quality: ")
+                    .append(DictionaryCodec.formatWeight(extraQuality)).append('\n')
                 // comment 保留真实编码，供候选层精确优先重排（同 board_modern）
-                append("    spelling_hints: 30\n")
+                append("    spelling_hints: 100\n")
         append("    always_show_comments: true\n")
                 append("    comment_format:\n")
                 append("      - xform/^(.+)$/$1/\n")
@@ -512,16 +582,20 @@ object RimeDictionaryBridge {
         "board_extra_" + source.hash.take(12).ifBlank { source.id.toString() }
 
     /**
-     * 额外词源的候选质量（`initial_quality`）。
+     * 额外词源的候选质量（`initial_quality`），可由调用方经
+     * [applySchemaPatch] 的 `extraQuality` 参数调整。
      *
-     * 产品优先级：**用户学习词 > 基础常用候选 > 常用扩展词 > 低频扩展词**。
-     *
-     * 取一个**明显为负**的值（见 [ExtraDictWeighting.INITIAL_QUALITY]）：这样任何基础
-     * 词库候选都会排在扩展词之前，扩展词只负责**扩大覆盖面**。
-     * 早先用 0 时，扩展词自带的伪词频（100~1500）会压过基础常用词（essay 中位约 265），
-     * 表现就是“打某个拼音时生僻词/专名排在前面”。
+     * 曾经取 -1000 想让基础词永远排在导入词前面，但 librime 一页只选举
+     * 100 个候选：质量 -1000 的导入词在基础词库候选超过一页时**根本进不了
+     * 候选页**，用户专门导入的词打不出来（board_ext 当初正是因此改回 0）。
+     * 现在与 board_ext 同策略：`initial_quality` 为 0，靠**权重封顶**
+     * （[MAX_EXTRA_WEIGHT]）保证导入词只补覆盖面、不压基础常用词；
+     * 进页之后候选层还会把精确候选排到纠错派生候选之前。
      */
-    private const val EXTRA_QUALITY = ExtraDictWeighting.INITIAL_QUALITY
+    const val EXTRA_QUALITY: Double = 0.0
+
+    /** 导入词权重上限（与 board_ext 的平坦权重同量级） */
+    const val MAX_EXTRA_WEIGHT: Double = 100.0
 
     private const val BUFFER = 64 * 1024
 

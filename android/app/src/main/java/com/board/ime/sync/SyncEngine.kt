@@ -5,6 +5,7 @@ import com.board.ime.clipboard.ClipboardContentStorage
 import com.board.ime.clipboard.ClipboardContentType
 import com.board.ime.clipboard.ClipboardHasher
 import com.board.ime.clipboard.ClipboardRepository
+import com.board.ime.clipboard.ClipboardTombstone
 import com.board.ime.clipboard.SyncClipboardMapper
 import com.board.ime.clipboard.SyncClipboardPaths
 import com.board.ime.clipboard.SyncClipboardPayload
@@ -915,12 +916,14 @@ class SyncEngine(
                     continue
                 }
                 // **只入 History，不写系统剪贴板** —— 回环抑制的关键
+                // eventAt=事件产生时间：删除之前产生的旧事件不许复活本地已删条目
                 clipboardRepository.applyRemote(
                     content = text,
                     contentType = ClipboardContentType.TEXT,
                     remoteHash = computed,
                     originDeviceId = deviceId,
                     originType = deviceId,
+                    eventAt = event.createdAt,
                 )
                 processed.add(event.seq)
             }
@@ -1049,13 +1052,16 @@ class SyncEngine(
         }
 
         val local = clipboardDao.findSummaryByHash(computed)
-        if (local != null) {
+        if (local != null && !local.isDeleted) {
             SyncLog.event(SyncEvent.SKIP_SAME_HASH, "hash=${SyncLog.shortHash(computed)} 本地已存在")
             // 服务器当前内容就是本地这条（可能是本机复制过、也被上传过）：
             // 不建重复记录、保留原 origin，只把它标成「云端当前内容」。
             clipboardRepository.markRemoteCurrent(computed)
             return PullOutcome.Applied(0, 0, 1)
         }
+        // local 已软删除：**不能**在这里短路（旧逻辑会给墓碑打 remoteCurrent 且绕过判定），
+        // 落到下面 applyRemote 按 payload.timestamp vs deletedAt 判墓碑：
+        // 事件晚于删除才复活并写系统剪贴板，否则 applied=null、什么都不做。
 
         // 远端是「服务器当前剪贴板」= 最新状态，**无条件写入本地**。
         //
@@ -1080,6 +1086,8 @@ class SyncEngine(
             remoteHash = computed,
             originDeviceId = payload.device,
             originType = payload.device,
+            // 事件时间：旧客户端无 timestamp=0 → 未知，命中墓碑时不复活
+            eventAt = payload.timestamp.takeIf { it > 0L },
         )
         if (applied != null) {
             SyncLog.event(
@@ -1109,6 +1117,26 @@ class SyncEngine(
             SyncLog.warn(SyncEvent.IGNORED_TYPE, "远端图片标记 hasData 但缺少 dataName，已安全忽略")
             return PullOutcome.Applied(0, 0, 0)
         }
+        // 墓碑预检（下载前）：服务器当前图片正是本地已删的那张、且事件不晚于删除
+        // → 不复活、不写系统剪贴板，也不用每次 pull 都把图片重新下载一遍。
+        // markRemoteCurrent 只清旧标记、不给墓碑打标记（见 ClipboardRepository）。
+        if (payload.hash.isNotEmpty()) {
+            val tombstone = clipboardDao.findSummaryByHash(payload.hash)
+            if (tombstone != null && ClipboardTombstone.blocksRemote(
+                    tombstone.isDeleted,
+                    tombstone.deletedAt,
+                    tombstone.updatedAt,
+                    payload.timestamp.takeIf { it > 0L },
+                )
+            ) {
+                SyncLog.event(
+                    SyncEvent.SKIP_SAME_HASH,
+                    "远端图片 hash=${SyncLog.shortHash(payload.hash)} 命中本地墓碑，不下载不复活",
+                )
+                clipboardRepository.markRemoteCurrent(payload.hash)
+                return PullOutcome.Applied(0, 0, 1)
+            }
+        }
         val file = client.getBytes(SyncClipboardPaths.file(name))
         if (!file.isOk) return PullOutcome.Failed(fail(file, SyncTrigger.MANUAL))
 
@@ -1131,17 +1159,19 @@ class SyncEngine(
         }
 
         val local = clipboardDao.findSummaryByHash(computed)
-        if (local != null) {
+        if (local != null && !local.isDeleted) {
             SyncLog.event(SyncEvent.SKIP_SAME_HASH, "图片 hash=${SyncLog.shortHash(computed)} 本地已存在")
             clipboardRepository.markRemoteCurrent(computed)
             return PullOutcome.Applied(0, 0, 1)
         }
-
+        // local 已软删除且事件晚于删除（墓碑预检已放行）：落到 applyRemoteImage 复活；
+        // summary=null 表示仍被墓碑挡住，下面不会标 remoteCurrent、不会写系统剪贴板。
         val applied = clipboardRepository.applyRemoteImage(
             remoteBytes = bytes,
             remoteHash = computed,
             originDeviceId = payload.device,
             originType = payload.device,
+            eventAt = payload.timestamp.takeIf { it > 0L },
         ) ?: return PullOutcome.Applied(0, 0, 0)
 
         val summary = applied.summary
@@ -1266,23 +1296,18 @@ class SyncEngine(
     }
 
     private fun wordGroups(): List<WordGroup> {
-        val groups = ArrayList<WordGroup>()
-        val dictionaryTypes = LinkedHashSet<WordType>()
-        if (contentGate.isEnabled(SyncContent.USER_DICTIONARY)) {
-            dictionaryTypes += listOf(WordType.CUSTOM, WordType.PINNED, WordType.BLOCKED)
+        val types = dictionarySyncTypes(
+            userDictionary = contentGate.isEnabled(SyncContent.USER_DICTIONARY),
+            customWord = contentGate.isEnabled(SyncContent.CUSTOM_WORD),
+        )
+        // 常用语**不再**走词库分组：它有自己的表 PhraseEntry 与同步通道
+        // （requestPhraseSync / syncPhrasesOnly），否则同一文件会有两个写入者。
+        // 词库里既有的 PHRASE 行保留在库中不动，只是不再参与本条同步。
+        return if (types.isEmpty()) {
+            emptyList()
+        } else {
+            listOf(WordGroup(FILE_DICTIONARY, "用户词库", types))
         }
-        if (contentGate.isEnabled(SyncContent.CUSTOM_WORD)) {
-            dictionaryTypes += WordType.CUSTOM
-        }
-        if (dictionaryTypes.isNotEmpty()) {
-            groups += WordGroup(FILE_DICTIONARY, "用户词库", dictionaryTypes.toList())
-        }
-        if (contentGate.isEnabled(SyncContent.PHRASE)) {
-            // 常用语**不再**走词库分组：它有自己的表 PhraseEntry 与同步通道
-            // （requestPhraseSync / syncPhrasesOnly），否则同一文件会有两个写入者。
-            // 词库里既有的 PHRASE 行保留在库中不动，只是不再参与本条同步。
-        }
-        return groups
     }
 
     private suspend fun syncWordGroup(
@@ -1304,17 +1329,27 @@ class SyncEngine(
         }
 
         if (local.isEmpty() && remote.isEmpty()) return WordOutcome.Applied(0, 0, 0)
-        val merged = SyncWordMerge.merge(local, remote)
+        // 开关独立性：本机没勾选的类型，远端记录既不下载应用、
+        // 也不从云端文件里删掉（原样保留给其它设备）；
+        // 例如关了「自定义词」只关自定义词，固定/屏蔽词照常同步，反之亦然。
+        val allowedNames = group.types.map { it.name }.toHashSet()
+        val remoteAllowed = remote.filter { it.type in allowedNames }
+        val remotePreserved = remote.filter {
+            it.type !in allowedNames && it.type in PRESERVED_DICTIONARY_TYPES
+        }
+        val merged = SyncWordMerge.merge(local, remoteAllowed)
+        val upload = (merged + remotePreserved)
+            .sortedWith(compareBy({ it.type }, { it.word }, { it.code ?: "" }))
 
         // 合并结果写回服务器（这样别的设备也能拿到合并后的并集）
-        if (merged != remote) {
+        if (upload != remote) {
             val put = client.putText(
                 group.file,
                 SyncWordCodec.toJson(
                     SyncWordFile(
                         device = localDeviceLabel(),
                         exportedAt = System.currentTimeMillis(),
-                        words = merged,
+                        words = upload,
                     ),
                 ),
                 CONTENT_TYPE_JSON,
@@ -1362,15 +1397,29 @@ class SyncEngine(
             }
 
         val exportFile = File(dir, LEARNED_EXPORT_FILE)
+        // 全部 userdb 合并导出（luna/common/modern/ext/t9/jp，见 RimeRuntime）
         val count = RimeRuntime.exportUserDict(exportFile)
-        val localRecords = if (count > 0 && exportFile.exists()) {
+        val exported = if (count > 0 && exportFile.exists()) {
             runCatching { LearnedWordBridge.parseUserDictText(exportFile.readText()) }
                 .getOrDefault(emptyList())
-                .filter { !it.deleted }
         } else {
             emptyList()
         }
         exportFile.delete()
+        // 活记录带上最后使用时间、墓碑带上衰减时间，合并才能按时间判定：
+        // 衰减掉的词不被对端旧活记录复活，对端衰减后真用过则活记录胜出。
+        // （旧实现把本地墓碑过滤掉且学习词活着就保留，衰减必然被同步复活。）
+        val decayTombstones = dictionaryRepository?.learnedDecayTombstones().orEmpty()
+        val tombstoneAtByWord = decayTombstones.associate { it.word to it.updatedAt }
+        val localRecords = exported.map { record ->
+            if (record.deleted) {
+                record.copy(updatedAt = tombstoneAtByWord[record.word] ?: record.updatedAt)
+            } else {
+                record.copy(
+                    updatedAt = dictionaryRepository?.learnedLastUsedAt(record.word) ?: 0L,
+                )
+            }
+        } + decayTombstones
 
         val response = client.getText(FILE_LEARNED)
         val remoteFile = when {
@@ -1783,6 +1832,13 @@ class SyncEngine(
         const val PHRASE_DEBOUNCE_MS = 1500L
         const val LEARNED_EXPORT_FILE = "board_learned_export.txt"
 
+        /** 词库同步文件里合法的类型（本机未勾选时原样保留在云端，不应用也不删除） */
+        val PRESERVED_DICTIONARY_TYPES = setOf(
+            WordType.CUSTOM.name,
+            WordType.PINNED.name,
+            WordType.BLOCKED.name,
+        )
+
         /** 最近这么久内有输入，就先不导出学习词（避免打断组词） */
         const val INPUT_QUIET_WINDOW_MS = 5_000L
     }
@@ -1798,4 +1854,24 @@ data class DictionarySyncBinding(
 object OkHttpWebDavClientFactory {
     fun create(config: WebDavConfig): WebDavClient =
         com.board.ime.sync.webdav.OkHttpWebDavClient(config)
+}
+
+/**
+ * 词库同步类型与开关的对应（纯逻辑）：
+ * - 「自定义词」开关只控制 [WordType.CUSTOM]
+ * - 「用户词库」开关控制固定词 + 屏蔽词
+ * 两者独立：关掉任何一个都不会连带关掉或绕过另一个
+ * （旧实现 USER_DICTIONARY 包含 CUSTOM，关了自定义词仍会同步）。
+ */
+internal fun dictionarySyncTypes(
+    userDictionary: Boolean,
+    customWord: Boolean,
+): List<WordType> {
+    val types = LinkedHashSet<WordType>()
+    if (customWord) types += WordType.CUSTOM
+    if (userDictionary) {
+        types += WordType.PINNED
+        types += WordType.BLOCKED
+    }
+    return types.toList()
 }

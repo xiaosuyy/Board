@@ -56,14 +56,28 @@ class TranslationSession(
             message: String,
         )
 
-        /** 当前输入框里**已经上屏**的文本（不含未提交的拼音）；取不到返回 null */
-        fun currentInputText(): String?
+        /**
+         * 捕获当前输入框锚点：已上屏原文（选区或整框，不含未提交拼音）
+         * 及其上下文；取不到返回 null。读取不完整时锚点标记 incomplete。
+         */
+        fun currentInputAnchor(): TranslationAnchor?
 
-        /** 用译文替换当前输入框文本（实现方负责先丢弃未提交的组词） */
-        fun replaceCurrentInput(text: String)
+        /**
+         * 用译文替换锚点原文。实现方必须先校验现状与 [anchor] 一致
+         * （不一致什么都不删，返回 AnchorChanged），再丢弃组词、
+         * 分块提交；[partialPrefix] 是上次失败已上屏的译文前缀。
+         */
+        fun replaceCurrentInput(
+            anchor: TranslationAnchor,
+            text: String,
+            partialPrefix: String?,
+        ): TranslationReplaceOutcome
 
-        /** 只在用户点 [复制] 时调用 */
-        fun copyToClipboard(text: String)
+        /** 只在用户点 [复制] 时调用；返回是否真的写进了剪贴板 */
+        fun copyToClipboard(text: String): Boolean
+
+        /** 替换 / 复制失败等需要用户知道、但面板状态不变时的提示 */
+        fun notify(message: String) {}
     }
 
     var state: TranslationUiState = TranslationUiState.IDLE
@@ -75,18 +89,40 @@ class TranslationSession(
     var targetLanguage: TranslationLanguage = loadTargetLanguage()
         private set
 
-    // ---- 以下两个字段就是"翻译数据"的全部：只在内存、退出即清 ----
+    // ---- 以下字段就是"翻译数据"的全部：只在内存、退出即清 ----
     private var sourceText: String = ""
     private var resultText: String = ""
 
+    /** 打开面板时捕获的原文锚点：替换前据此校验，不盲删 */
+    private var anchor: TranslationAnchor? = null
+
+    /** 上次替换失败已上屏的译文前缀（null = 还没删过原文），重试时作新锚点 */
+    private var partialPrefix: String? = null
+
     private var job: Job? = null
+
+    /**
+     * 请求代次：关闭 / 重开 / 切语言后，旧请求即使吞掉取消异常
+     * 迟到返回，也不会把旧译文写进新会话。
+     */
+    private var generation = 0L
 
     /** 打开面板：读一次当前输入框文本（只放内存）；停顿一下自动翻译一次 */
     fun open() {
         cancelJob()
-        sourceText = host.currentInputText().orEmpty()
+        generation++
+        anchor = host.currentInputAnchor()
+        sourceText = anchor?.sourceText.orEmpty()
         resultText = ""
+        partialPrefix = null
         host.showTranslationPanel()
+        if (anchor?.incomplete == true && sourceText.isNotBlank()) {
+            // 原文读取不完整（超长截断等）：不拿截断文本去翻译，
+            // 更不允许之后整段替换残留头尾；请用户选中一段再翻。
+            state = TranslationUiState.ERROR
+            render(INCOMPLETE_MESSAGE)
+            return
+        }
         state = if (isProviderReady()) TranslationUiState.IDLE else TranslationUiState.NOT_CONFIGURED
         render()
         if (state == TranslationUiState.IDLE && sourceText.isNotBlank()) {
@@ -100,6 +136,11 @@ class TranslationSession(
     }
 
     private fun startTranslation(delayMs: Long) {
+        if (anchor?.incomplete == true && sourceText.isNotBlank()) {
+            state = TranslationUiState.ERROR
+            render(INCOMPLETE_MESSAGE)
+            return
+        }
         val text = sourceText.trim()
         if (text.isEmpty()) {
             state = TranslationUiState.ERROR
@@ -113,15 +154,20 @@ class TranslationSession(
             return
         }
         cancelJob()
+        val gen = ++generation
         state = TranslationUiState.LOADING
         resultText = ""
+        partialPrefix = null
         render()
         // 语言在发起时就固定：请求途中切换语言不会把结果标错
         val source = sourceLanguage
         val target = targetLanguage
         job = scope.launch {
             if (delayMs > 0L) delay(delayMs)
-            when (val outcome = active.translate(TranslationRequest(text, source, target))) {
+            val outcome = active.translate(TranslationRequest(text, source, target))
+            // 已关闭 / 重开 / 切语言：迟到结果丢弃，不串进新会话
+            if (gen != generation) return@launch
+            when (outcome) {
                 is TranslationOutcome.Success -> {
                     resultText = outcome.result.translatedText
                     state = TranslationUiState.RESULT
@@ -167,20 +213,43 @@ class TranslationSession(
     fun copyResult() {
         val text = resultText
         if (text.isEmpty()) return
-        host.copyToClipboard(text)
+        if (!host.copyToClipboard(text)) {
+            // 复制失败译文仍留在面板里，不假装已复制
+            host.notify("复制失败，译文仍在面板中")
+        }
     }
 
-    /** 用户点 [替换]：用译文替换输入框文本，然后立即结束会话并清空内存 */
+    /**
+     * 用户点 [替换]：校验锚点后用译文替换原文，成功才结束会话并清空内存。
+     *
+     * 锚点已变化（原文 / 选区被改）或提交失败时**不丢译文**：
+     * 面板留在 RESULT，译文可复制；提交失败还可再次点 [替换] 重试
+     * （以已上屏前缀为新锚点，不会重复上屏）。
+     */
     fun replaceInput() {
         val text = resultText
-        if (text.isEmpty()) return
-        host.replaceCurrentInput(text)
-        close()
+        val currentAnchor = anchor
+        if (text.isEmpty() || currentAnchor == null) return
+        when (val outcome = host.replaceCurrentInput(currentAnchor, text, partialPrefix)) {
+            TranslationReplaceOutcome.Success -> close()
+
+            TranslationReplaceOutcome.AnchorChanged -> {
+                host.notify("原文已变化，未替换；译文已保留，可复制")
+                render()
+            }
+
+            is TranslationReplaceOutcome.CommitFailed -> {
+                partialPrefix = text.take(outcome.committedChars.coerceIn(0, text.length))
+                host.notify("替换未完成，译文已保留，可再次点替换重试或复制")
+                render()
+            }
+        }
     }
 
     /** 用户返回 / 离开翻译面板：取消请求 + 清空翻译数据 */
     fun close() {
         cancelJob()
+        generation++
         clearTranslationData()
         state = TranslationUiState.IDLE
         host.hideTranslationPanel()
@@ -189,6 +258,7 @@ class TranslationSession(
     /** IME 销毁：取消协程 + 清空 */
     fun release() {
         cancelJob()
+        generation++
         clearTranslationData()
         state = TranslationUiState.IDLE
     }
@@ -201,6 +271,8 @@ class TranslationSession(
     private fun clearTranslationData() {
         sourceText = ""
         resultText = ""
+        anchor = null
+        partialPrefix = null
     }
 
     private fun cancelJob() {
@@ -233,5 +305,7 @@ class TranslationSession(
 
         /** 切语言合并窗口：快速连点几个语言只请求最后停留的那个 */
         const val LANGUAGE_SWITCH_DELAY_MS = 250L
+
+        const val INCOMPLETE_MESSAGE = "文本过长或读取不完整，请选中一段文字再翻译"
     }
 }

@@ -303,7 +303,9 @@ class InputControllerMediumFixesTest {
     @Test
     fun `smart candidate cache expires`() {
         val connection = FakeConnection()
-        val controller = controller(connection)
+        // 智能日期候选只在中文语境注入
+        val controller = InputController(BasicEngine(), InputMode.CHINESE)
+        controller.onStartInput(connection, EditorInfo())
         var now = 1_000L
         controller.clock = { now }
         var calls = 0

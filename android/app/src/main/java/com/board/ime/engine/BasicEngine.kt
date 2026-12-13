@@ -1,11 +1,27 @@
 package com.board.ime.engine
 
+import java.io.File
+
 /**
  * 英文 / 拉丁引擎：维护组词字母序列，给出前缀补全 + 拼写纠错候选，
  * 空格 / 回车 / 标点到达时提交上屏。中文 / 日语由 RimeEngine 负责，
  * 本引擎在 RimeEngine 内作为英文 / 数字 / 符号层的委托实现。
+ *
+ * 英文个人学习：选词 / 空格上屏的英文词记入 [EnglishLexicon.learn]
+ * （[suggestionsEnabled] 关闭时不学）；[englishPersonalFile] 非空时
+ * 个人计数落盘持久化，未传则纯内存。生产接线需由服务层 / RimeEngine
+ * 传入 filesDir 下的文件，本引擎拿不到 Context。
  */
-class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
+class BasicEngine(
+    initialMode: InputMode = InputMode.ENGLISH,
+    englishPersonalFile: File? = null,
+) : InputEngine {
+
+    init {
+        if (englishPersonalFile != null) {
+            EnglishLexicon.configurePersonalFile(englishPersonalFile)
+        }
+    }
 
     override val id: String = "basic"
     override val displayName: String = "Basic Engine"
@@ -17,6 +33,22 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
      * （大厂共识：这些场景不联想、不学习），只保留组词本身，空格 / 回车照常上屏原样输入。
      */
     var suggestionsEnabled: Boolean = true
+
+    /**
+     * 密码框显式门：为 true 时不给候选、不学个人词（与 [suggestionsEnabled]
+     * 任一关闭即生效）。控制器可单独接线此门，不必借道联想开关；
+     * RimeEngine.passwordEditor 会同步到这里。
+     */
+    var passwordEditor: Boolean = false
+
+    /**
+     * 光标后一个字符的提供者（中段编辑时用）。选词尾随空格前先问它：
+     * 后面已经是空格 / 闭合标点就不补，避免「word  next」「word .」双空格。
+     * 引擎自己看不到输入框文本，需控制器接线
+     * （如 `basicEngine.nextCharProvider = { connection.getTextAfterCursor(1, 0)?.firstOrNull() }`，
+     * 经 RimeEngine 使用时还需 RimeEngine 透传）；未接线时保持旧行为（照常补空格）。
+     */
+    var nextCharProvider: (() -> Char?)? = null
 
     private var currentMode: InputMode = initialMode
 
@@ -36,7 +68,7 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
     }
 
     override fun candidates(): List<Candidate> {
-        if (buffer.isEmpty() || !suggestionsEnabled) return emptyList()
+        if (buffer.isEmpty() || !suggestionsEnabled || passwordEditor) return emptyList()
         return when (currentMode) {
             // 中文 / 日语由 Rime 引擎负责；BasicEngine 下这两层不产出候选
             InputMode.CHINESE, InputMode.JAPANESE -> emptyList()
@@ -76,10 +108,10 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
 
         is EngineKey.Punctuation -> {
             // 英文词内撇号（don't / it's）继续组词，不截断（大厂通则）
-            if (key.text == "'" && currentMode == InputMode.ENGLISH &&
+            if ((key.text == "'" || key.text == "’") && currentMode == InputMode.ENGLISH &&
                 buffer.isNotEmpty() && buffer.last().isLetter()
             ) {
-                buffer.append(key.text)
+                buffer.append('\'')
                 EngineResult.Composing(buffer.toString())
             } else if (buffer.isEmpty()) {
                 EngineResult.Ignored
@@ -94,21 +126,44 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
         val candidate = candidates().getOrNull(index) ?: return EngineResult.Ignored
         if (!candidate.enabled) return EngineResult.Ignored
         reset()
+        learnEnglish(candidate.text)
         // 英文选词后补一个空格，符合 Gboard 的输入习惯；
         // 数字 / 纯符号候选不补，否则「123」会变成「123 」，和后面的标点或单位隔开。
-        val suffix = if (currentMode == InputMode.ENGLISH && candidate.text.any { it.isLetter() }) " " else ""
+        // 中段编辑：光标后已有空格 / 闭合标点时不重复补（见 nextCharProvider）。
+        val suffix = if (
+            currentMode == InputMode.ENGLISH &&
+            candidate.text.any { it.isLetter() } &&
+            !nextCharAlreadySeparates()
+        ) {
+            " "
+        } else {
+            ""
+        }
         return EngineResult.Commit(candidate.text + suffix)
     }
 
     private fun commitWith(suffix: String): EngineResult {
-        val text = buffer.toString() + suffix
+        val word = buffer.toString()
+        val text = word + suffix
         reset()
+        learnEnglish(word)
         return EngineResult.Commit(text)
+    }
+
+    /** 英文个人学习：只在英文层且联想开启时学（密码 / 无联想框不学） */
+    private fun learnEnglish(word: String) {
+        if (currentMode != InputMode.ENGLISH || !suggestionsEnabled || passwordEditor) return
+        EnglishLexicon.learn(word)
+    }
+
+    /** 光标后是否已有分隔符（空格 / 闭合标点），有则选词不再补尾随空格 */
+    private fun nextCharAlreadySeparates(): Boolean {
+        val next = runCatching { nextCharProvider?.invoke() }.getOrNull() ?: return false
+        return next.isWhitespace() || next in NO_SPACE_BEFORE
     }
 
     private fun englishCandidates(input: String): List<Candidate> {
         val lower = input.lowercase()
-        val leadingUpper = input.firstOrNull()?.isUpperCase() == true
 
         val result = ArrayList<Candidate>(MAX_CANDIDATES)
         // 第一个候选永远保留“原样输入”，保证直接回车 / 空格不会丢字
@@ -117,18 +172,42 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
         seen += lower
 
         fun add(word: String) {
-            if (!seen.add(word)) return
-            val display = if (leadingUpper) word.replaceFirstChar { it.uppercaseChar() } else word
-            result += Candidate(text = display)
+            if (!seen.add(word.lowercase())) return
+            result += Candidate(text = applyCase(word, input))
         }
 
-        // 拼写纠错紧跟原样输入（teh→the），再是前缀补全；不做空格自动替换，
-        // 选不选由用户决定，避免把专有名词擅自改掉。
-        if (currentMode == InputMode.ENGLISH && !lower.contains("'")) {
-            EnglishLexicon.correct(lower, MAX_CORRECTIONS).forEach(::add)
+        // 拼写纠错紧跟原样输入（teh→the、dont→don't），再是前缀补全
+        // （don→don't、don'→don't）；不做空格自动替换，选不选由用户决定，
+        // 避免把专有名词擅自改掉。含撇号也纠错 / 补全（旧实现含 ' 就跳过纠错）。
+        val words = LinkedHashSet<String>()
+        if (currentMode == InputMode.ENGLISH) {
+            words += EnglishLexicon.correct(lower, MAX_CORRECTIONS)
         }
-        EnglishLexicon.suggest(prefix = lower, limit = MAX_CANDIDATES).forEach(::add)
+        words += EnglishLexicon.suggest(prefix = lower, limit = MAX_CANDIDATES)
+        // 个人强词（学过 ≥2 次）置顶：反复选 hello 后，hel 的第一补全应是 hello，
+        // 不应仍被拼写纠错 help / held 压住。稳定排序保持其余相对顺序。
+        words
+            .sortedBy { if (EnglishLexicon.personalUseCount(it) >= 2) 0 else 1 }
+            .forEach(::add)
         return result.take(MAX_CANDIDATES)
+    }
+
+    /**
+     * 候选大小写跟随输入：
+     * - 全大写输入（HEL，至少 2 个字母）→ 全大写候选（HELLO / DON'T）；
+     *   旧实现只大写首字母，HEL 补出 Hello。
+     * - 首字母大写（Hel）→ 首字母大写（Hello）；
+     * - 其余（hel / hEL）→ 小写原形。
+     */
+    private fun applyCase(word: String, input: String): String {
+        val letters = input.filter { it.isLetter() }
+        return when {
+            letters.length >= 2 && letters.all { it.isUpperCase() } -> word.uppercase()
+            input.firstOrNull()?.isUpperCase() == true ->
+                word.replaceFirstChar { it.uppercaseChar() }
+
+            else -> word
+        }
     }
 
     private companion object {
@@ -143,5 +222,11 @@ class BasicEngine(initialMode: InputMode = InputMode.ENGLISH) : InputEngine {
 
         /** 拼写纠错候选上限（排在原样输入之后、前缀补全之前） */
         const val MAX_CORRECTIONS = 5
+
+        /** 这些字符前不补尾随空格（中段编辑时光标后已有标点） */
+        val NO_SPACE_BEFORE = setOf(
+            '.', ',', '!', '?', ';', ':', '%', ')', ']', '}', '>',
+            '。', '，', '！', '？', '；', '：', '）', '】', '」', '』',
+        )
     }
 }

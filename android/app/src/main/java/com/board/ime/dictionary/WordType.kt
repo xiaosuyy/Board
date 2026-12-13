@@ -31,6 +31,18 @@ enum class WordType(val label: String) {
         get() = this == CUSTOM || this == PINNED || this == PHRASE
 
     companion object {
+        /** 词条编辑器里能选的类型（其余类型编辑时保留原样，不静默改型） */
+        val EDITOR_SELECTABLE: Set<WordType> =
+            setOf(CUSTOM, PINNED, BLOCKED, LEARNED)
+
+        /**
+         * 编辑保存时最终类型：原类型不在编辑器可选集里（如常用语 PHRASE）
+         * 就保留原类型——编辑器默认选中「自定义」只是占位，
+         * 不能把常用语改个词频就静默变成自定义词。
+         */
+        fun editorResultType(existing: WordType?, selected: WordType): WordType =
+            if (existing != null && existing !in EDITOR_SELECTABLE) existing else selected
+
         fun fromName(value: String?): WordType =
             entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: CUSTOM
 

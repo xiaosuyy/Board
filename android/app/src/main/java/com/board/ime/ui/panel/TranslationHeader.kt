@@ -64,6 +64,7 @@ class TranslationHeader @JvmOverloads constructor(
         }
         addView(serviceView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
+        backSlot.contentDescription = "返回"
         backSlot.onSlotClick = { onBack?.invoke() }
         serviceView.setOnClickListener { onInfo?.invoke() }
 

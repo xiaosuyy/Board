@@ -67,6 +67,7 @@ class ToolboxView @JvmOverloads constructor(
             row.addView(item, LayoutParams(theme.moreItemWidth, LayoutParams.MATCH_PARENT))
         }
 
+        closeSlot.contentDescription = "收起工具箱"
         closeSlot.onSlotClick = { onAction?.invoke(Action.CLOSE) }
         applyTheme(theme)
     }

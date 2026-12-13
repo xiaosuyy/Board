@@ -9,7 +9,7 @@
   剪贴板的内容区与键盘等高、互斥显示，因此总高度在所有状态下完全一致。
   这里不写任何颜色；尺寸只引用 dimens.xml。
 -->
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.board.ime.ui.TouchPointFrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/keyboard_root"
     android:layout_width="match_parent"
     android:layout_height="wrap_content">
@@ -65,6 +65,12 @@
                 android:id="@+id/phrases_header"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
+
+            <com.board.ime.ui.panel.KeyboardSwitchBar
+                android:id="@+id/keyboard_switch_bar"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
 
             <com.board.ime.ui.panel.EmojiHeader
                 android:id="@+id/emoji_header"
@@ -122,4 +128,4 @@
             android:layout_height="wrap_content" />
 
     </LinearLayout>
-</FrameLayout>
+</com.board.ime.ui.TouchPointFrameLayout>

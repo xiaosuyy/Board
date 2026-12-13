@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.View
 import com.board.ime.ui.KeyboardTheme
 
@@ -19,6 +20,21 @@ internal class PanelIconSlot @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     var onSlotClick: (() -> Unit)? = null
+        set(value) {
+            field = value
+            // 无点击动作的纯标记图标（固定/收藏徽标）不吞触摸、不进无障碍焦点；
+            // 有动作的 ⋮/× 等可聚焦，TalkBack 双击走 performClick
+            isClickable = value != null
+            isFocusable = value != null
+        }
+
+    /**
+     * 危险动作（编辑模式 × 删除等不可逆/破坏性动作）才设 true：
+     * 长按后松手**不触发**，给犹豫后松手留反悔机会。
+     * 普通动作（页眉返回/搜索/收起/编辑/下载…）默认 false：
+     * 按住多久松手都触发，与系统按钮一致，不再长按吞点击。
+     */
+    var dangerousAction: Boolean = false
 
     private val painter = PanelIconPainter(resources)
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -28,6 +44,7 @@ internal class PanelIconSlot @JvmOverloads constructor(
     private var iconSizePx: Float = 0f
     private var pillRadiusPx: Float = 0f
     private var pressed = false
+    private var downTimeMs = 0L
     private var highlighted = false
 
     /** 图标可以中途换（例如收藏 / 取消收藏） */
@@ -87,18 +104,39 @@ internal class PanelIconSlot @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // 纯标记（无 onSlotClick）：不消费，事件落到父卡片（点徽标 = 点卡片）
+        if (onSlotClick == null) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressed = true
+                downTimeMs = event.downTime
                 invalidate()
             }
 
+            MotionEvent.ACTION_MOVE -> {
+                // 滑出按钮范围即取消按下态，滑回也不恢复（与系统按钮一致）
+                if (pressed && (event.x < 0 || event.y < 0 || event.x > width || event.y > height)) {
+                    pressed = false
+                    invalidate()
+                }
+            }
+
             MotionEvent.ACTION_UP -> {
+                val wasPressed = pressed
                 pressed = false
                 invalidate()
-                if (event.x >= 0 && event.y >= 0 && event.x <= width && event.y <= height) {
+                // 普通动作长按松手照常触发（返回/搜索/收起按住不放手不该吞点击）；
+                // 只有危险动作保留「长按松手不触发」的反悔保护
+                if (PanelIconSlotLogic.shouldTriggerClick(
+                        dangerousAction = dangerousAction,
+                        wasPressed = wasPressed,
+                        pressedDurationMs = event.eventTime - downTimeMs,
+                        longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong(),
+                        inside = event.x >= 0 && event.y >= 0 &&
+                            event.x <= width && event.y <= height,
+                    )
+                ) {
                     performClick()
-                    onSlotClick?.invoke()
                 }
             }
 
@@ -118,8 +156,48 @@ internal class PanelIconSlot @JvmOverloads constructor(
         }
     }
 
+    override fun onDetachedFromWindow() {
+        // detach 时清掉按下态，避免重挂后残留高亮/误判长按时长
+        pressed = false
+        downTimeMs = 0L
+        super.onDetachedFromWindow()
+    }
+
+    /**
+     * 与 [onSlotClick] 互斥：外部 setOnClickListener 一律忽略（传 null 清理无害），
+     * 保证 performClick 只走 onSlotClick 一条路径，不会双触发。
+     * isClickable/isFocusable 由 onSlotClick 的 setter 统一管理。
+     */
+    override fun setOnClickListener(listener: OnClickListener?) {
+        // 故意不调用 super：不保存监听器
+    }
+
     override fun performClick(): Boolean {
+        // super 只发无障碍事件；OnClickListener 已被上面屏蔽，不会与 onSlotClick 双触发
         super.performClick()
+        onSlotClick?.invoke()
+        return true
+    }
+}
+
+/** PanelIconSlot 点击判定的纯逻辑（JVM 单测覆盖） */
+internal object PanelIconSlotLogic {
+
+    /**
+     * 松手是否触发点击：
+     * - 必须仍在按下态（未滑出）且松手点在按钮内；
+     * - 普通动作不看按压时长，长按松手照常触发；
+     * - 危险动作按压达到长按阈值后松手不触发（反悔保护）。
+     */
+    fun shouldTriggerClick(
+        dangerousAction: Boolean,
+        wasPressed: Boolean,
+        pressedDurationMs: Long,
+        longPressTimeoutMs: Long,
+        inside: Boolean,
+    ): Boolean {
+        if (!wasPressed || !inside) return false
+        if (dangerousAction && pressedDurationMs >= longPressTimeoutMs) return false
         return true
     }
 }

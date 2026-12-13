@@ -46,10 +46,18 @@ object RimeSchemaBuilder {
         sources: List<DictionarySource>,
     ): Boolean {
         val rules = readGroupRules(sharedDir, options)
+        // 纠错是否开启由分组决定：模糊音关时拼写 / 按键纠错组不在列表里，
+        // librime 原生纠错（enable_correction）也必须同步关掉才算关干净。
+        val correctionOn = options.fuzzyGroups.any {
+            it == RimeFuzzyGroup.SPELLING_CORRECTION.key ||
+                it == RimeFuzzyGroup.KEY_CORRECTION.key
+        }
         var ok = writeLunaBase(sharedDir, userDir, rules)
         ok = RimeDictionaryBridge.applySchemaPatch(userDir, sources, options) && ok
         if (options.shuangpin.isDoublePinyin) {
-            ok = writeDoublePinyinBase(sharedDir, userDir, options.shuangpin, rules) && ok
+            ok = writeDoublePinyinBase(
+                sharedDir, userDir, options.shuangpin, rules, correctionOn,
+            ) && ok
             ok = RimeDictionaryBridge.applyDoublePinyinPatch(
                 userDir,
                 options.shuangpin,
@@ -57,6 +65,13 @@ object RimeSchemaBuilder {
                 options,
             ) && ok
         }
+        if (!correctionOn) {
+            ok = disableCorrectionInGeneratedPatches(userDir, options) && ok
+        }
+        // 九键繁体：影子 board_t9.schema.yaml 按繁体开关改 switches reset + 简繁 filter
+        ok = writeT9Shadow(sharedDir, userDir, options.traditional) && ok
+        // 双拼自定义词：把 custom_phrase 的全拼编码转换成双拼键位编码追加进去
+        ok = syncDoublePinyinCustomCodes(sharedDir, userDir, options) && ok
         ok = writeDefaultSchemaList(userDir, options) && ok
         Log.i(
             TAG,
@@ -89,6 +104,7 @@ object RimeSchemaBuilder {
         userDir: File,
         scheme: ShuangpinScheme,
         rules: List<String>,
+        correctionOn: Boolean,
     ): Boolean {
         val name = "${scheme.schemaId}.schema.yaml"
         val source = File(sharedDir, name)
@@ -97,8 +113,49 @@ object RimeSchemaBuilder {
             return false
         }
         val text = runCatching { source.readText() }.getOrNull() ?: return false
-        val patched = prependToAlgebra(text, rules) ?: return false
+        var patched = prependToAlgebra(text, rules) ?: return false
+        if (!correctionOn) {
+            // 双拼 base schema 自带 translator/enable_correction: true，纠错关时一并关掉
+            patched = patched.replace("enable_correction: true", "enable_correction: false")
+        }
         return writeShadow(userDir, name, patched)
+    }
+
+    /**
+     * 纠错关时，把已生成的 patch 里的 librime 原生纠错关干净。
+     *
+     * patch 由 RimeDictionaryBridge 生成且恒写 enable_correction: true
+     * （主 translator + board_common / board_modern），它不读纠错开关；
+     * 这里在生成后按开关改写 Board 自己生成的 managed 文件（带 MARKER 才动）。
+     * board_ext 本来就是 false，导入词源未写该项（默认关），都不受影响。
+     */
+    private fun disableCorrectionInGeneratedPatches(
+        userDir: File,
+        options: RimeSchemaOptions,
+    ): Boolean {
+        val names = mutableListOf("${RimeDictionaryBridge.DEFAULT_SCHEMA}.custom.yaml")
+        if (options.shuangpin.isDoublePinyin) {
+            names += "${options.shuangpin.schemaId}.custom.yaml"
+        }
+        var ok = true
+        names.forEach { name ->
+            val file = File(userDir, name)
+            if (!file.isFile) return@forEach
+            val text = runCatching { file.readText() }.getOrNull() ?: return@forEach
+            if (!text.contains(MARKER)) return@forEach
+            val patched = text
+                .replace(
+                    "\"translator/enable_correction\": true",
+                    "\"translator/enable_correction\": false",
+                )
+                .replace("    enable_correction: true", "    enable_correction: false")
+            if (patched != text) {
+                ok = runCatching { file.writeText(patched) }
+                    .onFailure { Log.e(TAG, "改写 $name 纠错开关失败：${it.message}", it) }
+                    .isSuccess && ok
+            }
+        }
+        return ok
     }
 
     private fun writeShadow(userDir: File, name: String, text: String): Boolean {
@@ -210,6 +267,183 @@ object RimeSchemaBuilder {
             }
         }
         return rules
+    }
+
+    // ------------------------------------------------------------ 九键繁体
+
+    /**
+     * 九键影子 schema：让工具栏「简繁切换」在九键下也生效。
+     *
+     * board_t9 词典里简繁两种字形都在，靠 simplifier filter 统一：
+     * 简体时 zh_hans（t2s）把繁体转简体，繁体时 zh_hant（s2t）把简体转繁体，
+     * uniquifier 去重。原方案只有 zh_hans filter 且 zh_hant 的 opencc 写的是
+     * t2s（复制错误），switches reset 也写死简体，所以繁体开关对九键无效。
+     * 这里按开关改写影子文件（不依赖 assets 版本升级，已装机也能生效）。
+     */
+    private fun writeT9Shadow(sharedDir: File, userDir: File, traditional: Boolean): Boolean {
+        val name = "${RimeRuntime.T9_SCHEMA}.schema.yaml"
+        val source = File(sharedDir, name)
+        if (!source.isFile) {
+            Log.w(TAG, "缺少九键方案 $name，跳过繁体影子生成")
+            return false
+        }
+        val text = runCatching { source.readText() }.getOrNull() ?: return false
+        return writeShadow(userDir, name, patchT9Schema(text, traditional))
+    }
+
+    private fun patchT9Schema(text: String, traditional: Boolean): String {
+        val lines = text.lines().toMutableList()
+        // switches 里 zh_hant/zh_hans 选项的 reset：0 = 繁体，1 = 简体
+        val optionsIndex = lines.indexOfFirst { it.trim() == "- options:" }
+        if (optionsIndex >= 0) {
+            for (i in optionsIndex + 1 until minOf(optionsIndex + 8, lines.size)) {
+                if (lines[i].trim().startsWith("reset:")) {
+                    lines[i] = "    reset: ${if (traditional) 0 else 1}"
+                    break
+                }
+            }
+        }
+        // filters 里补 simplifier@zh_hant（繁体时把简体候选转繁体）
+        if (lines.none { it.contains("simplifier@zh_hant") }) {
+            val uniquifier = lines.indexOfFirst { it.trim() == "- uniquifier" }
+            if (uniquifier >= 0) lines.add(uniquifier, "    - simplifier@zh_hant")
+        }
+        // zh_hant 段的 opencc 必须是 s2t（简→繁），原文件误写 t2s
+        val zhHant = lines.indexOfFirst { it.trimEnd() == "zh_hant:" }
+        if (zhHant >= 0) {
+            for (i in zhHant + 1 until minOf(zhHant + 6, lines.size)) {
+                if (lines[i].contains("opencc_config:")) {
+                    lines[i] = lines[i].replace("t2s.json", "s2t.json")
+                    break
+                }
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    // ------------------------------------------------------------ 双拼自定义词
+
+    /** 本模块追加进 custom_phrase.txt 的双拼编码行清单（切回全拼 / 换方案时据此清理） */
+    private const val DOUBLE_CUSTOM_SIDECAR = "board_double_custom_codes.txt"
+
+    /**
+     * 双拼下让自定义词生效：custom_phrase.txt 里存的是全拼编码（如 beijing），
+     * 双拼实际敲的是键位编码（自然码 bwjy），table_translator 按输入串匹配，
+     * 全拼编码永远命中不了。这里按当前双拼方案的 algebra 键位链把每个
+     * 可切分全拼编码转换成双拼编码，**追加**为同一词条的别名行。
+     *
+     * - 追加行记录在 [DOUBLE_CUSTOM_SIDECAR]，换方案 / 切回全拼时先按清单
+     *   精确移除旧追加行，再按新方案重算，不污染全拼编码表；
+     * - 数字 / @ 等特殊编码、切不开的编码（简拼别名、英文词）原样不动；
+     * - custom_phrase.txt 被词库同步重写后追加行会暂时消失，下次方案同步
+     *   （重启输入法 / 改双拼或模糊音 / 设置页重新部署）时自动补回。
+     */
+    private fun syncDoublePinyinCustomCodes(
+        sharedDir: File,
+        userDir: File,
+        options: RimeSchemaOptions,
+    ): Boolean {
+        val phraseFile = File(userDir, "${RimeRuntime.CUSTOM_PHRASE_DICT}.txt")
+        val sidecar = File(userDir, DOUBLE_CUSTOM_SIDECAR)
+        val previous = if (sidecar.isFile) {
+            runCatching { sidecar.readLines() }.getOrDefault(emptyList()).toSet()
+        } else {
+            emptySet()
+        }
+        val current = if (phraseFile.isFile) {
+            runCatching { phraseFile.readLines() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val base = current.filter { it.isNotBlank() && it !in previous }
+
+        if (!options.shuangpin.isDoublePinyin) {
+            // 切回全拼：只清理旧追加行
+            if (base != current.filter { it.isNotBlank() }) {
+                runCatching {
+                    phraseFile.writeText(base.joinToString("\n", postfix = "\n"))
+                }.onFailure { Log.e(TAG, "清理双拼自定义编码失败：${it.message}", it) }
+            }
+            runCatching { sidecar.delete() }
+            return true
+        }
+        if (base.isEmpty()) return true
+
+        val schemeFile = File(sharedDir, "${options.shuangpin.schemaId}.schema.yaml")
+        val schemeText = runCatching { schemeFile.readText() }.getOrNull() ?: return false
+        val rules = readAlgebraKeyRules(schemeText)
+        if (rules.isEmpty()) return false
+
+        val additions = ArrayList<String>()
+        val seen = base.toHashSet()
+        base.forEach { line ->
+            val parts = line.split('\t')
+            if (parts.size < 2) return@forEach
+            val word = parts[0]
+            val code = parts[1].trim().lowercase()
+            if (code.isEmpty() || code.any { it < 'a' || it > 'z' }) return@forEach
+            val syllables = PinyinSyllables.segment(code).split(' ')
+                .filter { it.isNotEmpty() }
+            if (syllables.isEmpty() || syllables.any { it !in PinyinSyllables.all }) {
+                return@forEach
+            }
+            val converted = syllables.joinToString("") { applyKeyRules(it, rules) }
+            if (converted.isEmpty() || converted == code) return@forEach
+            if (converted.any { (it < 'a' || it > 'z') && it != ';' }) return@forEach
+            val alias = "$word\t$converted"
+            if (seen.add(alias)) additions += alias
+        }
+
+        return try {
+            phraseFile.writeText(
+                (base + additions).joinToString("\n", postfix = "\n"),
+            )
+            sidecar.writeText(
+                if (additions.isEmpty()) "" else additions.joinToString("\n", postfix = "\n"),
+            )
+            Log.i(
+                TAG,
+                "双拼自定义词编码：${options.shuangpin.label} 追加 ${additions.size} 条别名",
+            )
+            true
+        } catch (throwable: Throwable) {
+            Log.e(TAG, "写双拼自定义编码失败：${throwable.message}", throwable)
+            false
+        }
+    }
+
+    /** 双拼方案 algebra 里的键位转换规则（只取 xform / xlit，derive 是别名拼法不参与主编码） */
+    private fun readAlgebraKeyRules(schemaText: String): List<String> {
+        val (_, start, end) = algebraRange(schemaText) ?: return emptyList()
+        val lines = schemaText.lines()
+        return lines.subList(start, end)
+            .map { it.trim().removePrefix("- ").trim() }
+            .filter { it.startsWith("xform/") || it.startsWith("xlit/") }
+    }
+
+    /** 把一个全拼音节按双拼键位链转换成键位编码（与 librime 建 prism 时同一套规则） */
+    private fun applyKeyRules(syllable: String, rules: List<String>): String {
+        var result = syllable
+        rules.forEach { rule ->
+            val parts = rule.split('/')
+            if (parts.size < 4) return@forEach
+            when (parts[0]) {
+                "xform" -> {
+                    val regex = runCatching { Regex(parts[1]) }.getOrNull()
+                        ?: return@forEach
+                    result = regex.replace(result, parts[2])
+                }
+                "xlit" -> {
+                    val from = parts[1]
+                    val to = parts[2]
+                    result = result.map { char ->
+                        val index = from.indexOf(char)
+                        if (index >= 0 && index < to.length) to[index] else char
+                    }.joinToString("")
+                }
+            }
+        }
+        return result
     }
 
     // ------------------------------------------------------------ schema list

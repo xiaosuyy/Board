@@ -67,7 +67,7 @@ android {
         targetSdk = 36
         // v1.3.0：语音输入交互重构 + 按键音效系统（开关 / 音量 / 双音效风格），移除斗图。
         // versionCode 保持单调递增（1 → 2 → … → 10 → 11），不破坏已有升级链。
-        versionCode = 48
+        versionCode = 53
         versionName = "1.9.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -136,6 +136,10 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // 与 release 共用同一把固定签名，测试包可覆盖正式包，签名永不漂移。
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         release {
             // R8：混淆 + 代码收缩。keep 规则见 proguard-rules.pro（只保留 JNI bridge）。

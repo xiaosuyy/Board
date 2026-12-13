@@ -14,6 +14,7 @@ package com.board.ime.ui.panel
  * - [TRANSLATION]：翻译（同样的固定高度：标题 + 服务商；内容区与键盘等高）
  * - [PHRASES]：常用语（同样的固定高度：标题 + ＋新增；内容区与键盘等高）
  * - [EMOJI]：表情（同样的固定高度：标题 + 搜索；内容区与键盘等高，搜索时键盘在下方）
+ * - [KEYBOARD_SWITCH]：键盘内切换（另外两种键盘选项 + 左侧返回，不调系统选择器）
  */
 enum class TopPanelState {
     TOOLBAR,
@@ -26,4 +27,5 @@ enum class TopPanelState {
     TRANSLATION,
     PHRASES,
     EMOJI,
+    KEYBOARD_SWITCH,
 }

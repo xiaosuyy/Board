@@ -42,10 +42,19 @@ class BoardSettingsActivity : AppCompatActivity() {
     private var lastTapAt = 0L
     private var logEntryRow: LinearLayout? = null
     private var headerAvatar: com.board.ime.ui.AvatarView? = null
+    private var homeScroll: android.widget.ScrollView? = null
+    private var homeSearch: android.widget.EditText? = null
+    private var pendingHomeScrollY = 0
+    private var pendingHomeSearch = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         preferences = BoardPreferences(this)
+        // 首页同样同步夜间模式，不按旧明暗渲染
+        AppTheme.apply(preferences.themeMode)
+        pendingHomeScrollY = savedInstanceState?.getInt("home_scroll_y", 0) ?: 0
+        pendingHomeSearch = savedInstanceState?.getString("home_search", "") ?: ""
+        tapCount = savedInstanceState?.getInt("home_tap_count", 0) ?: 0
         dictionaryRepository = DictionaryRepository(BoardDatabase.get(this).dictionaryDao(), this)
         // B1（D1）：与输入法服务 / SyncEngine 共用**同一个** repository 实例
         clipboardRepository = com.board.ime.sync.SyncEngineHolder.clipboardRepository(this)
@@ -53,8 +62,16 @@ class BoardSettingsActivity : AppCompatActivity() {
         setContentView(buildHome())
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("home_scroll_y", homeScroll?.scrollY ?: pendingHomeScrollY)
+        outState.putString("home_search", homeSearch?.text?.toString() ?: pendingHomeSearch)
+        outState.putInt("home_tap_count", tapCount)
+    }
+
     override fun onResume() {
         super.onResume()
+        if (::preferences.isInitialized) AppTheme.apply(preferences.themeMode)
         headerAvatar?.setAvatar(com.board.ime.profile.AvatarStore.loadBitmap(this))
         refreshStatuses()
     }
@@ -118,11 +135,17 @@ class BoardSettingsActivity : AppCompatActivity() {
             addView(SettingsUi.screen(this@BoardSettingsActivity))
         }
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        homeScroll = scroll
+        if (pendingHomeScrollY > 0) {
+            scroll.post { scroll.scrollTo(0, pendingHomeScrollY) }
+        }
 
         val content = scroll.getChildAt(0) as LinearLayout
 
         content.addView(
             android.widget.EditText(this).apply {
+                homeSearch = this
+                if (pendingHomeSearch.isNotEmpty()) setText(pendingHomeSearch)
                 setSingleLine(true)
                 gravity = Gravity.CENTER_VERTICAL
                 val searchIcon = androidx.core.content.ContextCompat.getDrawable(
@@ -313,6 +336,9 @@ class BoardSettingsActivity : AppCompatActivity() {
                 when {
                     !RimeRuntime.isNativeAvailable -> "不可用"
                     rimeReady -> preferences.shuangpin.label
+                    // 部署失败要如实显示并给出重试入口，不能一直写「打开键盘后自动初始化」
+                    RimeRuntime.lastError != null ->
+                        "部署失败：${RimeRuntime.lastError}（到「输入」页重新部署）"
                     else -> "未初始化（打开键盘后自动初始化）"
                 }
             }.getOrDefault("不可用"),

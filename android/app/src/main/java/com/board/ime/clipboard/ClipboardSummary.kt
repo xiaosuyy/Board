@@ -32,6 +32,13 @@ data class ClipboardSummary(
     val remoteCurrent: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
+    /**
+     * 软删除时间（墓碑）；未删除为 null。
+     *
+     * 去重命中已删行时靠它判定能不能复活（见 [ClipboardTombstone]），
+     * 所以投影必须带这一列——实体里本来就有，无需 DB 迁移。
+     */
+    val deletedAt: Long? = null,
 ) {
     /** 固定和收藏都不该被普通清理带走 */
     val isProtected: Boolean get() = isPinned || isFavorite
@@ -69,4 +76,5 @@ fun ClipboardItem.toSummary(): ClipboardSummary = ClipboardSummary(
     remoteCurrent = remoteCurrent,
     createdAt = createdAt,
     updatedAt = updatedAt,
+    deletedAt = deletedAt,
 )

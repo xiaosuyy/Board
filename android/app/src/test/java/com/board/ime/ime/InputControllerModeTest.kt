@@ -170,4 +170,55 @@ class InputControllerModeTest {
         controller.onStartInput(null, null, keepLayer = true)
         assertEquals(InputMode.SYMBOL, controller.mode)
     }
+
+    /** 基本拼音候选假引擎：组词 tu biao，候选图标/图表 */
+    private class PinyinFakeEngine : InputEngine {
+        override val id = "fake"
+        override val displayName = "Fake"
+        override var mode: InputMode = InputMode.CHINESE
+        override val composing: CharSequence = "tu biao"
+        override fun candidates(): List<Candidate> =
+            listOf(Candidate(text = "图标", code = "tu biao"), Candidate(text = "图表", code = "tu biao"))
+        override fun handleKey(key: EngineKey): EngineResult = EngineResult.Ignored
+        override fun pickCandidate(index: Int): EngineResult = EngineResult.Ignored
+        override fun reset() = Unit
+    }
+
+    @Test
+    fun `no suggestions and no personalized editors still show basic pinyin candidates`() {
+        // X 搜索框类 NO_SUGGESTIONS：只关联想/注入/学习，中文转换照常
+        for (info in listOf(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            },
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            },
+        )) {
+            val controller = InputController(PinyinFakeEngine(), InputMode.CHINESE)
+            controller.customSuggest = { listOf(InputController.SmartCandidate("自定义", "自定义")) }
+            controller.smartSuggest = { listOf(InputController.SmartCandidate("日期", "日期")) }
+            controller.onStartInput(null, info, keepLayer = false)
+            val texts = controller.candidates.map { it.text }
+            assertEquals(listOf("图标", "图表"), texts)
+        }
+    }
+
+    @Test
+    fun `segment selection works in no suggestions editor but not password`() {
+        val noSuggestions = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val controller = InputController(SegmentFakeEngine(), InputMode.CHINESE)
+        controller.onStartInput(null, noSuggestions, keepLayer = false)
+        controller.onSegmentTap(0)
+        assertEquals(true, controller.segmentActive)
+        assertEquals(listOf("你"), controller.candidates.map { it.text })
+
+        val password = InputController(SegmentFakeEngine(), InputMode.CHINESE)
+        password.onStartInput(null, passwordInfo(), keepLayer = false)
+        password.onSegmentTap(0)
+        assertEquals(false, password.segmentActive)
+    }
 }

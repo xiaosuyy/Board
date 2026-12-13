@@ -29,7 +29,11 @@ class EmojiPanel @JvmOverloads constructor(
     defStyleAttr: Int = 0,
 ) : FrameLayout(context, attrs, defStyleAttr) {
 
-    /** 点选一个 emoji / 符号 */
+    /**
+     * 点选一个 emoji / 符号。面板本身不记录最近使用；
+     * 记不记最近由 TopPanelController 的隐私门决定
+     * （密码 / NO_SUGGESTIONS 时只上屏不记）。
+     */
     var onPick: ((String) -> Unit)? = null
 
     private val scroll = ScrollView(context)
@@ -65,6 +69,12 @@ class EmojiPanel @JvmOverloads constructor(
         emptyView.setTextColor(theme.candidateMutedText)
         emptyView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
         grid.applyTheme(theme)
+    }
+
+    override fun onDetachedFromWindow() {
+        // 清按压/拖动态残留：重挂后不残留高亮格，也不会把旧按下当成点选
+        grid.clearPressed()
+        super.onDetachedFromWindow()
     }
 
     fun render(items: List<String>, emptyText: String = "没有找到相关表情") {
@@ -114,6 +124,20 @@ private class EmojiGridView(context: Context) : View(context) {
         textPaint.textSize = theme.candidateTextSize * EMOJI_TEXT_SCALE
         pressedPaint.color = theme.panelSurfacePressed
         invalidate()
+    }
+
+    /** detach / 面板收起时清按压态（不触发点选） */
+    fun clearPressed() {
+        if (pressedIndex < 0) return
+        pressedIndex = -1
+        downX = 0f
+        downY = 0f
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        clearPressed()
+        super.onDetachedFromWindow()
     }
 
     fun setItems(list: List<String>) {

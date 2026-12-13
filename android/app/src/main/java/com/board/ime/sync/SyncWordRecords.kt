@@ -1,8 +1,11 @@
 package com.board.ime.sync
 
+import com.board.ime.database.entity.DictionaryCodes
+import com.board.ime.dictionary.DictionaryCodec
 import com.board.ime.dictionary.WordType
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * 词库同步的**统一记录**。
@@ -13,7 +16,8 @@ import org.json.JSONObject
  * - [WordType.CUSTOM] / [WordType.PINNED] / [WordType.BLOCKED] → 自定义 / 固定 / 屏蔽词
  *
  * 墓碑：`deleted = true` 表示这条被删除了，用来把「删除」传播到别的设备，
- * 避免下次同步又被另一端恢复回来。
+ * 避免下次同步又被另一端恢复回来。学习词的**词级墓碑**（衰减 / 清空产生）
+ * 编码为 null，表示这个词的全部编码都已删除，合并时展开到各编码上。
  */
 data class SyncWordRecord(
     val word: String,
@@ -26,8 +30,18 @@ data class SyncWordRecord(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
 ) {
-    /** 合并用的键：**同词不同拼音算两条**，不会被互相覆盖 */
-    val key: String get() = word + "\u0000" + (code ?: "")
+    /**
+     * 合并用的键：**同词不同拼音算两条**，不会被互相覆盖。
+     * 编码先归一化（ü→v、撇号→空格），`lü` 与 `lv` 是同一条，
+     * 不会因为写法不同在两台设备上各存一份。
+     */
+    val key: String get() = word + "\u0000" + DictionaryCodes.normalize(code)
+
+    /** 归一化后的副本（词去 tab 污染、编码归一化、空编码归一为 null） */
+    fun normalized(): SyncWordRecord = copy(
+        word = DictionaryCodes.sanitizeWord(word),
+        code = DictionaryCodes.normalize(code).takeIf { it.isNotEmpty() },
+    )
 }
 
 /** 一个同步文件（一种实体一个文件，不塞进一个巨大 JSON） */
@@ -75,15 +89,20 @@ object SyncWordCodec {
         val words = ArrayList<SyncWordRecord>(array.length())
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
-            val word = item.optString("word")
+            val word = DictionaryCodes.sanitizeWord(item.optString("word"))
             if (word.isEmpty()) continue
             words += SyncWordRecord(
                 word = word,
-                code = item.optString("code").takeIf { it.isNotEmpty() && !item.isNull("code") },
-                frequency = item.optInt("frequency", 0),
+                code = DictionaryCodes.normalize(
+                    item.optString("code").takeIf { !item.isNull("code") },
+                ).takeIf { it.isNotEmpty() },
+                // frequency 可能是浮点 / 百分比字符串，保住数值再取整
+                frequency = DictionaryCodec.parseWeight(
+                    item.opt("frequency")?.toString(),
+                ).roundToInt(),
                 type = item.optString("type", WordType.CUSTOM.name),
-                enabled = item.optBoolean("enabled", true),
-                deleted = item.optBoolean("deleted", false),
+                enabled = tolerantBoolean(item, "enabled", default = true),
+                deleted = tolerantBoolean(item, "deleted", default = false),
                 sourceDeviceId = item.optString("sourceDeviceId")
                     .takeIf { it.isNotEmpty() && !item.isNull("sourceDeviceId") },
                 createdAt = item.optLong("createdAt", 0L),
@@ -99,70 +118,122 @@ object SyncWordCodec {
     } catch (throwable: Throwable) {
         null
     }
+
+    /** 布尔字段宽容解析（true/false、1/0、"true"/"false" 都认） */
+    private fun tolerantBoolean(item: JSONObject, name: String, default: Boolean): Boolean {
+        if (!item.has(name) || item.isNull(name)) return default
+        return when (val value = item.opt(name)) {
+            is Boolean -> value
+            is Number -> value.toInt() != 0
+            is String -> DictionaryCodec.parseEnabled(value)
+            else -> default
+        }
+    }
 }
 
 /**
  * 合并规则（明确、可预测，**不做设备之间互相覆盖**）：
  *
- * 1. 键 = `词条 + 编码` —— 同词不同拼音是两条，不会被错误覆盖
+ * 1. 键 = `词条 + 归一化编码` —— 同词不同拼音是两条，不会被错误覆盖
  * 2. 只有一边有 → 采用它（包括墓碑）
  * 3. 两边都有：
  *    - 一侧是墓碑，且它的 `updatedAt` 不比另一侧旧 → **删除生效**（不会被恢复）
  *    - 一侧是墓碑但更旧 → 新的一条（活着的）胜出（说明是删完又加回来的）
- *    - 都是活的 → `frequency` 取**最大值**（保留并合并学习信息），
- *      `enabled` / `code` / `type` 取 `updatedAt` 较新的一侧
+ *    - 都是活的 → 学习词 `frequency` 取**最大值**（保留并合并学习信息）；
+ *      其余类型听较新的一条（用户手动改小的词频 / 停用状态不能被旧值顶回去）
+ * 4. 学习词**词级墓碑**（deleted 且无编码，衰减 / 清空产生）展开到
+ *    该词的全部编码上按时间判定，衰减掉的词不会被对端活记录复活；
+ *    对端在衰减之后真的用过（updatedAt 更新）则活记录胜出。
  *
- * 结果按 (type, word) 排序，保证同样的输入产生同样的输出（便于测试与去重）。
+ * 结果按 (type, word, code) 排序，保证同样的输入产生同样的输出（便于测试与去重）。
  */
 object SyncWordMerge {
 
     fun merge(local: List<SyncWordRecord>, remote: List<SyncWordRecord>): List<SyncWordRecord> {
-        val merged = LinkedHashMap<String, SyncWordRecord>()
-        local.forEach { merged[it.key] = it }
+        val all = (local + remote).map { it.normalized() }.filter { it.word.isNotEmpty() }
+        val expanded = expandWordLevelTombstones(all)
 
-        remote.forEach { incoming ->
+        val merged = LinkedHashMap<String, SyncWordRecord>()
+        expanded.forEach { incoming ->
             val existing = merged[incoming.key]
             merged[incoming.key] = if (existing == null) incoming else resolve(existing, incoming)
         }
         return merged.values.sortedWith(compareBy({ it.type }, { it.word }, { it.code ?: "" }))
     }
 
-    private fun resolve(local: SyncWordRecord, remote: SyncWordRecord): SyncWordRecord {
-        val isLearned = local.type == WordType.LEARNED.name || remote.type == WordType.LEARNED.name
-
-        // 学习词是「积累出来的证据」：只要有一端还活着就保留，词频取最大。
-        // （A 设备 frequency 10 + B 设备 6 → 10；不会因为对端删过就消失）
-        if (isLearned) {
-            if (!local.deleted && !remote.deleted) {
-                return newerOf(local, remote).copy(frequency = maxOf(local.frequency, remote.frequency))
+    /**
+     * 词级墓碑（学习词衰减 / 清空：只知道词、不知道它在各 userdb 里的编码）
+     * 展开成每个已知编码一条墓碑；没有任何已知编码时保留原样，
+     * 这样墓碑本身能继续传播到还没见过这个词的设备。
+     */
+    private fun expandWordLevelTombstones(
+        records: List<SyncWordRecord>,
+    ): List<SyncWordRecord> {
+        val wordTombstones = records.filter {
+            it.deleted && it.code.isNullOrEmpty() && it.type == WordType.LEARNED.name
+        }
+        if (wordTombstones.isEmpty()) return records
+        val codesByWord = records
+            .filter { !it.code.isNullOrEmpty() }
+            .groupBy({ it.word }, { it.code!! })
+        val result = ArrayList<SyncWordRecord>(records.size)
+        records.forEach { record ->
+            val isWordTombstone = record.deleted && record.code.isNullOrEmpty() &&
+                record.type == WordType.LEARNED.name
+            if (!isWordTombstone) {
+                result += record
+                return@forEach
             }
-            if (!local.deleted) return local.copy(frequency = maxOf(local.frequency, remote.frequency))
-            if (!remote.deleted) return remote.copy(frequency = maxOf(local.frequency, remote.frequency))
-            return newerOf(local, remote)
+            val codes = codesByWord[record.word].orEmpty().distinct()
+            if (codes.isEmpty()) {
+                result += record
+            } else {
+                codes.forEach { code -> result += record.copy(code = code) }
+            }
+        }
+        return result
+    }
+
+    private fun resolve(a: SyncWordRecord, b: SyncWordRecord): SyncWordRecord {
+        val isLearned = a.type == WordType.LEARNED.name || b.type == WordType.LEARNED.name
+
+        // 墓碑按时间判定 —— 学习词也一样：衰减 / 删除过的词不能被对端
+        // 旧的活记录复活（旧规则「学习词活着就保留」正是复活的来源）；
+        // 活记录更新（删完又学回来）则活记录胜出。
+        if (a.deleted != b.deleted) {
+            val tombstone = if (a.deleted) a else b
+            val alive = if (a.deleted) b else a
+            return if (tombstone.updatedAt >= alive.updatedAt) {
+                tombstone.copy(frequency = maxOf(tombstone.frequency, alive.frequency))
+            } else {
+                alive.copy(
+                    frequency = if (isLearned) {
+                        maxOf(a.frequency, b.frequency)
+                    } else {
+                        alive.frequency
+                    },
+                )
+            }
+        }
+        if (a.deleted && b.deleted) {
+            return newerOf(a, b).copy(frequency = maxOf(a.frequency, b.frequency))
         }
 
-        // 词库条目：墓碑按时间判定 —— 删除不会被另一端恢复（除非本地是删完又加回来的）
-        if (local.deleted != remote.deleted) {
-            val tombstone = if (local.deleted) local else remote
-            val alive = if (local.deleted) remote else local
-            return if (tombstone.updatedAt >= alive.updatedAt) tombstone else alive
-        }
-        if (local.deleted && remote.deleted) return newerOf(local, remote)
-
-        // 都是活着的：合并学习信息（取较大词频），其余字段听较新的一条
-        val newer = newerOf(local, remote)
-        val older = if (local.updatedAt >= remote.updatedAt) remote else local
+        // 都是活着的
+        val newer = newerOf(a, b)
         return newer.copy(
-            frequency = maxOf(local.frequency, remote.frequency),
-            code = newer.code ?: older.code,
-            sourceDeviceId = newer.sourceDeviceId ?: older.sourceDeviceId,
+            // 学习词是积累证据，词频取最大；用户词听较新的一条，
+            // 手动调小词频 / 停用不能被对端旧值顶回去
+            frequency = if (isLearned) maxOf(a.frequency, b.frequency) else newer.frequency,
+            sourceDeviceId = newer.sourceDeviceId
+                ?: (if (newer === a) b else a).sourceDeviceId,
             createdAt = minOf(
-                local.createdAt.takeIf { it > 0 } ?: Long.MAX_VALUE,
-                remote.createdAt.takeIf { it > 0 } ?: Long.MAX_VALUE,
+                a.createdAt.takeIf { it > 0 } ?: Long.MAX_VALUE,
+                b.createdAt.takeIf { it > 0 } ?: Long.MAX_VALUE,
             ).takeIf { it != Long.MAX_VALUE } ?: 0L,
         )
     }
 
-    private fun newerOf(local: SyncWordRecord, remote: SyncWordRecord): SyncWordRecord =
-        if (local.updatedAt >= remote.updatedAt) local else remote
+    private fun newerOf(a: SyncWordRecord, b: SyncWordRecord): SyncWordRecord =
+        if (a.updatedAt >= b.updatedAt) a else b
 }

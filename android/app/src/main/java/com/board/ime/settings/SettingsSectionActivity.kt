@@ -27,6 +27,7 @@ import com.board.ime.dictionary.DictionaryRepository
 import com.board.ime.dictionary.ExportScope
 import com.board.ime.dictionary.WordType
 import com.board.ime.engine.InputMode
+import com.board.ime.engine.rime.RimeDeployCoordinator
 import com.board.ime.engine.rime.RimeFuzzyGroup
 import com.board.ime.engine.rime.RimeRuntime
 import com.board.ime.engine.rime.ShuangpinScheme
@@ -97,6 +98,42 @@ class SettingsSectionActivity : AppCompatActivity() {
 
     /** 当前页面的滚动容器：重建视图后恢复位置，避免改一项设置就跳回顶部 */
     private var currentScroll: android.widget.ScrollView? = null
+
+    /**
+     * 未保存文本输入的草稿表：`render()` 整页重建与键盘切主题触发的
+     * Activity 重建都不丢输入（口径见 [SettingsDraftStore]）。
+     * 字段构建时经 [registerDraftField] 登记稳定 id + 初始值，
+     * 重建前 [captureDrafts] 收割当前值，构建时把脏草稿填回。
+     */
+    private val draftStore = SettingsDraftStore()
+
+    private class DraftField(val edit: EditText, val initial: String)
+
+    /** 当前页面上已登记的文本字段（key → 控件 + 构建时初始值） */
+    private val draftFields = LinkedHashMap<String, DraftField>()
+
+    /**
+     * 已显式丢弃草稿的字段（清空凭据后）：字段重登记前收割跳过它们，
+     * 否则 render() 收割旧控件会把刚删掉的密钥又存回草稿表复活。
+     */
+    private val discardedDraftKeys = mutableSetOf<String>()
+
+    /** Activity 重建后待恢复的滚动位置 / 焦点字段（恢复后清掉） */
+    private var pendingScrollY: Int? = null
+    private var pendingFocusKey: String? = null
+
+    /** 本实例是重建出来的：首个 onResume 不再整页 render（见 onResume） */
+    private var justRecreated = false
+
+    /** 当前打开的取色对话框状态：重建后按此重开，未保存的选色不丢 */
+    private var openColorTarget: AppearanceColor? = null
+    private var openColorValue: Int = 0
+
+    /** 取色对话框之上的手输 hex 对话框文本；null = 没打开 */
+    private var openHexText: String? = null
+
+    /** 重建后待重开的取色对话框（目标、已选颜色、手输 hex 文本） */
+    private var pendingColorDialog: Triple<AppearanceColor, Int, String?>? = null
 
     /** 外观页底部的键盘实时预览 */
     private var appearancePreview: KeyboardPreviewView? = null
@@ -179,6 +216,12 @@ class SettingsSectionActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         section = SettingsSection.fromName(intent.getStringExtra(EXTRA_SECTION))
         showLogs = intent.getBooleanExtra(EXTRA_SHOW_LOGS, false)
+        // 重建（键盘切主题改夜间模式 / 旋转 / 系统回收）时先恢复未保存
+        // 输入等状态，再 render：字段构建时按草稿表填回脏草稿
+        if (savedInstanceState != null) {
+            justRecreated = true
+            restoreState(savedInstanceState)
+        }
         preferences = BoardPreferences(this)
         settingsRepository = SettingsRepository(this)
         val boardDatabase = BoardDatabase.get(this)
@@ -191,19 +234,257 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
         // B1（D1）：与输入法服务 / SyncEngine 共用**同一个** repository 实例
         clipboardRepository = com.board.ime.sync.SyncEngineHolder.clipboardRepository(this)
+        syncAppTheme()
         render()
     }
 
     override fun onResume() {
         super.onResume()
+        syncAppTheme()
+        if (justRecreated) {
+            // 重建后的首个 onResume：内容刚在 onCreate 按最新偏好构建、
+            // 草稿 / 滚动 / 焦点已恢复，再整页 render 只会把框架恢复的
+            // view 状态（焦点、选区）冲掉，故跳过这一次；之后每次
+            // 回到页面照常 render 刷新。取色对话框在此重开（窗口已就绪）。
+            justRecreated = false
+            pendingColorDialog?.let { (target, color, hexText) ->
+                pendingColorDialog = null
+                pickColor(target, color, appearanceTheme(), restoredHexText = hexText)
+            }
+            return
+        }
         render()
     }
 
+    /**
+     * 保存未保存输入与页面状态：键盘切主题改夜间模式会重建本页，
+     * 草稿、滚动、焦点、取色对话框、作用域等都要活过重建。
+     * 文本字段另有稳定 id，框架 view 状态（文本 / 选区）作第二重保险；
+     * 草稿表是主口径，因为页内 render() 重建框架状态帮不上忙。
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        captureDrafts()
+        val drafts = draftStore.snapshot()
+        outState.putStringArray(STATE_DRAFT_KEYS, drafts.keys.toTypedArray())
+        outState.putStringArray(
+            STATE_DRAFT_TEXTS,
+            drafts.values.map { it.text }.toTypedArray(),
+        )
+        outState.putIntArray(
+            STATE_DRAFT_SEL_START,
+            drafts.values.map { it.selectionStart }.toIntArray(),
+        )
+        outState.putIntArray(
+            STATE_DRAFT_SEL_END,
+            drafts.values.map { it.selectionEnd }.toIntArray(),
+        )
+        outState.putInt(STATE_SCROLL_Y, currentScroll?.scrollY ?: pendingScrollY ?: 0)
+        outState.putInt(
+            STATE_PALETTE_SCROLL_X,
+            paletteStripView?.scrollX ?: paletteStripScrollX,
+        )
+        outState.putString(STATE_GEOMETRY_SCOPE, geometryScope.name)
+        outState.putBoolean(STATE_SHOW_LOGS, showLogs)
+        outState.putString(STATE_IMPORT_FORMAT, pendingImportFormat.name)
+        outState.putString(STATE_EXPORT_SCOPE, pendingExportScope.name)
+        outState.putString(STATE_EXPORT_FORMAT, pendingExportFormat.name)
+        outState.putString(
+            STATE_FOCUS_KEY,
+            draftFields.entries.firstOrNull { it.value.edit.isFocused }?.key,
+        )
+        outState.putString(STATE_COLOR_TARGET, openColorTarget?.name)
+        outState.putInt(STATE_COLOR_VALUE, openColorValue)
+        outState.putString(STATE_HEX_TEXT, openHexText)
+    }
+
+    /** [onSaveInstanceState] 的逆操作；在首次 render 前调用 */
+    private fun restoreState(state: Bundle) {
+        val keys = state.getStringArray(STATE_DRAFT_KEYS).orEmpty()
+        val texts = state.getStringArray(STATE_DRAFT_TEXTS).orEmpty()
+        val selStarts = state.getIntArray(STATE_DRAFT_SEL_START) ?: IntArray(0)
+        val selEnds = state.getIntArray(STATE_DRAFT_SEL_END) ?: IntArray(0)
+        draftStore.restore(
+            keys.indices.mapNotNull { index ->
+                val text = texts.getOrNull(index) ?: return@mapNotNull null
+                keys[index] to SettingsDraftStore.Draft(
+                    text = text,
+                    selectionStart = selStarts.getOrElse(index) { -1 },
+                    selectionEnd = selEnds.getOrElse(index) { -1 },
+                )
+            }.toMap(),
+        )
+        pendingScrollY = state.getInt(STATE_SCROLL_Y, 0).takeIf { it > 0 }
+        paletteStripScrollX = state.getInt(STATE_PALETTE_SCROLL_X, 0)
+        geometryScope = KeyboardScope.fromName(state.getString(STATE_GEOMETRY_SCOPE))
+        showLogs = state.getBoolean(STATE_SHOW_LOGS, showLogs)
+        pendingImportFormat = DictionaryFormat.entries.firstOrNull {
+            it.name == state.getString(STATE_IMPORT_FORMAT)
+        } ?: pendingImportFormat
+        pendingExportScope = ExportScope.entries.firstOrNull {
+            it.name == state.getString(STATE_EXPORT_SCOPE)
+        } ?: pendingExportScope
+        pendingExportFormat = DictionaryFormat.entries.firstOrNull {
+            it.name == state.getString(STATE_EXPORT_FORMAT)
+        } ?: pendingExportFormat
+        pendingFocusKey = state.getString(STATE_FOCUS_KEY)
+        val colorTarget = AppearanceColor.fromName(state.getString(STATE_COLOR_TARGET))
+        if (colorTarget != null) {
+            pendingColorDialog = Triple(
+                colorTarget,
+                state.getInt(STATE_COLOR_VALUE, 0),
+                state.getString(STATE_HEX_TEXT),
+            )
+        }
+    }
+
+    /**
+     * 登记一个文本字段：设稳定 id（框架状态保存）、填回脏草稿。
+     * [initial] 是落盘值，草稿与它不同才算未保存输入。
+     */
+    private fun registerDraftField(
+        key: String,
+        edit: EditText,
+        initial: String,
+        viewId: Int,
+    ) {
+        edit.id = viewId
+        discardedDraftKeys.remove(key)
+        val draft = draftStore.draftFor(key, initial)
+        if (draft != null) {
+            edit.setText(draft.text)
+            val start = draft.selectionStart.coerceIn(0, draft.text.length)
+            val end = draft.selectionEnd.coerceIn(start, draft.text.length)
+            if (draft.selectionStart >= 0) edit.setSelection(start, end)
+        }
+        draftFields[key] = DraftField(edit, initial)
+    }
+
+    /** 显式丢弃字段草稿（清空凭据）：删草稿且重登记前收割不再收回 */
+    private fun discardDrafts(vararg keys: String) {
+        draftStore.clear(*keys)
+        discardedDraftKeys += keys
+    }
+
+    /** 收割当前页面字段的未保存输入进草稿表（render 重建 / 保存状态前） */
+    private fun captureDrafts() {
+        draftFields.forEach { (key, field) ->
+            if (key in discardedDraftKeys) return@forEach
+            draftStore.capture(
+                key = key,
+                initial = field.initial,
+                text = field.edit.text?.toString().orEmpty(),
+                selectionStart = field.edit.selectionStart,
+                selectionEnd = field.edit.selectionEnd,
+            )
+        }
+    }
+
+    /**
+     * 进入 / 回到设置页时把 AppCompat 夜间模式同步到偏好的有效明暗。
+     *
+     * 键盘内切主题、同步等路径可能只改了偏好（键盘侧已调 AppTheme.apply，
+     * 这里再兜底一次，幂等）：不同步时页面按旧明暗渲染、主题开关选中项
+     * 却按新偏好显示，点已选项无反应、像开关点不动。有效明暗真的变了
+     * 时 AppCompat 会重建本页，新实例再同步即为无操作，不会循环。
+     */
+    private fun syncAppTheme() {
+        if (::preferences.isInitialized) AppTheme.apply(preferences.themeMode)
+    }
+
+    /** 重建间隙输入闩锁：willRecreate 后旧实例不接受连点，防误判 */
+    private var recreateLatch = false
+
+    /** 最近一次按下位置（decor 坐标）：主题晕开动画从点击点扩散 */
+    private var lastDownX = -1f
+    private var lastDownY = -1f
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (recreateLatch) return true
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            lastDownX = ev.x
+            lastDownY = ev.y
+        }
+        val handled = super.dispatchTouchEvent(ev)
+        // 点击回调在 super 分发 ACTION_UP 时同步执行、已读到按下点；
+        // 分发完即清，避免无障碍/程序化切换时误用旧触摸坐标
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_UP ||
+            ev.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+        ) {
+            lastDownX = -1f
+            lastDownY = -1f
+        }
+        return handled
+    }
+
+    /** 切换前截旧画面存入待播放（跨夜间模式重建时由新实例 render 后播放） */
+    private fun captureThemeReveal(): Boolean {
+        val decor = window.decorView as? android.view.ViewGroup ?: return false
+        pendingThemeReveal?.snapshot?.recycle()
+        pendingThemeReveal = PendingThemeReveal(
+            snapshot = com.board.ime.ui.ThemeReveal.capture(decor),
+            centerX = lastDownX,
+            centerY = lastDownY,
+            owner = this,
+            sectionName = section.name,
+            capturedAtMs = android.os.SystemClock.uptimeMillis(),
+        )
+        return true
+    }
+
+    /** 无重建时立即播放；有重建时留给新实例（owner 不同才播，见 render） */
+    private fun playThemeRevealIfNoRecreate(willRecreate: Boolean) {
+        if (willRecreate) return
+        val pending = pendingThemeReveal ?: return
+        pendingThemeReveal = null
+        val decor = window.decorView as? android.view.ViewGroup
+        if (decor != null) {
+            com.board.ime.ui.ThemeReveal.play(decor, pending.snapshot, pending.centerX, pending.centerY)
+        } else {
+            pending.snapshot?.recycle()
+        }
+    }
+
     private fun render() {
-        val restoreScroll = currentScroll?.scrollY ?: 0
+        // 整页重建前先收割未保存输入；登记表清空，旧控件（尤其切到
+        // 另一组字段后脱离页面的）不能在下次收割时把草稿复活回来
+        captureDrafts()
+        draftFields.clear()
+        val restoreScroll = currentScroll?.scrollY ?: pendingScrollY ?: 0
+        pendingScrollY = null
+        // 本实例截的快照若已过期还没被播放（误判重建 / 重建没发生），
+        // 立即回收，不让整屏 Bitmap 在静态字段里滞留到页面销毁
+        pendingThemeReveal?.takeIf {
+            it.owner === this &&
+                android.os.SystemClock.uptimeMillis() - it.capturedAtMs >= 2_000L
+        }?.let { stale ->
+            pendingThemeReveal = null
+            stale.snapshot?.recycle()
+        }
         setContentView(buildScreen())
+        // 夜间模式重建后的新实例：旧主题快照从点击点晕开到新主题
+        pendingThemeReveal?.takeIf {
+            it.owner !== this && it.sectionName == section.name
+        }?.let { pending ->
+            pendingThemeReveal = null
+            val decor = window.decorView as? android.view.ViewGroup
+            val fresh = android.os.SystemClock.uptimeMillis() - pending.capturedAtMs < 2_000L
+            if (decor != null && fresh) {
+                // 同步挂覆盖层（动画内部等首帧再扩散），新主题不闪现
+                com.board.ime.ui.ThemeReveal.play(
+                    decor, pending.snapshot, pending.centerX, pending.centerY,
+                )
+            } else {
+                pending.snapshot?.recycle()
+            }
+        }
         if (restoreScroll > 0) {
             currentScroll?.post { currentScroll?.scrollTo(0, restoreScroll) }
+        }
+        // 重建后把焦点还给正在编辑的字段（选区已在登记时恢复）
+        pendingFocusKey?.let { key ->
+            pendingFocusKey = null
+            draftFields[key]?.edit?.post { draftFields[key]?.edit?.requestFocus() }
         }
     }
 
@@ -262,6 +543,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
 
         val scroll = android.widget.ScrollView(this).apply {
+            id = R.id.settings_section_scroll
             isVerticalScrollBarEnabled = false
             addView(SettingsUi.screen(this@SettingsSectionActivity))
         }
@@ -286,11 +568,14 @@ class SettingsSectionActivity : AppCompatActivity() {
             }
         }
         if (!showLogs && section == SettingsSection.APPEARANCE) {
-            // 外观页：上半屏滚动设置项，下半屏常驻键盘预览（边调边看）
+            // 外观页：滚动设置项占剩余高度，底部键盘预览只占键盘本体高度贴底
             root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             root.addView(
                 buildAppearancePreview(),
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
             )
         } else {
             root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -321,7 +606,8 @@ class SettingsSectionActivity : AppCompatActivity() {
         val screenWidthPx = ((if (landscape) display.heightPixels else display.widthPixels) * scale).roundToInt()
         val screenHeightPx = ((if (landscape) display.widthPixels else display.heightPixels) * scale).roundToInt()
         previewFloating = floating
-        previewKeyboardLift = true
+        // 预览不带键盘抬升留白：键区贴底，底部不留一层空背景
+        previewKeyboardLift = false
         previewScreenWidthPx = screenWidthPx
         previewScreenHeightPx = screenHeightPx
 
@@ -358,8 +644,7 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
         val previewWidth = if (floating) previewMetrics.widthPx else screenWidthPx
 
-        // 下半屏常驻：标题钉在顶部，键盘预览钉在底部（贴底）。
-        // 调键盘高度时，键盘底部始终贴住屏幕底、向上生长，不会出现「下面越来越空」。
+        // dock 只包裹键盘本体高度，键盘贴底；调高度时向上生长。
         val dock = android.widget.FrameLayout(this)
 
         dock.addView(
@@ -389,6 +674,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 this,
                 "联想词",
                 preferences.associationEnabled,
+                subtitle = "上屏后预测下一个词；邮箱域名补全不受此开关影响",
                             ) { enabled -> preferences.associationEnabled = enabled },
         )
         content.addView(SettingsUi.cardView(this, association))
@@ -429,17 +715,74 @@ class SettingsSectionActivity : AppCompatActivity() {
             },
         )
         shuangpin.addView(SettingsUi.divider(this))
-        // 模糊音：单一总开关，要开全开、要关全关
+        // 模糊音：单一总开关。生效范围如实标注——只对全拼 / 双拼生效；
+        // 九键的数字编码与日语罗马字没有模糊音 / 导入中文词库（简繁在九键可用、日语不适用）。
+        // 关闭后简拼仍保留，拼写 / 按键纠错一并关闭。
         shuangpin.addView(
             SettingsUi.switchRow(
                 this,
                 "模糊音",
                 preferences.fuzzyEnabled,
-                            ) { checked ->
+                subtitle = "全拼 / 双拼生效；九键暂不支持模糊音与导入词库，日语不适用。" +
+                    "关闭后简拼仍可用，拼写纠错一并关闭。",
+            ) { checked ->
                 preferences.fuzzyEnabled = checked
             },
         )
+        shuangpin.addView(SettingsUi.divider(this))
+        // Rime 部署失败重试：重写方案配置 + 全量部署 + 按当前键盘重开会话。
+        // 部署在后台线程，按钮在完成前禁用，避免重复点并发部署。
+        lateinit var redeployButton: View
+        redeployButton = SettingsUi.button(this, "重新部署 Rime") {
+            redeployRime(redeployButton)
+        }
+        shuangpin.addView(redeployButton)
+        shuangpin.addView(
+            SettingsUi.hint(
+                this,
+                "改了双拼 / 模糊音 / 简繁后候选没变化，或中文引擎初始化失败时，点这里重新部署。",
+            ),
+        )
         content.addView(SettingsUi.cardView(this, shuangpin))
+    }
+
+    /** 设置层手动重试 Rime 部署（与输入法启动路径同一套顺序：写配置 → 部署 → 开会话） */
+    private fun redeployRime(button: View) {
+        button.isEnabled = false
+        Toast.makeText(this, "正在重新部署 Rime…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            // 与输入法种类切换同一把锁 + 同一门控：部署期按键排队，
+            // 不并发关会话；门控结束服务回填 lastKnownSchema
+            val ok = RimeDeployCoordinator.withDeploy {
+                withContext(Dispatchers.IO) {
+                    try {
+                        if (!RimeRuntime.isReady) {
+                            RimeRuntime.initialize(applicationContext, BuildConfig.VERSION_NAME)
+                        }
+                        dictionaryRepository.syncRimeSchemaConfig()
+                        val schema = when (preferences.keyboardKind) {
+                            KeyboardKind.T9 -> RimeRuntime.T9_SCHEMA
+                            KeyboardKind.JAPANESE -> RimeRuntime.JP_SCHEMA
+                            KeyboardKind.QWERTY -> preferences.shuangpin.schemaId
+                        }
+                        RimeRuntime.applySchemaChange(schema)
+                    } catch (throwable: Throwable) {
+                        if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+                        false
+                    }
+                }
+            }
+            button.isEnabled = true
+            Toast.makeText(
+                this@SettingsSectionActivity,
+                if (ok) {
+                    "Rime 重新部署完成"
+                } else {
+                    "Rime 部署失败${RimeRuntime.lastError?.let { "：$it" }.orEmpty()}，可再次点击重试"
+                },
+                Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     // ---------------------------------------------------------------- 外观
@@ -491,10 +834,42 @@ class SettingsSectionActivity : AppCompatActivity() {
                 listOf("跟随系统", "浅色", "深色"),
                 preferences.themeMode.ordinal,
             ) { index ->
-                preferences.themeMode = ThemeMode.entries[index]
-                // 让设置页本身也切到对应夜间模式（会重建 Activity；键盘颜色由 KeyboardTheme 单独解析）
-                AppTheme.apply(preferences.themeMode)
-                render()
+                val target = ThemeMode.entries[index]
+                if (target != preferences.themeMode) {
+                    captureThemeReveal()
+                    // 是否重建只认**有效明暗**是否变化，不认夜间模式枚举：
+                    // 跟随系统（系统浅）→ 浅色、浅色 → 跟随系统（系统浅）等
+                    // 枚举变了但明暗没变，AppCompat 不重建；旧判法误判重建，
+                    // 快照既不播放也不回收、整屏滞留。明暗不变时走硬切 +
+                    // 立即播放晕开（playThemeRevealIfNoRecreate(false)）。
+                    val currentDark = (resources.configuration.uiMode and
+                        android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                        android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    val systemNight = (android.content.res.Resources.getSystem()
+                        .configuration.uiMode and
+                        android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                        android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    val willRecreate = themeWillRecreate(currentDark, target, systemNight)
+                    preferences.themeMode = target
+                    if (willRecreate) {
+                        // 重建间隙闩锁输入且不 render 旧实例，连点不误判；
+                        // 若重建没发生（误判），800ms 后解闩并补 render+晕开
+                        recreateLatch = true
+                        window.decorView.postDelayed({
+                            if (recreateLatch && !isDestroyed) {
+                                recreateLatch = false
+                                render()
+                                playThemeRevealIfNoRecreate(willRecreate = false)
+                            }
+                        }, 800L)
+                    }
+                    // 让设置页本身也切到对应夜间模式（会重建 Activity；键盘颜色由 KeyboardTheme 单独解析）
+                    AppTheme.apply(preferences.themeMode)
+                    if (!willRecreate) {
+                        render()
+                        playThemeRevealIfNoRecreate(willRecreate = false)
+                    }
+                }
             },
         )
         content.addView(SettingsUi.cardView(this, theme))
@@ -557,9 +932,11 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
         colors.addView(
             SettingsUi.button(this, "恢复默认外观") {
+                val captured = captureThemeReveal()
                 settingsRepository.resetAppearance()
                 Toast.makeText(this, "外观已恢复默认", Toast.LENGTH_SHORT).show()
                 render()
+                if (captured) playThemeRevealIfNoRecreate(willRecreate = false)
             },
         )
         content.addView(SettingsUi.cardView(this, colors))
@@ -681,9 +1058,11 @@ class SettingsSectionActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
+                val captured = palette != settingsRepository.palette && captureThemeReveal()
                 paletteStripScrollX = paletteStripView?.scrollX ?: 0
                 settingsRepository.palette = palette
                 render()
+                if (captured) playThemeRevealIfNoRecreate(willRecreate = false)
             }
         }
         val content = LinearLayout(this).apply {
@@ -975,8 +1354,16 @@ class SettingsSectionActivity : AppCompatActivity() {
      * 选色器（参考开源 HSV 色轮的经典做法）：色轮选色相/饱和度 + 明度滑杆 +
      * 一排预设色卡 + 十六进制读数（点读数可手输）。确定才落盘，取消不改。
      */
-    private fun pickColor(target: AppearanceColor, current: Int?, theme: KeyboardTheme) {
+    private fun pickColor(
+        target: AppearanceColor,
+        current: Int?,
+        theme: KeyboardTheme,
+        restoredHexText: String? = null,
+    ) {
         val initial = current ?: defaultColorOf(target, theme)
+        // 登记打开状态：重建时按目标 + 已选颜色重开，未保存选色不丢
+        openColorTarget = target
+        openColorValue = initial
         val wheel = ColorWheelView(this).apply {
             color = initial
             layoutParams = LinearLayout.LayoutParams(
@@ -999,6 +1386,7 @@ class SettingsSectionActivity : AppCompatActivity() {
             isClickable = true
         }
         fun syncFromWheel(picked: Int) {
+            openColorValue = picked
             preview.background = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL
                 setColor(picked)
@@ -1065,7 +1453,7 @@ class SettingsSectionActivity : AppCompatActivity() {
             addView(currentRow)
         }
 
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(target.label)
             .setView(container)
             .setNeutralButton("恢复默认") { _, _ ->
@@ -1078,19 +1466,47 @@ class SettingsSectionActivity : AppCompatActivity() {
                 render()
             }
             .show()
+        dialog.setOnDismissListener {
+            // 正常关闭（确定 / 取消 / 恢复默认）清打开状态，不再重开；
+            // 重建销毁时状态已进 Bundle，清旧实例字段无影响
+            if (openColorTarget == target) {
+                openColorTarget = null
+                openHexText = null
+            }
+        }
+        // 重建前手输 hex 对话框开着：连同已输入文本一起恢复
+        if (restoredHexText != null) {
+            promptHexColor(target, wheel.color, restoredText = restoredHexText) { picked ->
+                wheel.color = picked
+                syncFromWheel(picked)
+            }
+        }
     }
 
     private fun promptHexColor(
         target: AppearanceColor,
         initial: Int,
+        restoredText: String? = null,
         onPicked: (Int) -> Unit,
     ) {
         val input = EditText(this).apply {
+            id = R.id.settings_field_hex_color
             hint = "#RRGGBB"
-            setText("#%06X".format(0xFFFFFF and initial))
+            setText(restoredText ?: "#%06X".format(0xFFFFFF and initial))
             setSingleLine(true)
+            setSelection(text?.length ?: 0)
         }
-        MaterialAlertDialogBuilder(this)
+        // 登记打开状态与实时文本：重建时连同已输入内容一起恢复
+        openHexText = input.text?.toString().orEmpty()
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                openHexText = s?.toString().orEmpty()
+            }
+
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("${target.label} · 自定义颜色")
             .setView(input)
             .setNegativeButton("取消", null)
@@ -1103,28 +1519,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                 }
             }
             .show()
-    }
-
-    private fun promptHexColor(target: AppearanceColor, initial: Int) {
-        val input = EditText(this).apply {
-            hint = "#RRGGBB"
-            setText("#%06X".format(0xFFFFFF and initial))
-            setSingleLine(true)
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("${target.label} · 自定义颜色")
-            .setView(input)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确定") { _, _ ->
-                val parsed = parseHexColor(input.text?.toString().orEmpty())
-                if (parsed == null) {
-                    Toast.makeText(this, "格式不对，请用 #RRGGBB", Toast.LENGTH_SHORT).show()
-                } else {
-                    settingsRepository.setColor(target, parsed)
-                    render()
-                }
-            }
-            .show()
+        dialog.setOnDismissListener { openHexText = null }
     }
 
     /** 接受 `#RRGGBB` / `RRGGBB`（大小写均可） */
@@ -1395,10 +1790,21 @@ class SettingsSectionActivity : AppCompatActivity() {
             SettingsUi.switchRow(
                 this,
                 "汉字与字母 / 数字之间自动加空格",
-                preferences.autoSpaceLetters && preferences.autoSpaceDigits,
+                // 底层字母 / 数字是两个开关，半开（旧设置 / 同步）时不能显示关闭却实际生效
+                AutoSpaceSwitch.checked(
+                    preferences.autoSpaceLetters,
+                    preferences.autoSpaceDigits,
+                ),
+                subtitle = AutoSpaceSwitch.subtitle(
+                    preferences.autoSpaceLetters,
+                    preferences.autoSpaceDigits,
+                ),
             ) {
+                val wasHalfOpen = preferences.autoSpaceLetters != preferences.autoSpaceDigits
                 preferences.autoSpaceLetters = it
                 preferences.autoSpaceDigits = it
+                // 只有半开说明需要刷新时才重建页面，正常开关不打断滚动位置
+                if (wasHalfOpen) render()
             },
         )
         habits.addView(SettingsUi.divider(this))
@@ -1516,6 +1922,11 @@ class SettingsSectionActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // 非配置变更的销毁（用户离开）：清掉待播放快照防静态持有大图；重建时保留给新实例
+        if (!isChangingConfigurations && pendingThemeReveal?.owner === this) {
+            pendingThemeReveal?.snapshot?.recycle()
+            pendingThemeReveal = null
+        }
         libraryPanel?.release()
         libraryPanel = null
         super.onDestroy()
@@ -1793,7 +2204,12 @@ class SettingsSectionActivity : AppCompatActivity() {
         value.text = "正在生成词典配置并部署…（大词库可能需要一会儿）"
         lifecycleScope.launch {
             val (ready, total) = withContext(Dispatchers.IO) {
-                runCatching { dictionaryRepository.deployImportedSources() }.getOrDefault(0 to 0)
+try {
+                    dictionaryRepository.deployImportedSources()
+                } catch (throwable: Throwable) {
+                    if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+                    0 to 0
+                }
             }
             Toast.makeText(
                 this@SettingsSectionActivity,
@@ -1902,7 +2318,7 @@ class SettingsSectionActivity : AppCompatActivity() {
                     val stream = contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("无法打开导出文件")
                     stream.use { it.write(content.toByteArray()) }
-                    dictionaryRepository.exportCount(pendingExportScope)
+                    dictionaryRepository.exportCount(pendingExportScope, pendingExportFormat)
                 }
             }
             outcome.fold(
@@ -2094,6 +2510,13 @@ class SettingsSectionActivity : AppCompatActivity() {
         val (userLayout, userEdit) = SettingsUi.textField(this, "用户名", config.username)
         val (passLayout, passEdit) = SettingsUi.textField(this, "密码", config.password, password = true)
         val (dirLayout, dirEdit) = SettingsUi.textField(this, "同步目录", config.syncDir)
+        registerDraftField(DRAFT_WEBDAV_URL, urlEdit, config.baseUrl, R.id.settings_field_webdav_url)
+        registerDraftField(DRAFT_WEBDAV_USER, userEdit, config.username, R.id.settings_field_webdav_user)
+        registerDraftField(
+            DRAFT_WEBDAV_PASSWORD, passEdit, config.password,
+            R.id.settings_field_webdav_password,
+        )
+        registerDraftField(DRAFT_WEBDAV_DIR, dirEdit, config.syncDir, R.id.settings_field_webdav_dir)
         listOf(urlLayout, userLayout, passLayout, dirLayout).forEach { configCard.addView(it) }
         configCard.addView(
             SettingsUi.buttonRow(
@@ -2148,7 +2571,22 @@ class SettingsSectionActivity : AppCompatActivity() {
         contentCard.addView(SettingsUi.heading(this, "同步内容"))
         SyncContent.entries.forEach { item ->
             contentCard.addView(
-                SettingsUi.switchRow(this, item.label, preferences.isEnabled(item)) { checked ->
+                SettingsUi.switchRow(
+                    this,
+                    item.label,
+                    preferences.isEnabled(item),
+                    // 如实标注每个开关实际控制的范围；主题 / 键盘设置尚未接入同步，
+                    // 开关暂不生效，不能让用户以为打开了就会同步
+                    subtitle = when (item) {
+                        com.board.ime.sync.SyncContent.USER_DICTIONARY ->
+                            "固定词 + 屏蔽词（自定义词由「自定义词」开关单独控制）"
+                        com.board.ime.sync.SyncContent.CUSTOM_WORD -> "仅自定义词"
+                        com.board.ime.sync.SyncContent.THEME,
+                        com.board.ime.sync.SyncContent.KEYBOARD_SETTINGS ->
+                            "尚未接入同步，此开关暂不生效"
+                        else -> null
+                    },
+                ) { checked ->
                     preferences.setEnabled(item, checked)
                     SyncEngineHolder.get(this).saveConfig(SyncEngineHolder.get(this).loadConfig())
                 },
@@ -2245,6 +2683,14 @@ class SettingsSectionActivity : AppCompatActivity() {
         if (current.kind == com.board.ime.translation.TranslationProviderKind.BAIDU) {
             val (appIdLayout, appIdEdit) = SettingsUi.textField(this, "APPID（数字）", current.appId)
             val (secretLayout, secretEdit) = SettingsUi.textField(this, "密钥", current.secret, password = true)
+            registerDraftField(
+                DRAFT_BAIDU_APP_ID, appIdEdit, current.appId,
+                R.id.settings_field_baidu_app_id,
+            )
+            registerDraftField(
+                DRAFT_BAIDU_SECRET, secretEdit, current.secret,
+                R.id.settings_field_baidu_secret,
+            )
             card.addView(appIdLayout)
             card.addView(secretLayout)
             card.addView(
@@ -2289,6 +2735,18 @@ class SettingsSectionActivity : AppCompatActivity() {
                 password = true,
             )
             val (modelLayout, modelEdit) = SettingsUi.textField(this, "模型名", current.model)
+            registerDraftField(
+                DRAFT_OPENAI_BASE_URL, baseEdit, current.baseUrl,
+                R.id.settings_field_openai_base_url,
+            )
+            registerDraftField(
+                DRAFT_OPENAI_API_KEY, keyEdit, current.apiKey,
+                R.id.settings_field_openai_api_key,
+            )
+            registerDraftField(
+                DRAFT_OPENAI_MODEL, modelEdit, current.model,
+                R.id.settings_field_openai_model,
+            )
             card.addView(baseLayout)
             card.addView(keyLayout)
             card.addView(modelLayout)
@@ -2328,6 +2786,11 @@ class SettingsSectionActivity : AppCompatActivity() {
             SettingsUi.button(this, "清空凭据") {
                 confirmAction("清空凭据？", "已保存的翻译凭据将被删除。", "清空") {
                     store.clear()
+                    // 两组字段的草稿一并丢弃，已删密钥不能被草稿复活
+                    discardDrafts(
+                        DRAFT_BAIDU_APP_ID, DRAFT_BAIDU_SECRET,
+                        DRAFT_OPENAI_BASE_URL, DRAFT_OPENAI_API_KEY, DRAFT_OPENAI_MODEL,
+                    )
                     Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
                     render()
                 }
@@ -2605,24 +3068,55 @@ class SettingsSectionActivity : AppCompatActivity() {
         learned.addView(SettingsUi.heading(this, "学习词同步自检"))
         val info = SettingsUi.value(this, "点击下面的按钮，把 librime 学习记录导出成同步模型看看")
         learned.addView(info)
-        learned.addView(
-            SettingsUi.button(this, "导出学习词（同步模型）") {
-                val records = LearnedWordBridge.parseUserDictText(exportLearnedText())
-                info.text = "共 ${records.size} 条（前 3 条：" +
-                    records.take(3).joinToString { "${it.word}/${it.code.orEmpty()}×${it.frequency}" } + "）"
-            },
-        )
+        val exportButton = SettingsUi.button(this, "导出学习词（同步模型）") {}
+        exportButton.setOnClickListener {
+            // 导出要等部署串行锁（大词库部署可达数分钟），绝不在主线程
+            // 同步等，否则设置页冻死直至 ANR；异步导出 + 进度/结果回调
+            exportButton.isEnabled = false
+            info.text = "导出中…（若正在部署词库需排队等待）"
+            lifecycleScope.launch {
+                try {
+                    val records = withContext(Dispatchers.IO) {
+                        val text = exportLearnedText()
+                            ?: throw IllegalStateException("导出无结果（Rime 未就绪或导出失败）")
+                        LearnedWordBridge.parseUserDictText(text)
+                    }
+                    info.text = "共 ${records.size} 条（前 3 条：" +
+                        records.take(3).joinToString { "${it.word}/${it.code.orEmpty()}×${it.frequency}" } + "）"
+                } catch (throwable: Throwable) {
+                    if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+                    // 解析/导出异常不崩设置页，按钮恢复可重试
+                    info.text = "导出失败：${throwable.message ?: throwable.javaClass.simpleName}"
+                } finally {
+                    exportButton.isEnabled = true
+                }
+            }
+        }
+        learned.addView(exportButton)
         content.addView(SettingsUi.cardView(this, learned))
     }
 
-    private fun exportLearnedText(): String {
-        val dir = RimeRuntime.userDataDir() ?: return ""
-        val file = java.io.File(dir, "board_learned_debug.txt")
+    /** 导出文本；null 表示导出失败（与「真的 0 条」区分，不误报） */
+    private fun exportLearnedText(): String? {
+        val dir = RimeRuntime.userDataDir() ?: return null
+        // 唯一临时名：Activity 重建后新旧两路导出并发不写同一文件互删
+        val file = try {
+            java.io.File.createTempFile("board_learned_debug_", ".txt", dir)
+        } catch (throwable: Throwable) {
+            if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+            return null
+        }
         return try {
             val count = RimeRuntime.exportUserDict(file)
-            if (count > 0 && file.exists()) file.readText() else ""
+            when {
+                count < 0 -> null
+                count == 0 -> ""
+                file.exists() -> file.readText()
+                else -> null
+            }
         } catch (throwable: Throwable) {
-            ""
+            if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+            null
         } finally {
             file.delete()
         }
@@ -2660,8 +3154,39 @@ class SettingsSectionActivity : AppCompatActivity() {
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        /** 主题晕开待播放快照：跨夜间模式 Activity 重建传递，播完即清 */
+        private var pendingThemeReveal: PendingThemeReveal? = null
+
         const val EXTRA_SECTION = "section"
         const val EXTRA_SHOW_LOGS = "show_logs"
+
+        // 未保存输入草稿的字段 key（与 ids.xml 的稳定 id 一一对应）
+        private const val DRAFT_WEBDAV_URL = "webdav_url"
+        private const val DRAFT_WEBDAV_USER = "webdav_user"
+        private const val DRAFT_WEBDAV_PASSWORD = "webdav_password"
+        private const val DRAFT_WEBDAV_DIR = "webdav_dir"
+        private const val DRAFT_BAIDU_APP_ID = "baidu_app_id"
+        private const val DRAFT_BAIDU_SECRET = "baidu_secret"
+        private const val DRAFT_OPENAI_BASE_URL = "openai_base_url"
+        private const val DRAFT_OPENAI_API_KEY = "openai_api_key"
+        private const val DRAFT_OPENAI_MODEL = "openai_model"
+
+        // onSaveInstanceState 键
+        private const val STATE_DRAFT_KEYS = "draft_keys"
+        private const val STATE_DRAFT_TEXTS = "draft_texts"
+        private const val STATE_DRAFT_SEL_START = "draft_sel_start"
+        private const val STATE_DRAFT_SEL_END = "draft_sel_end"
+        private const val STATE_SCROLL_Y = "scroll_y"
+        private const val STATE_PALETTE_SCROLL_X = "palette_scroll_x"
+        private const val STATE_GEOMETRY_SCOPE = "geometry_scope"
+        private const val STATE_SHOW_LOGS = "show_logs_state"
+        private const val STATE_IMPORT_FORMAT = "import_format"
+        private const val STATE_EXPORT_SCOPE = "export_scope"
+        private const val STATE_EXPORT_FORMAT = "export_format"
+        private const val STATE_FOCUS_KEY = "focus_key"
+        private const val STATE_COLOR_TARGET = "color_target"
+        private const val STATE_COLOR_VALUE = "color_value"
+        private const val STATE_HEX_TEXT = "hex_text"
 
         /** UI 等待同步的最长时间：到点就结束「同步中」，后台任务不取消 */
         private const val SYNC_UI_TIMEOUT_MS = 180_000L
@@ -2683,3 +3208,31 @@ class SettingsSectionActivity : AppCompatActivity() {
         )
     }
 }
+
+private data class PendingThemeReveal(
+    val snapshot: com.board.ime.ui.ThemeReveal.Snapshot?,
+    val centerX: Float,
+    val centerY: Float,
+    val owner: Any,
+    val sectionName: String,
+    val capturedAtMs: Long,
+)
+
+/** 主题模式在当前系统明暗下的有效明暗（纯函数，便于单测） */
+internal fun effectiveThemeDark(mode: ThemeMode, systemNight: Boolean): Boolean =
+    when (mode) {
+        ThemeMode.SYSTEM -> systemNight
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+
+/**
+ * 切到 [target] 是否会让 AppCompat 因 uiMode 变化重建 Activity：
+ * 只看有效明暗是否变化。枚举变了但有效明暗不变（如系统浅色时
+ * 跟随系统 → 浅色）不重建，快照应立即播放而不是留待新实例。
+ */
+internal fun themeWillRecreate(
+    currentDark: Boolean,
+    target: ThemeMode,
+    systemNight: Boolean,
+): Boolean = effectiveThemeDark(target, systemNight) != currentDark

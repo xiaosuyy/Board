@@ -43,6 +43,18 @@ class InputController(
     var editorInfo: EditorInfo? = null
         private set
 
+    init {
+        // 英文中段编辑尾随空格：把光标后字符透传给拉丁引擎
+        val provider: () -> Char? = {
+            runCatching { inputConnection?.getTextAfterCursor(1, 0)?.firstOrNull() }.getOrNull()
+        }
+        when (val e = engine) {
+            is com.board.ime.engine.BasicEngine -> e.nextCharProvider = provider
+            is com.board.ime.engine.RimeEngine -> e.nextCharProvider = provider
+            else -> Unit
+        }
+    }
+
     /** 状态变化回调，由输入法服务用来刷新键盘与候选栏 */
     var onStateChanged: (() -> Unit)? = null
 
@@ -90,8 +102,16 @@ class InputController(
     /** 上一个上屏的词（联想的学习上下文与预测起点） */
     private var lastAssociatedToken: String? = null
 
+    /** 联想展示时的光标锚点：首次选区回调记下上屏后位置，之后光标移走即失效 */
+    private var associationAnchorSelection: Int? = null
+
     /** 当前待展示的联想词（无组词、引擎无候选时填充候选栏） */
     private var associationWords: List<String> = emptyList()
+        set(value) {
+            field = value
+            // 新一组联想（或清空）后旧锚点作废，等下一次选区回调重新记锚
+            associationAnchorSelection = null
+        }
 
     /** 当前输入框是否允许联想（密码 / 邮箱 / 网址 / 无联想 / 禁止个性化学习时关闭） */
     private var associationAllowed: Boolean = true
@@ -106,6 +126,12 @@ class InputController(
     private fun clearAssociation() {
         associationWords = emptyList()
         lastAssociatedToken = null
+    }
+
+    /** 光标移动/切层/退格后双击空格计时失效，避免在别处误补句号 */
+    private fun invalidateDoubleSpace() {
+        lastPlainSpaceAt = 0L
+        lastCandidatePickSpaceAt = 0L
     }
 
     /** 每点一个符号（符号层）通知一次，由服务记录「最近使用符号」 */
@@ -131,12 +157,26 @@ class InputController(
         val display: String,
         val commit: String,
         val committedChars: Int,
+        /** 原文已删、译文上屏失败后的重试：不再按原文新鲜度拦截 */
+        val retryAfterDelete: Boolean = false,
     )
 
     var liveTranslation: LiveTranslation? = null
         private set
 
+    /** 刚上屏的译文原文：服务若把译文本身再当原文注入，忽略，避免重复翻译 */
+    private var lastCommittedTranslation: String? = null
+
     fun setLiveTranslation(value: LiveTranslation?) {
+        // 隐私门兜底：密码 / 邮箱 / 网址 / 无联想 / 禁止个性化学习框永不展示（更不外发）译文
+        if (value != null && injectedCandidatesBlocked) {
+            if (liveTranslation != null) { liveTranslation = null; notifyStateChanged() }
+            return
+        }
+        if (value != null && value.source == lastCommittedTranslation) {
+            if (liveTranslation != null) { liveTranslation = null; notifyStateChanged() }
+            return
+        }
         if (liveTranslation == value) return
         liveTranslation = value
         notifyStateChanged()
@@ -157,19 +197,37 @@ class InputController(
     /** 当前输入框是否密码类（本次会话据此关学习 / 联想并强制英文） */
     private var passwordEditor = false
 
-    /** 当前输入框声明 NO_SUGGESTIONS（自定义 / 智能候选同样关闭） */
+    /** 当前输入框声明 NO_SUGGESTIONS（只关联想/注入候选/学习，基本拼音候选照常） */
     private var noSuggestionsEditor = false
+
+    /** 当前输入框声明禁止个性化学习：只关学习与注入候选，基本拼音候选照常 */
+    private var noPersonalizedLearning = false
 
     /** 本次会话实际可用的字母层：密码框恒英文，用户偏好 letterMode 不被改写 */
     private val effectiveLetterMode: InputMode
         get() = if (passwordEditor) InputMode.ENGLISH else letterMode
 
-    /** 自定义 / 智能候选是否被隐私门关闭 */
+    /**
+     * 自定义 / 智能 / emoji / 译文等注入候选是否被隐私门关闭。
+     *
+     * 邮箱 / 网址框与密码 / 无联想 / 禁止个性化学习同门：注入候选不展示、
+     * 不抢空格 / 回车，学习词 / 最近符号 / emoji 最近也不记账，译模式
+     * 不读取更不外发当前行。基本拼音 / 英文组词候选与邮箱域名补全不受影响
+     * （域名补全单独走 [emailDomainBlocked]）。
+     */
     private val injectedCandidatesBlocked: Boolean
-        get() = passwordEditor || noSuggestionsEditor
+        get() = passwordEditor || emailOrUrlEditor || noSuggestionsEditor ||
+            noPersonalizedLearning
 
-    /** 当前输入框是否邮箱 / 网址类（关英文联想，避免把邮箱地址当单词纠错） */
+    /** 邮箱域名补全是否被关：邮箱框本身正是它的主场，只认密码 / 无联想 / 禁止学习 */
+    private val emailDomainBlocked: Boolean
+        get() = passwordEditor || noSuggestionsEditor || noPersonalizedLearning
+
+    /** 当前输入框是否邮箱 / 网址类（关英文联想与全部注入候选，避免把地址当正文处理） */
     private var emailOrUrlEditor = false
+
+    /** 当前输入框是否数字/电话类：符号页底行 123 回九宫格而非横排数字层 */
+    private var numberLikeEditor = false
 
     /** 上次「普通空格上屏」的时间（双击空格判句号用） */
     private var lastPlainSpaceAt = 0L
@@ -192,6 +250,9 @@ class InputController(
 
         /** 自定义词（排第一）：空格 / 回车应选它，而不是引擎首选 */
         data class Custom(val commit: String) : DisplayAction
+
+        /** 智能候选（日期 / 时间 / 表达式结果）：排首位时空格可选它 */
+        data class Smart(val commit: String) : DisplayAction
         data object LiveTranslation : DisplayAction
 
         /** 联想词：上屏后预测的下一个词，点选直接上屏并链式给出下一组联想 */
@@ -207,6 +268,12 @@ class InputController(
     /** 与当前 [candidates] 一一对应的动作：点第几个候选时是选引擎词还是直接上屏 */
     private var displayActions: List<DisplayAction> = emptyList()
 
+    /** 最近一次渲染的候选快照：点选按快照下标执行，不重建，避免与用户所见错位 */
+    private var snapshotCandidates: List<Candidate>? = null
+    private var snapshotActions: List<DisplayAction> = emptyList()
+
+    private fun invalidateSnapshot() { snapshotCandidates = null; snapshotActions = emptyList() }
+
     /**
      * 拆解选词状态（展开面板点音节段进入）。非空时组词区显示混合串
      * （已选汉字 + 未选拼音），候选只针对焦点段。
@@ -218,6 +285,9 @@ class InputController(
 
     /** 最近一次拆解选词选中的段下标（返回图标重选该段用） */
     private var lastPickedSegment: Int? = null
+
+    /** 已选段点按重开前的已选文本：再次点该段可恢复，不必重选 */
+    private var reopenedSegmentRestore: Pair<Int, String>? = null
 
     /** 拆解选词是否可用（全拼中文；双拼 preedit 与原始键位不一致，不支持） */
     var segmentSelectionSupported: (() -> Boolean)? = null
@@ -276,7 +346,10 @@ class InputController(
      * 表达式模式（v1+2*3）下只显示计算结果。
      */
     val candidates: List<Candidate>
-        get() = buildCandidates()
+        get() = buildCandidates().also {
+            snapshotCandidates = it
+            snapshotActions = displayActions
+        }
 
     private fun buildCandidates(): List<Candidate> {
         if (segmentSelection != null) {
@@ -286,17 +359,32 @@ class InputController(
         val exp = expression
         if (exp != null) {
             val suggestions = smartSuggestions(exp)
-            displayActions = suggestions.map { DisplayAction.Direct(it.commit) }
+            displayActions = suggestions.map { DisplayAction.Smart(it.commit) }
             return suggestions.map { Candidate(text = it.display) }
         }
 
         val base = engine.candidates()
-        val translation = liveTranslation
+        val translation = if (injectedCandidatesBlocked) null else liveTranslation
         val custom = if (injectedCandidatesBlocked) emptyList()
         else customSuggest?.invoke(engine.composing.toString()).orEmpty()
 
         val out = ArrayList<Candidate>(base.size + custom.size + 6)
         val actions = ArrayList<DisplayAction>(base.size + custom.size + 6)
+
+        // 邮箱域名补全接管时域名排第一（空格选首选与显示一致），自定义词随后
+        val emailDomains = emailDomainSuggestions()
+        if (emailDomains.isNotEmpty()) {
+            emailDomains.forEach { domain ->
+                out += Candidate(text = domain)
+                actions += DisplayAction.EmailDomain(domain, emailSuffixLength)
+            }
+            custom.forEach { suggestion ->
+                out += Candidate(text = suggestion.display)
+                actions += DisplayAction.Custom(suggestion.commit)
+            }
+            displayActions = actions
+            return out
+        }
 
         // 命中的自定义词排第一（用户显式定义的词优先于词库）
         custom.forEach { suggestion ->
@@ -304,18 +392,12 @@ class InputController(
             actions += DisplayAction.Custom(suggestion.commit)
         }
 
-        // 邮箱域名补全：正在打 xxx@ 后缀时，域名候选接管候选栏（优先于普通英文补全）
-        val emailDomains = emailDomainSuggestions()
-        if (emailDomains.isNotEmpty()) {
-            emailDomains.forEach { domain ->
-                out += Candidate(text = domain)
-                actions += DisplayAction.EmailDomain(domain, emailSuffixLength)
-            }
-            displayActions = actions
-            return out
-        }
-
         if (base.isEmpty()) {
+            // 引擎无候选时智能候选（日期/时间）仍应显示
+            smartSuggestions(engine.composing.toString()).forEach { suggestion ->
+                out += Candidate(text = suggestion.display)
+                actions += DisplayAction.Smart(suggestion.commit)
+            }
             if (translation != null) {
                 // 没有组词（例如整行已上屏）时，译文自己占候选栏
                 out += Candidate(text = translation.display)
@@ -350,7 +432,7 @@ class InputController(
         // 日期 / 时间 / 星期：首选后面紧跟真实值（riqi → 日期、2026年11月14日、2026-11-14）
         smartSuggestions(engine.composing.toString()).forEach { suggestion ->
             out += Candidate(text = suggestion.display)
-            actions += DisplayAction.Direct(suggestion.commit)
+            actions += DisplayAction.Smart(suggestion.commit)
         }
 
         // 其余候选保持引擎顺序：学习词的加成衰减由 librime 用户词典的
@@ -373,6 +455,7 @@ class InputController(
     }
 
     private fun emojiSuggestion(base: List<Candidate>): EmojiCandidate? {
+        if (injectedCandidatesBlocked) return null
         val suggest = emojiSuggest ?: return null
         val head = base.firstOrNull()?.text ?: return null
         if (head.isEmpty()) return null
@@ -389,6 +472,9 @@ class InputController(
 
     private fun smartSuggestions(raw: String): List<SmartCandidate> {
         if (injectedCandidatesBlocked) return emptyList()
+        // 日期/时间/金额命令只在中文语境注入，英文/日语组词不污染补全；
+        // 表达式模式（v 开头）同样走这里，mode 此时为 NUMBER，放行。
+        if (expression == null && mode != InputMode.CHINESE) return emptyList()
         // 缓存只保一小段时间：日期/时间候选不能跨分钟、跨午夜还显示旧值；
         // 同一次组词内的渲染与点选仍拿到同一份结果。
         val now = clock()
@@ -419,9 +505,9 @@ class InputController(
             // 数字 / 电话输入框：九宫格数字盘
             InputMode.NUMBER_PAD -> KeyboardLayouts.numericPad
             InputMode.SYMBOL -> when {
-                symbolPage == 2 -> KeyboardLayouts.symbolsExtra
-                symbolPage == 1 -> KeyboardLayouts.symbolsMore
-                else -> KeyboardLayouts.symbolsMainWithRecent(recentSymbols())
+                symbolPage == 2 -> KeyboardLayouts.symbolsExtraLayout(fromNumericPad = numberLikeEditor)
+                symbolPage == 1 -> KeyboardLayouts.symbolsMoreLayout(fromNumericPad = numberLikeEditor)
+                else -> KeyboardLayouts.symbolsMainWithRecent(recentSymbols(), fromNumericPad = numberLikeEditor)
             }
             // 字母层：九键（中文）用 t9，其余（中文 / 英文 / 日语）用全键盘 letters。
             // 九键切到英文时回全键盘（对齐微信九键），日语本身就是 QWERTY 键位。
@@ -450,7 +536,11 @@ class InputController(
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
-        clearModifiers()
+        reopenedSegmentRestore = null
+        liveTranslation = null
+        lastCommittedTranslation = null
+        invalidateSnapshot()
+        clearModifiers(clearCaps = true)
         if (!keepLayer) {
             // 重新进入输入框时回到字母层，数字 / 符号层不跨输入框保留
             symbolPage = 0
@@ -463,6 +553,7 @@ class InputController(
         passwordEditor = info != null && isPasswordEditor(info)
         noSuggestionsEditor = info != null && declaresNoSuggestions(info)
         emailOrUrlEditor = info != null && isEmailOrUrlEditor(info)
+        numberLikeEditor = info != null && !passwordEditor && isNumberLikeEditor(info)
         if (passwordEditor) mode = InputMode.ENGLISH
         // 数字 / 电话类输入框（仅按 EditorInfo.inputType 判断）：自动给九宫格数字盘，
         // 与手动点 123 的横排数字层区分；不跨输入框保留（上方已按 keepLayer 处理）
@@ -470,24 +561,73 @@ class InputController(
             mode = InputMode.NUMBER_PAD
         }
         engine.mode = mode
-        // 密码 / 邮箱 / 网址 / 明确声明不要联想的输入框：关英文联想候选（隐私 + 防纠错污染）
-        val suggestions = info == null || (!passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info))
+        // 禁止个性化学习必须在接线引擎前算好：它同样关引擎学习（不只是联想展示）
+        noPersonalizedLearning = info != null &&
+            info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
+        // 邮箱 / 网址 / 无联想 / 禁止个性化学习：只关引擎联想、注入候选与学习，
+        // 基本拼音/双拼/九键/日语候选照常（NO_SUGGESTIONS 搜索框也要能打中文）；
+        // 密码框另把显式门接线到 RimeEngine，候选与学习一并关死
+        val suggestions = info == null || (
+            !passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info) &&
+                !noPersonalizedLearning
+            )
         when (val e = engine) {
-            is com.board.ime.engine.BasicEngine -> e.suggestionsEnabled = suggestions
-            is com.board.ime.engine.RimeEngine -> e.suggestionsEnabled = suggestions
+            is com.board.ime.engine.BasicEngine -> {
+                e.suggestionsEnabled = suggestions
+                e.passwordEditor = passwordEditor
+            }
+            is com.board.ime.engine.RimeEngine -> {
+                e.suggestionsEnabled = suggestions
+                e.passwordEditor = passwordEditor
+            }
             else -> Unit
         }
         lastPlainSpaceAt = 0L
         lastCandidatePickSpaceAt = 0L
-        // 联想词：与英文联想同一套隐私门槛，另加「禁止个性化学习」标记
-        associationAllowed = info == null || (
-            !passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info) &&
-                info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
-            )
+        // 联想词：与英文联想同一套隐私门槛
+        associationAllowed = suggestions
         lastAssociatedToken = null
         associationWords = emptyList()
         smartCacheKey = null
         smartCacheValue = emptyList()
+        notifyStateChanged()
+    }
+
+    /**
+     * 系统 restarting（旋转/分屏重连同一编辑器）：只换连接与隐私门，
+     * 保留组词/分段/表达式/层，不重置引擎。
+     */
+    fun onRestartInput(connection: InputConnection?, info: EditorInfo?) {
+        inputConnection = connection
+        editorInfo = info
+        passwordEditor = info != null && isPasswordEditor(info)
+        noSuggestionsEditor = info != null && declaresNoSuggestions(info)
+        emailOrUrlEditor = info != null && isEmailOrUrlEditor(info)
+        numberLikeEditor = info != null && !passwordEditor && isNumberLikeEditor(info)
+        noPersonalizedLearning = info != null &&
+            info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
+        val suggestions = info == null || (
+            !passwordEditor && !emailOrUrlEditor && !declaresNoSuggestions(info) &&
+                !noPersonalizedLearning
+            )
+        when (val e = engine) {
+            is com.board.ime.engine.BasicEngine -> {
+                e.suggestionsEnabled = suggestions
+                e.passwordEditor = passwordEditor
+            }
+            is com.board.ime.engine.RimeEngine -> {
+                e.suggestionsEnabled = suggestions
+                e.passwordEditor = passwordEditor
+            }
+            else -> Unit
+        }
+        associationAllowed = suggestions
+        if (passwordEditor && mode != InputMode.ENGLISH) {
+            // 变成密码框：组词按原样提交后切英文，不保留中文组词
+            commitCompositionForDeploy()
+            mode = InputMode.ENGLISH
+            engine.mode = InputMode.ENGLISH
+        }
         notifyStateChanged()
     }
 
@@ -524,6 +664,11 @@ class InputController(
     }
 
     fun onFinishInput() {
+        // 分段按混合串上屏、表达式作废清组词，不把原始分段串/表达式留在旧框
+        if (segmentSelection != null) commitSegmentMixed()
+        if (expression != null) cancelExpression()
+        liveTranslation = null
+        lastCommittedTranslation = null
         inputConnection?.finishComposingText()
         inputConnection = null
         editorInfo = null
@@ -531,8 +676,10 @@ class InputController(
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
+        reopenedSegmentRestore = null
+        invalidateSnapshot()
         engine.reset()
-        clearModifiers()
+        clearModifiers(clearCaps = true)
         notifyStateChanged()
     }
 
@@ -542,10 +689,18 @@ class InputController(
      * 当应用侧主动取消了 composing 区域（例如用户点到了别处、或光标被移走），
      * 同步清空引擎状态，避免 composing 与实际内容不一致。
      */
-    fun onSelectionChanged(composingStart: Int, composingEnd: Int) {
+    fun onSelectionChanged(
+        composingStart: Int,
+        composingEnd: Int,
+        newSelStart: Int = -1,
+        newSelEnd: Int = -1,
+    ) {
         // 逐字选词上屏后由我们自己 setComposingText 留下未选完的拼音；
         // 紧随其后的 commit 选区回调不应把它清掉。
-        if (SystemClock.uptimeMillis() < suppressSelectionResetUntil) return
+        // 宽限只护住仍有组词的逐字选词回调；组词已空说明是真实移走，不吞
+        if (clock() < suppressSelectionResetUntil &&
+            (engine.composing.isNotEmpty() || segmentSelection != null || expression != null)
+        ) return
         if (composingStart < 0 && composingEnd < 0 &&
             (engine.composing.isNotEmpty() || segmentSelection != null || expression != null)
         ) {
@@ -554,17 +709,40 @@ class InputController(
             segmentSelection = null
             segmentCandidates = emptyList()
             lastPickedSegment = null
+            reopenedSegmentRestore = null
             expression = null
             liveTranslation = null
+            invalidateDoubleSpace()
             clearAssociation()
             engine.reset()
             notifyStateChanged()
+            return
+        }
+        // 无组词时光标被点到别处：联想是按旧光标上下文预测的，必须失效，
+        // 否则空格 / 回车会把联想词上屏到新光标处。首次选区回调是上屏后的
+        // 落点（记为锚点），之后选区位置变化 / 出现选区即判定光标移走。
+        if (associationWords.isNotEmpty() && newSelStart >= 0) {
+            val anchor = associationAnchorSelection
+            when {
+                newSelEnd != newSelStart -> {
+                    clearAssociation()
+                    invalidateDoubleSpace()
+                    notifyStateChanged()
+                }
+                anchor == null -> associationAnchorSelection = newSelStart
+                anchor != newSelStart -> {
+                    clearAssociation()
+                    invalidateDoubleSpace()
+                    notifyStateChanged()
+                }
+            }
         }
     }
 
-    fun clearModifiers() {
+    /** 清一次性 Shift；CapsLock 默认保留（点候选/切层不该清锁定），生命周期入口显式清 */
+    fun clearModifiers(clearCaps: Boolean = false) {
         shiftActive = false
-        capsLock = false
+        if (clearCaps) capsLock = false
         shiftFromAutoCap = false
         autoCapDismissed = false
         lastShiftTapAt = 0L
@@ -602,7 +780,6 @@ class InputController(
      */
     fun applyKeyboardKind(kind: KeyboardKind) {
         if (keyboardKind == kind) return
-        keyboardKind = kind
         val target = when (kind) {
             KeyboardKind.QWERTY ->
                 if (letterMode == InputMode.JAPANESE) InputMode.CHINESE else letterMode
@@ -613,12 +790,19 @@ class InputController(
         if (segmentSelection != null) {
             commitSegmentMixed()
         } else if (expression != null) {
-            expression = null
-            inputConnection?.setComposingText("", CURSOR_AT_END)
-            inputConnection?.finishComposingText()
+            commitCompositionAsIs()
         } else {
             commitCompositionInternal(preferCandidate = true)
         }
+        // 联想词不跨键盘种类残留：上面提交组词刚预测出的下一组联想、以及
+        // 学习上下文（lastAssociatedToken）都属于旧种类（如中文联想带到日语 /
+        // 九键），切完必须清掉，否则新种类候选栏里还挂着旧联想、空格还会选它，
+        // 下一个词还会与旧词跨种类学成词对。
+        clearAssociation()
+        // 组词已按旧种类提交完毕，现在才改种类（提交路径按 keyboardKind
+        // 分支时读到的必须是组词时的旧种类）
+        keyboardKind = kind
+        invalidateSnapshot()
         if (passwordEditor) {
             mode = InputMode.ENGLISH
             engine.mode = InputMode.ENGLISH
@@ -655,7 +839,7 @@ class InputController(
             KeyType.NOT_IMPLEMENTED -> onHint?.invoke("该功能尚未开发")
             // 语言键：切换底层语言；若当前在字母层则同时切换布局
             KeyType.LANGUAGE -> toggleLanguage()
-            KeyType.TO_NUMBERS -> if (!enterExpressionIfRequested()) switchMode(InputMode.NUMBER)
+            KeyType.TO_NUMBERS -> if (!enterExpressionIfRequested()) switchMode(if (numberLikeEditor) InputMode.NUMBER_PAD else InputMode.NUMBER)
             KeyType.TO_LETTERS -> switchMode(effectiveLetterMode)
             KeyType.TO_SYMBOLS -> showSymbolPage(0)
             KeyType.TO_MORE_SYMBOLS -> showSymbolPage(1)
@@ -698,12 +882,22 @@ class InputController(
         val connection = inputConnection
         val hadComposition = segmentSelection != null || expression != null ||
             engine.composing.isNotEmpty()
+        val hadExpression = expression != null
         expression = null
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
+        reopenedSegmentRestore = null
+        // 外部上屏后旧译文失效，通知刷新让译模式按新内容重排
+        liveTranslation = null
+        lastCommittedTranslation = null
+        invalidateSnapshot()
         clearAssociation()
         engine.reset()
+        if (hadExpression) {
+            mode = effectiveLetterMode
+            engine.mode = effectiveLetterMode
+        }
         if (hadComposition) {
             connection?.setComposingText("", CURSOR_AT_END)
             connection?.finishComposingText()
@@ -713,9 +907,23 @@ class InputController(
     }
 
     fun pickCandidate(index: Int) {
-        // 先按当前组词重建一次显示列表，保证插入位置与候选栏渲染时一致
-        candidates
-        when (val action = displayActions.getOrNull(index)) {
+        // 按最近一次渲染的快照下标执行，不重建：用户点的是看到的第 N 个
+        val actions = if (snapshotCandidates != null) snapshotActions
+        else { candidates; snapshotActions }
+        invalidateSnapshot()
+        // 隐私门兜底：快照若是进邮箱 / 网址 / 密码等框之前渲染的，注入候选
+        // 即使被点到也不上屏、不记账（正常路径下它们根本不会展示）。
+        // 邮箱域名补全是邮箱框的主场，只认它自己的门；联想认联想门。
+        when (val stale = actions.getOrNull(index)) {
+            is DisplayAction.Custom, is DisplayAction.Smart,
+            is DisplayAction.Direct, DisplayAction.LiveTranslation ->
+                if (injectedCandidatesBlocked) return
+
+            is DisplayAction.EmailDomain -> if (emailDomainBlocked) return
+            is DisplayAction.Association -> if (!associationActive()) return
+            else -> Unit
+        }
+        when (val action = actions.getOrNull(index)) {
             is DisplayAction.Association -> {
                 // 英文联想按大厂惯例带一个尾随空格；中文不加
                 commitText(if (mode == InputMode.ENGLISH) action.word + " " else action.word)
@@ -725,12 +933,14 @@ class InputController(
             }
 
             is DisplayAction.EmailDomain -> {
+                clearAssociation()
                 commitEmailDomain(action.domain, action.suffixLength)
                 clearModifiers()
                 notifyStateChanged()
             }
 
             is DisplayAction.Direct -> commitDirect(action)
+            is DisplayAction.Smart -> commitDirect(DisplayAction.Direct(action.commit))
             is DisplayAction.Custom -> commitDirect(DisplayAction.Direct(action.commit))
             is DisplayAction.Engine -> {
                 val replaced = engine.composing.length
@@ -752,16 +962,102 @@ class InputController(
      * 再按 [LiveTranslation.committedChars] 删掉光标前的原文，最后提交译文。
      * 不动当前行以外的内容。
      */
+    /**
+     * 译模式原文取源（服务调度与控制器上屏共用同一口径，禁止各算一份）：
+     * 当前行已上屏 + 组词预计上屏文本。首选预计文本按显示动作取**上屏文本**
+     * （自定义 / 智能候选首位取完整 commit，不取截断 display；拆解取整串；
+     * 邮箱域名 / 表情 / 译文本身不作原文），判定细节在
+     * [com.board.ime.translation.buildLiveTranslationSource]。
+     * 回看上限与服务一致（多读 1 字探截断，长行不静默截断）。
+     */
+    fun liveTranslationSource(): com.board.ime.translation.LiveSourceResult {
+        // 译模式隐私门：邮箱 / 网址 / 密码 / 无联想 / 禁止个性化学习框
+        // 不读取当前行，更不外发（服务层另有同门拦截，这里兜底取源口径）
+        if (injectedCandidatesBlocked) {
+            return com.board.ime.translation.LiveSourceResult.None
+        }
+        val connection = inputConnection
+            ?: return com.board.ime.translation.LiveSourceResult.None
+        val probe = com.board.ime.translation.LIVE_TRANSLATE_READ_CHARS + 1
+        val beforeRaw = runCatching { connection.getTextBeforeCursor(probe, 0) }
+            .getOrNull()?.toString()
+            ?: return com.board.ime.translation.LiveSourceResult.None
+        val truncated = beforeRaw.length > com.board.ime.translation.LIVE_TRANSLATE_READ_CHARS
+        var head = beforeRaw.takeLast(com.board.ime.translation.LIVE_TRANSLATE_READ_CHARS)
+        val composingText = composing.toString()
+        if (composingText.isNotEmpty()) {
+            if (!head.endsWith(composingText)) {
+                // 组词与编辑器内容对不齐：原文对象不可信，不翻
+                return com.board.ime.translation.LiveSourceResult.None
+            }
+            head = head.dropLast(composingText.length)
+        }
+        val first = if (hasComposition) candidates.firstOrNull() else null
+        val firstAction = if (hasComposition) snapshotActions.firstOrNull() else null
+        val (firstText, firstUsable) = when (firstAction) {
+            // 自定义 / 智能：commit 是完整上屏文本（display 可能截断 / 只显示首行）
+            is DisplayAction.Custom -> firstAction.commit to firstAction.commit.isNotBlank()
+            is DisplayAction.Smart -> firstAction.commit to firstAction.commit.isNotBlank()
+            // 邮箱域名 / 表情 / 译文本身都不是组词的预计上屏文本
+            is DisplayAction.EmailDomain, is DisplayAction.Direct,
+            is DisplayAction.Association, DisplayAction.LiveTranslation,
+            -> null to false
+            // 引擎 / 拆解段候选：text 即上屏文本，提示 / 禁用 / 截断显示不可用
+            is DisplayAction.Engine, is DisplayAction.Segment, null -> {
+                val usable = first != null && first.enabled && !first.isHint &&
+                    first.text.isNotBlank() && !first.text.endsWith("…")
+                first?.text to usable
+            }
+        }
+        val hasSelection = !runCatching { connection.getSelectedText(0) }
+            .getOrNull().isNullOrEmpty()
+        return com.board.ime.translation.buildLiveTranslationSource(
+            beforeText = head,
+            beforeTruncated = truncated,
+            composingText = composingText,
+            segmentChips = if (segmentActive) segmentChips else null,
+            firstCandidateText = firstText,
+            firstCandidateUsable = firstUsable,
+            hasSelection = hasSelection,
+        )
+    }
+
+    /** 译文新鲜度：与取源同一口径比对原文**和** committedChars，任一不一致即过期 */
+    private fun liveTranslationIsFresh(translation: LiveTranslation): Boolean {
+        if (translation.retryAfterDelete) return true
+        val now = liveTranslationSource()
+        return now is com.board.ime.translation.LiveSourceResult.Source &&
+            now.matches(translation.source, translation.committedChars)
+    }
+
     fun commitLiveTranslation(): Boolean {
         val translation = liveTranslation ?: return false
+        if (injectedCandidatesBlocked) {
+            liveTranslation = null
+            notifyStateChanged()
+            return false
+        }
         val connection = inputConnection ?: return false
+        if (!liveTranslationIsFresh(translation)) {
+            // 过期译文：只作废，不删字、不上屏
+            liveTranslation = null
+            notifyStateChanged()
+            return false
+        }
         liveTranslation = null
+        lastCommittedTranslation = translation.commit.substringAfterLast('\n').trim()
+        val hadExpression = expression != null
         expression = null
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
+        reopenedSegmentRestore = null
         clearAssociation()
         engine.reset()
+        if (hadExpression) {
+            mode = effectiveLetterMode
+            engine.mode = effectiveLetterMode
+        }
         runCatching {
             connection.setComposingText("", CURSOR_AT_END)
             connection.finishComposingText()
@@ -769,7 +1065,12 @@ class InputController(
                 connection.deleteSurroundingText(translation.committedChars, 0)
             }
         }.onFailure { Log.w(TAG, "译模式替换原文失败：${it.javaClass.simpleName}") }
-        commitText(translation.commit)
+        if (!commitText(translation.commit)) {
+            // 上屏失败保留译文可重试；原文已删，committedChars 归零防重试再删字
+            liveTranslation = translation.copy(committedChars = 0, retryAfterDelete = true)
+            notifyStateChanged()
+            return false
+        }
         clearModifiers()
         notifyStateChanged()
         return true
@@ -784,7 +1085,7 @@ class InputController(
             connection.finishComposingText()
         }
         commitText(action.commit)
-        action.emoji?.let { onEmojiCommitted?.invoke(it) }
+        if (!injectedCandidatesBlocked) action.emoji?.let { onEmojiCommitted?.invoke(it) }
         if (expression != null) {
             expression = null
             mode = effectiveLetterMode
@@ -802,6 +1103,14 @@ class InputController(
      */
     private fun enterExpressionIfRequested(): Boolean {
         if (mode != InputMode.CHINESE) return false
+        // 邮箱 / 网址等隐私门内智能候选（表达式结果）不展示：不进表达式模式，
+        // 否则空格 / 回车会被一个永远没结果的表达式吞掉；123 照常切数字层
+        if (injectedCandidatesBlocked) return false
+        // 拆解态不进表达式：先按混合串上屏退出拆解，再走普通切层，避免状态叠加
+        if (segmentSelection != null) {
+            commitSegmentMixed()
+            return false
+        }
         val composing = engine.composing.toString()
         // 朙月拼音里 `v` 是 `ü` 的键位，speller / translator 的 preedit_format 可能把它
         // 显示成 `ü` 或 `u`；三种都按 v 表达式处理，避免「打了 v 却进不了表达式模式」。
@@ -822,13 +1131,21 @@ class InputController(
     private fun appendExpression(text: String) {
         var current = expression ?: return
         for (char in text) {
-            if (char == '=') {
+            if (char == '=' || char == '＝') {
+                // 先把 = 前累积的内容写回，结算失败也不丢刚输入的部分
+                expression = current
+                inputConnection?.setComposingText(current, CURSOR_AT_END)
                 commitExpressionResult()
                 return
             }
             val mapped = when (char) {
                 '×' -> '*'
                 '÷' -> '/'
+                '＋' -> '+'
+                '－' -> '-'
+                '（' -> '('
+                '）' -> ')'
+                '．' -> '.'
                 else -> char
             }
             val allowed = mapped.isDigit() || mapped in "+-*/()."
@@ -844,6 +1161,11 @@ class InputController(
     /** 空格 / 回车 / `=`：提交第一个计算结果（结果无效时什么都不做） */
     private fun commitExpressionResult() {
         val raw = expression ?: return
+        // 隐私门内不结算智能结果（正常路径进不了表达式，这里防状态残留抢键）
+        if (injectedCandidatesBlocked) {
+            cancelExpression()
+            return
+        }
         val suggestion = smartSuggestions(raw).firstOrNull() ?: return
         expression = null
         clearAssociation()
@@ -914,6 +1236,23 @@ class InputController(
         notifyStateChanged()
     }
 
+    /**
+     * 部署 / 方案切换重置 Rime 会话前提交现有组词：分段按混合串、
+     * 表达式按原样、普通组词选首选（日语选首选假名），无首选按原样，
+     * 不让会话重置把组词吞掉。主线程调用。
+     */
+    fun commitCompositionForDeploy() {
+        if (!hasComposition) return
+        if (segmentSelection != null || expression != null) {
+            commitCompositionAsIs()
+        } else {
+            commitCompositionInternal(preferCandidate = true)
+            clearAssociation()
+            clearModifiers()
+            notifyStateChanged()
+        }
+    }
+
     /** 光标左右移动（工具栏 / 空格键滑动），delta 为 -1 / +1，steps 为连续移动的字符数 */
     fun moveCursor(delta: Int, steps: Int = 1) {
         val connection = inputConnection ?: return
@@ -921,6 +1260,9 @@ class InputController(
         // 光标移走后旧组词状态不能复活：分段按混合串上屏，表达式作废，联想断开
         if (segmentSelection != null) commitSegmentMixed()
         if (expression != null) cancelExpression()
+        // 普通组词先选首选上屏，不留拼音残留/复活
+        if (engine.composing.isNotEmpty()) commitCompositionInternal(preferCandidate = true)
+        invalidateDoubleSpace()
         clearAssociation()
         val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         repeat(steps) {
@@ -938,16 +1280,24 @@ class InputController(
     fun onBackspace() {
         // 联想词正显示时，删除先只收起联想词，不删输入框里的字；
         // 联想收起后再按删除才删字。
-        if (associationWords.isNotEmpty() && !hasComposition && expression == null) {
+        val associationVisible = associationWords.isNotEmpty() && !hasComposition &&
+            expression == null && liveTranslation == null &&
+            (mode == InputMode.CHINESE || mode == InputMode.ENGLISH) &&
+            engine.candidates().isEmpty() &&
+            inputConnection?.getSelectedText(0).isNullOrEmpty()
+        if (associationVisible) {
             associationWords = emptyList()
             notifyStateChanged()
             return
         }
         associationWords = emptyList()
+        invalidateDoubleSpace()
         val selection = segmentSelection
         if (selection != null) {
-            // 键盘退格：从输入末尾删（末段已选先恢复拼音，未选删字母）
+            // 键盘退格：从输入末尾删（末段已选先恢复拼音，未选删字母）；
+            // 段内容已变，重开恢复点作废，不能之后把旧已选文本塞回来
             lastPickedSegment = null
+            reopenedSegmentRestore = null
             if (!selection.backspaceFromEnd()) {
                 segmentSelection = null
                 segmentCandidates = emptyList()
@@ -995,7 +1345,8 @@ class InputController(
         val picked = lastPickedSegment
         lastPickedSegment = null
         if (picked != null && selection.segments.getOrNull(picked)?.isChosen == true) {
-            // 刚选过段：重选该段
+            // 刚选过段：重选该段；再点该段可恢复原已选文本（与点按重开一致）
+            reopenedSegmentRestore = picked to selection.segments[picked].chosen.orEmpty()
             selection.reopenSegment(picked)
             refreshSegmentCandidates()
             notifyStateChanged()
@@ -1011,8 +1362,14 @@ class InputController(
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
+        reopenedSegmentRestore = null
+        val hadExpression = expression != null
         expression = null
         engine.reset()
+        if (hadExpression) {
+            mode = effectiveLetterMode
+            engine.mode = effectiveLetterMode
+        }
         inputConnection?.setComposingText("", CURSOR_AT_END)
         inputConnection?.finishComposingText()
         notifyStateChanged()
@@ -1020,14 +1377,40 @@ class InputController(
 
     /** 点展开面板音节段：进入拆解选词（或在拆解态切换焦点段）。 */
     fun onSegmentTap(index: Int) {
-        if (mode != InputMode.CHINESE || segmentSelectionSupported?.invoke() == false) return
+        // 拆解是基本选词：只有密码框不展示；无联想/禁止个性化照常拆解
+        // （段学习由引擎学习门拦截，见 learnCandidate/learnWholeWord）
+        if (passwordEditor) return
+        if (mode != InputMode.CHINESE || keyboardKind == KeyboardKind.T9 ||
+            segmentSelectionSupported?.invoke() == false
+        ) return
         lastPickedSegment = null
         val existing = segmentSelection
         if (existing != null) {
-            if (existing.segments.getOrNull(index)?.isChosen == true) {
-                existing.reopenSegment(index)
-            } else {
-                existing.focusSegment(index)
+            val restore = reopenedSegmentRestore
+            when {
+                // 刚重开的段再点一次：恢复原已选文本，不必重选
+                restore != null && restore.first == index &&
+                    existing.segments.getOrNull(index)?.isChosen != true -> {
+                    existing.applyChoice(restore.second, 1)
+                    reopenedSegmentRestore = null
+                    if (existing.isComplete) {
+                        val text = existing.committedText()
+                        segmentSelection = null
+                        segmentCandidates = emptyList()
+                        engine.reset()
+                        inputConnection?.setComposingText("", CURSOR_AT_END)
+                        inputConnection?.finishComposingText()
+                        commitWithSpacing(text, 0)
+                        notifyStateChanged()
+                        return
+                    }
+                }
+                existing.segments.getOrNull(index)?.isChosen == true -> {
+                    reopenedSegmentRestore =
+                        index to existing.segments[index].chosen.orEmpty()
+                    existing.reopenSegment(index)
+                }
+                else -> existing.focusSegment(index)
             }
             refreshSegmentCandidates()
             notifyStateChanged()
@@ -1035,7 +1418,11 @@ class InputController(
         }
         val syllables = engine.composing.toString()
             .split(' ', '\'').filter { it.isNotEmpty() }
-        if (syllables.size < 2) return
+        // 按展开后段数判定：单 token busi 展开 bu|si 也可拆解；
+        // index 是展开面板 chip 下标（展开序），与 SegmentSelection 焦点同序
+        if (SegmentSelection.expand(syllables).size < 2) return
+        // 新拆解会话：上一会话的重开恢复点绝不带进来
+        reopenedSegmentRestore = null
         segmentSelection = SegmentSelection(syllables, index)
         refreshSegmentCandidates()
         notifyStateChanged()
@@ -1044,12 +1431,48 @@ class InputController(
     /** 长按音节段：与下一段合并 / 拆回单音节（切分调整）。 */
     fun onSegmentMergeToggle(index: Int) {
         lastPickedSegment = null
+        // 合并 / 拆分改变段下标，旧恢复点失效
+        reopenedSegmentRestore = null
+        if (keyboardKind == KeyboardKind.T9) return
         val selection = segmentSelection ?: run {
+            // 第一次长按就直接进入拆解并合并，不要求长按两次
             onSegmentTap(index)
+            segmentSelection?.let {
+                it.toggleMerge(index)
+                refreshSegmentCandidates()
+                notifyStateChanged()
+            }
             return
         }
         selection.toggleMerge(index)
         refreshSegmentCandidates()
+        notifyStateChanged()
+    }
+
+    /**
+     * 收起展开格即退出拆解（状态可见性二选一：退出而非保留音节条）。
+     * 无已选段时把拼音喂回引擎恢复普通组词；有已选段时按混合串上屏，
+     * 避免收起后焦点不可见却仍生效。
+     */
+    fun exitSegmentSelectionOnCollapse() {
+        val selection = segmentSelection ?: return
+        if (selection.segments.any { it.isChosen }) {
+            commitSegmentMixed()
+        } else {
+            // 按音节重喂：ü 还原成键位 v（引擎不认 ü 键），音节间用 ' 保留分隔，
+            // 否则 xi'an 收起后变 xian、nü 收起后组词丢失 / 错位
+            val raw = selection.segments
+                .flatMap { it.syllables }
+                .joinToString("'") { it.replace('ü', 'v').replace('Ü', 'V') }
+            segmentSelection = null
+            segmentCandidates = emptyList()
+            lastPickedSegment = null
+            reopenedSegmentRestore = null
+            engine.reset()
+            raw.forEach { engine.handleKey(EngineKey.Letter(it)) }
+            inputConnection?.setComposingText(engine.composing, CURSOR_AT_END)
+        }
+        invalidateSnapshot()
         notifyStateChanged()
     }
 
@@ -1070,6 +1493,7 @@ class InputController(
         segmentSelection = null
         segmentCandidates = emptyList()
         lastPickedSegment = null
+        reopenedSegmentRestore = null
         engine.reset()
         inputConnection?.setComposingText("", CURSOR_AT_END)
         inputConnection?.finishComposingText()
@@ -1079,6 +1503,8 @@ class InputController(
     private fun pickSegmentCandidate(index: Int) {
         val selection = segmentSelection ?: return
         val (candidate, consume) = segmentCandidates.getOrNull(index) ?: return
+        // 已作出新选择，重开恢复点作废（整串完成退出时更不能跨会话残留）
+        reopenedSegmentRestore = null
         // 学习权重：对查询候选执行 select（提交文本丢弃，随后按新焦点重查）
         val engineIndex = engine.candidates().indexOfFirst {
             it.text == candidate.text && it.code == candidate.code
@@ -1088,6 +1514,8 @@ class InputController(
         selection.applyChoice(candidate.text, consume)
         if (selection.isComplete) {
             val text = selection.committedText()
+            // 整串学习记账：下次整串输入该长词可提前（单段学习已在上面记）
+            engine.learnWholeWord(text, selection.segments.joinToString("") { it.pinyin })
             segmentSelection = null
             segmentCandidates = emptyList()
             lastPickedSegment = null
@@ -1095,6 +1523,8 @@ class InputController(
             inputConnection?.setComposingText("", CURSOR_AT_END)
             inputConnection?.finishComposingText()
             commitWithSpacing(text, 0)
+            // 展开格还没收起：联想不填进展开格防误触（上下文保留，收起后正常联想）
+            associationWords = emptyList()
         } else {
             refreshSegmentCandidates()
         }
@@ -1102,20 +1532,66 @@ class InputController(
         notifyStateChanged()
     }
 
+    /** 当前显示首位的动作（按渲染快照判定，无快照时才构建） */
+    private fun leadingAction(): DisplayAction? {
+        val actions = if (snapshotCandidates != null) snapshotActions
+        else { candidates; snapshotActions }
+        return actions.firstOrNull()
+    }
+
     /**
      * 候选栏首位是自定义词 / 邮箱域名时，空格 / 回车选它（与显示一致），
      * 而不是派发引擎空格选引擎首选。返回 true 表示已处理。
+     *
+     * [allowAssociation] / [allowSmart] 按入口区分：联想词不许抢占回车发送，
+     * 智能候选首位只在空格（及切层提交）时可选，回车仍走编辑器动作。
      */
-    private fun pickLeadingInjectedCandidate(): Boolean {
-        if (!hasComposition) return false
-        candidates // 重建 displayActions 与当前显示对齐
-        return when (displayActions.firstOrNull()) {
-            is DisplayAction.Custom, is DisplayAction.EmailDomain -> {
-                pickCandidate(0)
-                true
-            }
+    private fun pickLeadingInjectedCandidate(
+        allowAssociation: Boolean = true,
+        allowSmart: Boolean = false,
+    ): Boolean {
+        val action = leadingAction() ?: return false
+        // 隐私门内注入候选不抢空格 / 回车 / 切层提交（快照残留也一样）；
+        // 邮箱域名补全在邮箱框仍可首位选中，只认它自己的门
+        val pick = when (action) {
+            is DisplayAction.Custom, DisplayAction.LiveTranslation ->
+                !injectedCandidatesBlocked
+
+            is DisplayAction.EmailDomain -> !emailDomainBlocked
+            is DisplayAction.Association -> allowAssociation && associationActive()
+            is DisplayAction.Smart -> allowSmart && !injectedCandidatesBlocked
+            is DisplayAction.Engine, is DisplayAction.Direct,
+            is DisplayAction.Segment -> false
+        }
+        if (!pick) return false
+        pickCandidate(0)
+        return true
+    }
+
+    /**
+     * 双击空格补句号（英文「. 」/ 中文「。」）：满足条件并完成时返回 true。
+     * 联想词正显示时也要先问它——刚上屏词 + 空格后紧接着的空格是句号，
+     * 不是选联想词。
+     */
+    private fun tryDoubleSpacePeriodIfEligible(): Boolean {
+        if (hasComposition || passwordEditor || emailOrUrlEditor ||
+            doubleSpacePeriod?.invoke() != true
+        ) {
+            return false
+        }
+        val now = clock()
+        val done = when (mode) {
+            InputMode.ENGLISH ->
+                now - lastPlainSpaceAt <= DOUBLE_SPACE_WINDOW_MS && tryDoubleSpacePeriod()
+            InputMode.CHINESE -> tryChineseDoubleSpacePeriod(now)
             else -> false
         }
+        if (!done) return false
+        lastPlainSpaceAt = 0L
+        lastCandidatePickSpaceAt = 0L
+        clearAssociation()
+        notifyStateChanged()
+        return true
     }
 
     fun onSpace() {
@@ -1136,38 +1612,18 @@ class InputController(
             notifyStateChanged()
             return
         }
-        if (pickLeadingInjectedCandidate()) return
-        // 双击空格 = 「. 」（iOS 标志性行为）：仅英文语境、无组词、两次空格间隔足够短，
-        // 且光标前正好是「单词字符 + 一个空格」时，把那个空格换成句号 + 空格。
-        // 密码 / 邮箱 / 网址 / 数字框不触发，避免污染结构化输入。
-        if (!hasComposition && mode == InputMode.ENGLISH &&
-            !passwordEditor && !emailOrUrlEditor &&
-            doubleSpacePeriod?.invoke() == true &&
-            SystemClock.uptimeMillis() - lastPlainSpaceAt <= DOUBLE_SPACE_WINDOW_MS &&
-            tryDoubleSpacePeriod()
+        // 联想词首位时先判双击空格句号，不被联想抢占；智能候选首位空格可选
+        if (leadingAction() is DisplayAction.Association &&
+            tryDoubleSpacePeriodIfEligible()
         ) {
-            lastPlainSpaceAt = 0L
-            clearAssociation()
-            notifyStateChanged()
             return
         }
-        // 中文语境的双击空格 = 「。」（全角，不带尾随空格）：
-        // 情形一是刚打出的空格换成句号；情形二是选词的那个空格之后紧接着再按一次。
-        if (!hasComposition && mode == InputMode.CHINESE &&
-            !passwordEditor && !emailOrUrlEditor &&
-            doubleSpacePeriod?.invoke() == true &&
-            tryChineseDoubleSpacePeriod(SystemClock.uptimeMillis())
-        ) {
-            lastPlainSpaceAt = 0L
-            lastCandidatePickSpaceAt = 0L
-            clearAssociation()
-            notifyStateChanged()
-            return
-        }
+        if (pickLeadingInjectedCandidate(allowSmart = true)) return
+        if (tryDoubleSpacePeriodIfEligible()) return
         val hadComposition = hasComposition
         if (!dispatch(EngineKey.Space)) commitText(" ")
         if (!hasComposition) {
-            lastPlainSpaceAt = SystemClock.uptimeMillis()
+            lastPlainSpaceAt = clock()
             // 空格选词上屏：这个空格没有落在文本里，单独记时供中文双击空格补「。」
             if (hadComposition) lastCandidatePickSpaceAt = lastPlainSpaceAt
         }
@@ -1191,7 +1647,7 @@ class InputController(
             return
         }
         val word = trimmed.takeLastWhile { it.isLetter() || it == '\'' }
-        if (word.length < 2) {
+        if (word.length < 2 || word.length > 6) {
             associationWords = emptyList()
             return
         }
@@ -1255,7 +1711,7 @@ class InputController(
             (info.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
             info.inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES != 0
         if (mode != InputMode.ENGLISH || passwordEditor || emailOrUrlEditor ||
-            !capSentences || hasComposition || capsLock
+            !capSentences || capsLock
         ) {
             if (shiftFromAutoCap) {
                 shiftFromAutoCap = false
@@ -1270,7 +1726,12 @@ class InputController(
         // 句首 = 字段为空 / 只有空白 / 句末标点后跟了空白（空格或换行）
         val sentenceStart = core.isEmpty() ||
             (core.last() in ".!?" && raw.length > core.length)
+        // 跨句残留修复：不在句首就清禁用标记（组词中也清，下一句恢复自动大写）
         if (!sentenceStart) autoCapDismissed = false
+        if (hasComposition) {
+            if (shiftFromAutoCap) { shiftFromAutoCap = false; shiftActive = false }
+            return
+        }
         if (sentenceStart && !shiftActive && !autoCapDismissed) {
             shiftActive = true
             shiftFromAutoCap = true
@@ -1290,7 +1751,8 @@ class InputController(
             commitExpressionResult()
             return
         }
-        if (pickLeadingInjectedCandidate()) return
+        // 联想 / 智能首位不抢占回车：发送 / 搜索等编辑器动作优先
+        if (pickLeadingInjectedCandidate(allowAssociation = false)) return
         val hadComposition = hasComposition
         // 引擎会先把未确认的组词内容按原样上屏（“回车确认”）
         dispatch(EngineKey.Enter)
@@ -1325,8 +1787,13 @@ class InputController(
         } else if (expression != null) {
             commitExpressionResult()
             if (expression != null) cancelExpression()
+            // 表达式无效也照样换行，不吞这次回车
+            clearAssociation()
+            commitText("\n")
             notifyStateChanged()
             return
+        } else if (pickLeadingInjectedCandidate(allowAssociation = false)) {
+            // 首位自定义/邮箱/译文先上屏，再换行（联想不抢占换行）
         } else {
             dispatch(EngineKey.Enter)
         }
@@ -1352,8 +1819,8 @@ class InputController(
             appendExpression(digit)
             return
         } else if (hasComposition) {
-            // 有未确认组词时先确认上屏，否则数字会被拼音引擎当作候选序号
-            dispatch(EngineKey.Enter)
+            // 有组词先选首选上屏，不原样上屏拼音
+            commitCompositionInternal(preferCandidate = true)
         }
         clearAssociation()
         commitText(digit)
@@ -1362,12 +1829,15 @@ class InputController(
 
     /** 第二行字母键上滑标点：走与标点键相同的上屏路径（引擎确认组词 + 全半角处理） */
     fun onLetterSwipeUpPunctuation(punctuation: String) {
-        val value = if (mode == InputMode.ENGLISH) {
-            punctuation.map { ch ->
+        val value = when (mode) {
+            InputMode.ENGLISH -> punctuation.map { ch ->
                 com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT[ch] ?: ch
             }.joinToString("")
-        } else {
-            punctuation
+            // 日语：，→、 。→。 、→・ ；→； ：→： （→（ ）→）
+            InputMode.JAPANESE -> punctuation.map { ch ->
+                when (ch) { '，' -> '、'; '、' -> '・'; else -> ch }
+            }.joinToString("")
+            else -> punctuation
         }
         onLiteral(value)
     }
@@ -1376,12 +1846,14 @@ class InputController(
         val connection = inputConnection ?: return
         val action = letter.lowercase()
         // 先结束分段 / 表达式 / 组词，避免操作到 composing 区域、状态事后复活
+        if (action !in setOf("z", "x", "c", "v")) return
         if (segmentSelection != null) {
             commitSegmentMixed()
         } else if (expression != null) {
             cancelExpression()
-        } else {
-            dispatch(EngineKey.Enter)
+        } else if (hasComposition) {
+            // 先选首选上屏，不把原始拼音写进文档再执行快捷操作
+            commitCompositionInternal(preferCandidate = true)
         }
         clearAssociation()
         when (action) {
@@ -1410,11 +1882,30 @@ class InputController(
         notifyStateChanged()
     }
 
+    /**
+     * 数字 / 符号层 @ 还在引擎组词里（custom_phrase 候选态）时，接着打
+     * 数字 / 符号会走拉丁路径并把编辑区组词替换掉，@ 就丢了。
+     * 先把 @ 原样上屏，再处理下一个键；中文层 @gm 可能命中自定义编码，不动。
+     */
+    private fun commitPendingAtSign() {
+        if (mode != InputMode.NUMBER && mode != InputMode.NUMBER_PAD &&
+            mode != InputMode.SYMBOL
+        ) {
+            return
+        }
+        val composingText = engine.composing.toString()
+        if (composingText == "@" || composingText == "＠") {
+            commitCompositionInternal(preferCandidate = false)
+        }
+    }
+
     private fun onCharacter(key: KeySpec) {
         val text = key.text ?: return
+        commitPendingAtSign()
         val selection = segmentSelection
         if (selection != null) {
             lastPickedSegment = null
+            reopenedSegmentRestore = null
             selection.appendLetter(text[0].lowercaseChar())
             refreshSegmentCandidates()
             notifyStateChanged()
@@ -1483,18 +1974,21 @@ class InputController(
             appendExpression(value)
             return
         }
+        if (value != "@" && value != "＠") commitPendingAtSign()
         if (segmentSelection != null) commitSegmentMixed()
         if (!dispatch(EngineKey.Punctuation(value))) commitText(value)
         // 标点 / 符号断开联想上下文，不跨标点展示或学习
         if (value.any { !it.isLetterOrDigit() && !it.isWhitespace() }) clearAssociation()
         // 记录「最近使用符号」：只记单个可见字符（字母 / 数字键不走这里），
         // 置顶时再过滤掉第一页本就有的常用标点，避免重复
-        if (value.length == 1 && !value[0].isWhitespace()) {
+        if (value.length == 1 && !value[0].isWhitespace() && !injectedCandidatesBlocked) {
             onSymbolCommitted?.invoke(value)
         }
         // 符号层输完一个符号自动回字母层（可选，默认关）：只在「从字母层进符号层」时生效，
         // 翻页 / 连续输符号的场景用户可关掉此开关保持停留。
-        if (mode == InputMode.SYMBOL && symbolFromLetters && symbolAutoReturn?.invoke() == true) {
+        // @ 后要继续打域名，不回弹切层（切层会提交组词误选域名首选）
+        if (value != "@" && value != "＠" &&
+            mode == InputMode.SYMBOL && symbolFromLetters && symbolAutoReturn?.invoke() == true) {
             symbolFromLetters = false
             switchMode(effectiveLetterMode)
             return
@@ -1558,6 +2052,7 @@ class InputController(
             requestedMode
         }
         if (mode == newMode) return
+        invalidateDoubleSpace()
         if (segmentSelection != null) commitSegmentMixed()
         if (expression != null) {
             // 回到字母层：表达式作废；数字 ↔ 符号之间切换则继续编辑
@@ -1589,11 +2084,15 @@ class InputController(
         val raw = engine.composing.toString()
         if (raw.isEmpty()) return
 
+        // 切层提交认显示首选：首位是自定义/域名/联想/译文时选它，不选引擎首选
+        if (preferCandidate &&
+            pickLeadingInjectedCandidate(allowAssociation = false, allowSmart = true)
+        ) return
         val useCandidate = preferCandidate &&
-            mode == InputMode.CHINESE &&
+            (mode == InputMode.CHINESE || mode == InputMode.JAPANESE) &&
             engine.candidates().isNotEmpty()
         if (useCandidate) {
-            applyEngineResult(engine.pickCandidate(0))
+            applyEngineResult(engine.pickCandidate(0), raw.length)
             return
         }
 
@@ -1624,7 +2123,7 @@ class InputController(
                 }
                 if (result.composing.isNotEmpty()) {
                     inputConnection?.setComposingText(result.composing, CURSOR_AT_END)
-                    suppressSelectionResetUntil = SystemClock.uptimeMillis() + SELECTION_RESET_GRACE_MS
+                    suppressSelectionResetUntil = clock() + SELECTION_RESET_GRACE_MS
                 }
             }
 
@@ -1655,8 +2154,10 @@ class InputController(
     /** 引擎上屏（会替换 [replacedComposing] 个字符的组词）时套用自动空格 */
     private fun commitWithSpacing(text: String, replacedComposing: Int) {
         val connection = inputConnection ?: return
-        commitValue(connection, withAutoSpace(connection, text, replacedComposing))
-        onWordCommitted?.invoke(text)
+        // 上屏失败不记录学习/联想，避免基于没进文本的词预测
+        if (!commitValue(connection, withAutoSpace(connection, text, replacedComposing))) return
+        // 学习词使用时间同样受隐私门约束：密码 / 邮箱 / 网址 / 无联想 / 禁止个性化学习不记
+        if (!injectedCandidatesBlocked) onWordCommitted?.invoke(text)
         noteWordCommitted(text)
     }
 
@@ -1678,14 +2179,16 @@ class InputController(
      */
     private fun emailDomainSuggestions(): List<String> {
         emailSuffixLength = 0
-        // 英文模式为主；中文模式（拼音打完用 @ 收尾写邮箱）与数字层（刚打完 @）同样适用
+        // 英文为主；中文（整段邮箱都在拼音组词里）、横排数字层、九宫格数字盘、
+        // 符号层（刚打完 @ 切层）同样适用，域名补全不能只在英文层走通
         if (mode != InputMode.ENGLISH && mode != InputMode.CHINESE &&
-            mode != InputMode.NUMBER
+            mode != InputMode.NUMBER && mode != InputMode.NUMBER_PAD &&
+            mode != InputMode.SYMBOL
         ) {
             return emptyList()
         }
-        if (passwordEditor || noSuggestionsEditor) return emptyList()
-        if (associationEnabled?.invoke() == false) return emptyList()
+        if (emailDomainBlocked) return emptyList()
+        // 邮箱域名补全与联想词开关解耦：关联想不连带关域名补全
         val connection = inputConnection ?: return emptyList()
         val before = runCatching {
             connection.getTextBeforeCursor(48, 0)?.toString()
@@ -1698,7 +2201,15 @@ class InputController(
         if (local.isEmpty()) return emptyList()
         val suffix = before.substring(at + 1)
         if (suffix.any { !(it.isLetterOrDigit() || it == '.' || it == '-') }) return emptyList()
-        if (hasComposition && engine.composing.toString() != suffix) return emptyList()
+        // 组词形态：后缀本身（gm）、@+后缀（@gm，数字层 @ 组词未上屏）、
+        // 整段邮箱（user@gm，中文层本地部分也还在组词里）都认；
+        // 其它组词（拼音正文）不接管候选栏，避免误判
+        val composingText = engine.composing.toString()
+        if (hasComposition && composingText != suffix &&
+            !composingText.endsWith("@$suffix") && !composingText.endsWith("＠$suffix")
+        ) {
+            return emptyList()
+        }
         val matches = EMAIL_DOMAINS.filter {
             it.length > suffix.length && it.startsWith(suffix, ignoreCase = true)
         }.take(8)
@@ -1706,13 +2217,19 @@ class InputController(
         return matches
     }
 
-    /** 点选域名：组词态整段组词就是后缀、直接换成完整域名；直输态删后缀再提交 */
+    /**
+     * 点选域名：组词态把组词里的后缀换成完整域名，组词前缀原样保留
+     * （gm -> gmail.com、@gm -> @gmail.com、user@gm -> user@gmail.com，
+     * 不能把 @ / 本地部分一起吞掉）；直输态删已上屏后缀再提交。
+     */
     private fun commitEmailDomain(domain: String, suffixLength: Int) {
         val connection = inputConnection ?: return
         if (hasComposition) {
+            val composingText = engine.composing.toString()
+            val replacement = composingText.dropLast(suffixLength) + domain
             engine.reset()
             runCatching {
-                connection.setComposingText(domain, CURSOR_AT_END)
+                connection.setComposingText(replacement, CURSOR_AT_END)
                 connection.finishComposingText()
             }
         } else {
@@ -1793,7 +2310,9 @@ class InputController(
         var index = 0
         var chunks = 0
         while (index < value.length) {
-            val end = minOf(index + COMMIT_CHUNK_CHARS, value.length)
+            var end = minOf(index + COMMIT_CHUNK_CHARS, value.length)
+            // 不切断代理对：边界落在高代理后时退一格
+            if (end in 1 until value.length && value[end - 1].isHighSurrogate()) end--
             if (!commitChunk(connection, value.substring(index, end))) {
                 android.util.Log.w(
                     TAG,
@@ -1811,7 +2330,6 @@ class InputController(
     /** 提交一块；捕获 TransactionTooLargeException 等 IPC 异常并记录真实失败类型 */
     private fun commitChunk(connection: InputConnection, chunk: String): Boolean = try {
         connection.commitText(chunk, CURSOR_AT_END)
-        true
     } catch (tooLarge: android.os.TransactionTooLargeException) {
         android.util.Log.w(TAG, "上屏失败：TransactionTooLargeException（chars=${chunk.length}）")
         false
@@ -1833,7 +2351,7 @@ class InputController(
         }
         // 2) 删除前一个字素簇（代理对 / ZWJ 表情 / 组合字整删，不留半个字符），
         // 失败时退化成发送删除键
-        val before = runCatching { connection.getTextBeforeCursor(64, 0)?.toString() }
+        val before = runCatching { connection.getTextBeforeCursor(512, 0)?.toString() }
             .getOrNull().orEmpty()
         val length = lastGraphemeLength(before).coerceAtLeast(1)
         if (!connection.deleteSurroundingText(length, 0)) {
@@ -1855,8 +2373,8 @@ class InputController(
         // 自定义 actionId（EditorInfo.actionId）优先于 imeOptions 里的标准动作；
         // 两者都以 performEditorAction 的实际返回值判定是否已处理，
         // App 没处理时调用方才能回退换行。
-        if (info.actionId != 0) {
-            return connection.performEditorAction(info.actionId)
+        if (info.actionId != 0 && connection.performEditorAction(info.actionId)) {
+            return true
         }
         val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
         val hasAction = action != EditorInfo.IME_ACTION_NONE &&

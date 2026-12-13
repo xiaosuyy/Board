@@ -55,6 +55,7 @@ engine:
     - script_translator
   filters:
     - simplifier@zh_hans
+    - simplifier@zh_hant
     - uniquifier
 
 speller:
@@ -97,7 +98,7 @@ zh_hans:
 
 zh_hant:
   option_name: zh_hant
-  opencc_config: t2s.json
+  opencc_config: s2t.json
   tips: none
   excluded_types: [ reverse_lookup ]
 ...

@@ -43,6 +43,9 @@ interface InputEngine {
     /** 拆解选词学习：选中当前候选 [index] 只为记学习权重，提交文本丢弃。 */
     fun learnCandidate(index: Int) = Unit
 
+    /** 拆解整串学习：以整串拼音 [pinyin] 查询并选中 [text] 记权重，提交丢弃。 */
+    fun learnWholeWord(text: String, pinyin: String) = Unit
+
     /** 清空组词状态（切换输入框、失去焦点时调用） */
     fun reset()
 }

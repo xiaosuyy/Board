@@ -14,6 +14,11 @@ import java.util.UUID
  */
 class PhraseRepository(private val dao: PhraseDao) {
 
+    companion object {
+        /** 常用语长度上限：超长拒绝保存，不撑爆同步/上屏 */
+        const val MAX_PHRASE_CHARS = 2_000
+    }
+
     /** 正常列表（墓碑不出现），按用户顺序 */
     fun observe(): Flow<List<PhraseEntry>> = dao.observeActive()
 
@@ -30,7 +35,7 @@ class PhraseRepository(private val dao: PhraseDao) {
      */
     suspend fun add(text: String, sourceDeviceId: String? = null): String? {
         val normalized = text.trim()
-        if (normalized.isEmpty()) return null
+        if (normalized.isEmpty() || normalized.length > MAX_PHRASE_CHARS) return null
         val now = System.currentTimeMillis()
         val minOrder = dao.all()
             .filter { it.deletedAt == null }
@@ -53,7 +58,7 @@ class PhraseRepository(private val dao: PhraseDao) {
      */
     suspend fun updateText(phraseId: String, text: String): Boolean {
         val normalized = text.trim()
-        if (normalized.isEmpty()) return false
+        if (normalized.isEmpty() || normalized.length > MAX_PHRASE_CHARS) return false
         val existing = dao.findByPhraseId(phraseId) ?: return false
         if (existing.deletedAt != null) return false
         if (existing.text == normalized) return false

@@ -16,6 +16,7 @@ import com.board.ime.R
  */
 enum class PanelIcon(@DrawableRes val res: Int) {
     MORE(R.drawable.ic_board_more),
+    MORE_VERTICAL(R.drawable.ic_board_more_vertical),
     CLIPBOARD(R.drawable.ic_board_clipboard),
     EDIT(R.drawable.ic_board_edit),
     BACK(R.drawable.ic_board_back),

@@ -1,6 +1,7 @@
 package com.board.ime.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -162,6 +163,8 @@ class KeyboardView @JvmOverloads constructor(
     private val hitBounds = ArrayList<RectF>()
 
     private var pressedIndex = -1
+    /** 按下时绑定的键：布局中途变化下标错位时仍提交按下键 */
+    private var pressedKey: KeySpec? = null
     private var longPressFired = false
 
     /** 当前主触摸点 id（多点触控 rollover 用）；-1 = 无 */
@@ -190,10 +193,36 @@ class KeyboardView @JvmOverloads constructor(
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     /**
-     * 长按触发阈值（毫秒）。空格长按语音 / 语言键 / 标点键 / Shift 等共用，
-     * 默认 400ms，由宿主（输入法服务）从设置读取后注入，可配置。
+     * **空格长按语音**触发阈值（毫秒），默认 400ms。
+     *
+     * 只影响空格语音：退格连发 / 语言键 / 标点键 / Shift / 回车等其它长按
+     * 恒用 [DEFAULT_LONG_PRESS_DELAY_MS]，改语音时长不会连带改变它们的手感。
+     * 宿主注入初始值；之后设置页改动由本 View 监听偏好即时刷新（见
+     * [voiceDelayListener]），不必等输入视图重建。
      */
     var longPressDelayMs: Long = DEFAULT_LONG_PRESS_DELAY_MS
+
+    private val preferences by lazy {
+        com.board.ime.settings.BoardPreferences(context.applicationContext)
+    }
+
+    /** 设置页改「长按触发语音时长」后立即生效（与 ToolbarView 头像监听同一套路） */
+    private val voiceDelayListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == preferences.voiceLongPressKey) {
+                longPressDelayMs = preferences.voiceLongPressDelayMs.toLong()
+            }
+        }
+
+    /** 按下 [index] 键时安排长按：只有空格（语音）用可配置阈值 */
+    private fun scheduleLongPress(index: Int) {
+        val delay = if (keys.getOrNull(index)?.type == KeyType.SPACE) {
+            longPressDelayMs
+        } else {
+            DEFAULT_LONG_PRESS_DELAY_MS
+        }
+        handler.postDelayed(longPressRunnable, delay)
+    }
 
     /**
      * 空格键横向滑动 → 移动光标。
@@ -435,6 +464,10 @@ class KeyboardView @JvmOverloads constructor(
             }
         }
 
+        // 布局重建后下标可能指向别的键：按下键绑定优先，下标对不上就清按下态
+        if (pressedIndex >= 0 && keys.getOrNull(pressedIndex) != pressedKey) {
+            pressedIndex = -1
+        }
         // 竖列合并块：同一 stackId 的键合成一个外接矩形
         for (index in keys.indices) {
             val id = keys[index].stackId
@@ -1091,7 +1124,7 @@ class KeyboardView @JvmOverloads constructor(
                 if (index >= 0) {
                     longPressFired = false
                     setPressedIndex(index)
-                    handler.postDelayed(longPressRunnable, longPressDelayMs)
+                    scheduleLongPress(index)
                 }
             }
 
@@ -1187,7 +1220,7 @@ class KeyboardView @JvmOverloads constructor(
                     punctuationSwipeUp.reset()
                     setPressedIndex(index)
                     if (index >= 0) {
-                        handler.postDelayed(longPressRunnable, longPressDelayMs)
+                        scheduleLongPress(index)
                     }
                 }
             }
@@ -1218,7 +1251,7 @@ class KeyboardView @JvmOverloads constructor(
                     val index = findKeyIndex(downX, downY)
                     setPressedIndex(index)
                     if (index >= 0) {
-                        handler.postDelayed(longPressRunnable, longPressDelayMs)
+                        scheduleLongPress(index)
                     }
                 }
             }
@@ -1302,8 +1335,9 @@ class KeyboardView @JvmOverloads constructor(
         letterSwipeUp.reset()
         punctuationSwipeUp.reset()
         if (!wasLongPress && !wasCursorDrag && !wasSwipeDown && !wasSwipeUp && !wasLetterSwipeUp) {
-            keys.getOrNull(index)?.let { listener?.onKey(it) }
+            (pressedKey ?: keys.getOrNull(index))?.let { listener?.onKey(it) }
         }
+        pressedKey = null
         performClick()
     }
 
@@ -1331,6 +1365,27 @@ class KeyboardView @JvmOverloads constructor(
         listener?.onCursorMove(if (steps > 0) 1 else -1, if (steps > 0) steps else -steps)
     }
 
+    /**
+     * 主题切换前取消进行中的触摸：长按 repeat/长按判定/按下态全清，
+     * 多指或长按退格不绕过覆盖层继续输入。语音激活则取消语音。
+     */
+    fun cancelActiveTouch() {
+        cancelPendingTouch()
+        if (spaceVoiceActive) {
+            spaceVoiceActive = false
+            spaceVoiceCancelled = true
+            listener?.onSpaceVoiceCancel()
+        }
+        pressedIndex = -1
+        pressedKey = null
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        spaceCursorDrag.reset()
+        letterSwipeDown.reset()
+        letterSwipeUp.reset()
+        punctuationSwipeUp.reset()
+        invalidate()
+    }
+
     private fun cancelPendingTouch() {
         handler.removeCallbacks(longPressRunnable)
         repeatRunnable?.let(handler::removeCallbacks)
@@ -1338,6 +1393,7 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     private fun setPressedIndex(index: Int) {
+        pressedKey = keys.getOrNull(index)
         if (pressedIndex == index) return
         pressedIndex = index
         invalidate()
@@ -1366,7 +1422,15 @@ class KeyboardView @JvmOverloads constructor(
         return best
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // 每次挂载都同步一次最新语音长按时长，并监听后续改动即时生效
+        longPressDelayMs = preferences.voiceLongPressDelayMs.toLong()
+        preferences.registerListener(voiceDelayListener)
+    }
+
     override fun onDetachedFromWindow() {
+        preferences.unregisterListener(voiceDelayListener)
         cancelPendingTouch()
         super.onDetachedFromWindow()
     }

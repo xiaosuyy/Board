@@ -90,6 +90,14 @@ class PhraseEditActivity : Activity() {
                         Toast.makeText(this@PhraseEditActivity, "常用语不能为空", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
+                    if (text.trim().length > PhraseRepository.MAX_PHRASE_CHARS) {
+                        Toast.makeText(
+                            this@PhraseEditActivity,
+                            "常用语最长 ${PhraseRepository.MAX_PHRASE_CHARS} 字",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        return@setOnClickListener
+                    }
                     scope.launch {
                         val changed = if (phraseId == null) {
                             repository.add(text) != null
