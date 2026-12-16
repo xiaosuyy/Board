@@ -117,6 +117,31 @@ class BasicEngineTest {
     }
 
     @Test
+    fun `only the raw input candidate is marked isRawInput`() {
+        val candidates = engineTyping("hel").candidates()
+        assertEquals("hel", candidates.first().text)
+        assertTrue(candidates.first().isRawInput)
+        assertTrue(candidates.drop(1).none { it.isRawInput })
+        assertTrue(candidates.drop(1).isNotEmpty())
+    }
+
+    @Test
+    fun `space commits raw input not the correction`() {
+        // 悬浮皮肤藏原样后不高亮纠错的依据：空格语义是原样上屏
+        val engine = engineTyping("hel")
+        assertTrue(candidateTexts(engine).contains("hello"))
+        val result = engine.handleKey(EngineKey.Space) as EngineResult.Commit
+        assertEquals("hel ", result.text)
+    }
+
+    @Test
+    fun `unknown word yields only the marked raw candidate`() {
+        val candidates = engineTyping("zxq").candidates()
+        assertEquals(listOf("zxq"), candidates.map { it.text })
+        assertTrue(candidates.single().isRawInput)
+    }
+
+    @Test
     fun `password editor gate blocks candidates and learning`() {
         val engine = BasicEngine(InputMode.ENGLISH)
         engine.passwordEditor = true

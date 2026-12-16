@@ -33,6 +33,8 @@ class KeyboardTrayOverlayDrawable(
     private val radiusPx: Float,
     density: Float,
     private val docked: Boolean,
+    /** 顶部透明区高度（悬浮模块：高光只在按键区托盘上沿） */
+    private val topInsetPx: Float = 0f,
 ) : Drawable() {
 
     /** 顶部软高光带高度 */
@@ -71,11 +73,11 @@ class KeyboardTrayOverlayDrawable(
         // 1. 顶部软高光带（裁剪到托盘形状，跟随顶部圆角）
         if (glowBand > 0f) {
             path.reset()
-            TrayOutline.addTrayPath(path, 0f, 0f, w, h, r, docked)
+            TrayOutline.addTrayPath(path, 0f, topInsetPx, w, h, r, docked)
             val save = canvas.save()
             canvas.clipPath(path)
             glowPaint.shader = LinearGradient(
-                0f, 0f, 0f, glowBand,
+                0f, topInsetPx, 0f, topInsetPx + glowBand,
                 intArrayOf(
                     ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x2A else 0x30)),
                     ColorUtils.setAlphaComponent(highlightRgb, 0x00),
@@ -83,7 +85,7 @@ class KeyboardTrayOverlayDrawable(
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP,
             )
-            canvas.drawRect(0f, 0f, w, glowBand, glowPaint)
+            canvas.drawRect(0f, topInsetPx, w, topInsetPx + glowBand, glowPaint)
             glowPaint.shader = null
             canvas.restoreToCount(save)
         }
@@ -92,7 +94,7 @@ class KeyboardTrayOverlayDrawable(
         val half = strokeWidth / 2f
         val insetR = (r - half).coerceAtLeast(0f)
         path.reset()
-        TrayOutline.addTrayPath(path, half, half, w - half, h - half, insetR, docked)
+        TrayOutline.addTrayPath(path, half, topInsetPx + half, w - half, h - half, insetR, docked)
         strokePaint.color = ColorUtils.setAlphaComponent(highlightRgb, scaledAlpha(if (isDark) 0x30 else 0x50))
         strokePaint.strokeWidth = strokeWidth
         canvas.drawPath(path, strokePaint)

@@ -443,6 +443,14 @@ class KeyboardView @JvmOverloads constructor(
     /** 粉白胶囊内容投影遍：true 时文字/图标统一画成投影色、偏移一小截再画正文 */
     private var capsuleContentShadowPass = false
 
+    /** 液态玻璃内容高光遍：文字/图标上移画白色高光，玻璃浮雕感 */
+    private var glassContentHighlightPass = false
+    private val glassKeyShaderCache = HashMap<Int, android.graphics.LinearGradient>()
+    private val glassKeyMatrix = android.graphics.Matrix()
+    private val glassSpecularPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+
     /** 合并块当前厚度（px），内容上移半个厚度对齐键面中心 */
     private var stackDepthPx = 0f
     private val stackDepths = HashMap<Int, Float>()
@@ -702,6 +710,15 @@ class KeyboardView @JvmOverloads constructor(
                 drawKeyContent(canvas, key, contentRect)
                 capsuleContentShadowPass = false
                 canvas.restore()
+                if (theme.floatingModule) {
+                    // 液态玻璃图标/文字高光：上移一线白色浮雕
+                    canvas.save()
+                    canvas.translate(0f, -dp(0.6f))
+                    glassContentHighlightPass = true
+                    drawKeyContent(canvas, key, contentRect)
+                    glassContentHighlightPass = false
+                    canvas.restore()
+                }
             }
             drawKeyContent(canvas, key, contentRect)
             if (scale != 1f) canvas.restore()
@@ -741,9 +758,13 @@ class KeyboardView @JvmOverloads constructor(
         Color.argb(42, 110, 70, 90)
     }
 
-    /** 投影遍时把内容色统一换成投影色，其余时候原样 */
-    private fun contentColor(color: Int): Int =
-        if (capsuleContentShadowPass) capsuleContentShadowColor() else color
+    /** 投影/高光遍时把内容色统一换色，其余时候原样 */
+    private fun contentColor(color: Int): Int = when {
+        capsuleContentShadowPass -> capsuleContentShadowColor()
+        glassContentHighlightPass ->
+            Color.argb(if (theme.isDark) 110 else 140, 255, 255, 255)
+        else -> color
+    }
 
     /**
      * 粉白胶囊立体键帽：分层柔影 → 底部厚度侧壁（整块深一号）→ 键面
@@ -790,8 +811,13 @@ class KeyboardView @JvmOverloads constructor(
         // 键面：静止时贴顶、底边抬高一个厚度；按下时整体下沉、厚度变薄
         val sink = restDepth - depth
         keyFaceRect.set(rect.left, rect.top + sink, rect.right, rect.bottom - depth)
-        keyPaint.color = faceColor
-        canvas.drawRoundRect(keyFaceRect, radius, radius, keyPaint)
+        if (theme.floatingModule) {
+            keyPaint.color = faceColor
+            canvas.drawRoundRect(keyFaceRect, radius, radius, keyPaint)
+        } else {
+            keyPaint.color = faceColor
+            canvas.drawRoundRect(keyFaceRect, radius, radius, keyPaint)
+        }
 
         // 无高光带：高度只靠厚度边+投影暗示，高光会显双层玻璃（用户反馈）
         val faceRadius = minOf(radius, keyFaceRect.height() / 2f)
@@ -801,13 +827,13 @@ class KeyboardView @JvmOverloads constructor(
             keyFaceRect.right - faceRadius * 0.5f, keyFaceRect.bottom,
             keyPaint,
         )
-        rimPaint.color = if (theme.isDark) {
-            Color.argb(45, 255, 255, 255)
-        } else {
-            Color.argb(70, 255, 255, 255)
+        rimPaint.color = when {
+            theme.floatingModule && theme.isDark -> Color.argb(61, 255, 255, 255)
+            theme.floatingModule -> Color.argb(179, 255, 255, 255)
+            theme.isDark -> Color.argb(45, 255, 255, 255)
+            else -> Color.argb(70, 255, 255, 255)
         }
         canvas.drawRoundRect(keyFaceRect, radius, radius, rimPaint)
-
         keyContentRect.set(keyFaceRect)
     }
 

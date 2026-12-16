@@ -3,6 +3,8 @@ package com.board.ime.ui.panel
 import com.board.ime.voice.VoiceState
 
 import android.animation.ValueAnimator
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import com.board.ime.clipboard.ClipboardCounts
@@ -508,6 +510,43 @@ class TopPanelController(
     private var appliedState: TopPanelState? = null
     private var appliedLayout: PanelLayoutMode? = null
 
+    /**
+     * 打字让位合并 applyState：让位发生在按键进引擎之前，此时
+     * composing/候选还是旧值，立即 apply 会先按旧状态起一条
+     * 分离/收窄动画，同帧 updateInput 又按新候选打断它转边。
+     * 让位只改 state、把 apply 推迟到本帧消息末尾：同帧
+     * updateInput 的 apply 直接以最终状态单次转化，分离不被打断；
+     * 没有 updateInput 跟随时推迟的 apply 照常执行。
+     */
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingYieldApply = false
+
+    /**
+     * 让位延时代际：旧 Runnable 若在 applyState 清掉标志后仍留在
+     * 消息队列，下一次让位重新置标志时它会提前触发、用旧
+     * composing 起分离动画，随后 updateInput 再转边——偶发
+     * 分离被打断/双层残留。代际令牌保证只有最新一次让位的
+     * Runnable 能执行，applyState 同时摘掉队列里的旧任务。
+     */
+    private var yieldGeneration = 0
+
+    private fun scheduleYieldApply() {
+        if (pendingYieldApply) return
+        pendingYieldApply = true
+        val generation = ++yieldGeneration
+        mainHandler.post {
+            if (pendingYieldApply && generation == yieldGeneration) {
+                pendingYieldApply = false
+                applyState()
+            }
+        }
+    }
+
+    private fun cancelPendingYieldApply() {
+        pendingYieldApply = false
+        yieldGeneration++
+    }
+
     /** 状态切换动画的位移（取 token 里的最小间距，约 4dp） */
     private var enterOffsetPx: Float = 8f
 
@@ -579,6 +618,26 @@ class TopPanelController(
         candidateBar.onCandidateSelected = { index -> onCandidateSelected?.invoke(index) }
         candidateBar.onComposingClicked = { onComposingClicked?.invoke() }
         candidateBar.onExpandToggled = { toggleCandidatesExpanded() }
+        // 悬浮模块：候选栏左侧圆形更多钮与工具栏更多同一入口
+        candidateBar.onMoreRequested = { showMore() }
+        morePanel.onFloatingReopen = { showMore() }
+        morePanel.onFloatingInterrupted = {
+            // 动画中途 detach 已落终态：按当前状态校正各层可见性
+            if (state == TopPanelState.MORE) {
+                morePanel.visibility = View.VISIBLE
+                toolbar.visibility = View.GONE
+                candidateBar.visibility = View.GONE
+                toolboxView.visibility = View.GONE
+            } else {
+                morePanel.visibility = View.GONE
+                toolbar.visibility = visibleIf(state == TopPanelState.TOOLBAR)
+                candidateBar.visibility = visibleIf(
+                    state == TopPanelState.CANDIDATES ||
+                        state == TopPanelState.CANDIDATES_EXPANDED,
+                )
+                toolboxView.visibility = visibleIf(state == TopPanelState.TOOLBOX)
+            }
+        }
         candidateGridPanel.onCandidateSelected = { index -> onCandidateSelected?.invoke(index) }
         candidateGridPanel.onSegmentTap = { onSegmentTap?.invoke(it) }
         candidateGridPanel.onSegmentMergeToggle = { onSegmentMergeToggle?.invoke(it) }
@@ -664,6 +723,17 @@ class TopPanelController(
     ) {
         this.composing = composing
         hasCandidates = candidates.isNotEmpty()
+        // 安全网：更多融合态下组词一旦变化（无论按键经哪条路径进来，
+        // 宿主打字前让位没覆盖到时也一样），立即分离回候选栏/工具栏，
+        // 不让用户对着融合工具条盲打。打开更多时组词未变则不打扰，
+        // 用户在组词中途主动点开更多仍可停留。
+        if (state == TopPanelState.MORE &&
+            MoreTypingYield.shouldYield(moreOpenedComposing, composing.toString())
+        ) {
+            moreOpenedComposing = null
+            moreReturnState = null
+            state = derivedState()
+        }
         candidateBar.setSegmentFocus(segmentChips.indexOfFirst { it.second })
         candidateBar.render(candidates, mode, composing, statusText)
         candidateGridPanel.render(candidates, composing, segmentChips, mode)
@@ -711,15 +781,31 @@ class TopPanelController(
         applyState()
     }
 
+    /** 打开「更多」前的状态：关闭时回原处（展开候选态打开更多不丢展开） */
+    private var moreReturnState: TopPanelState? = null
+
+    /** 打开「更多」瞬间的组词快照：之后组词变化即判定为打字，分离回候选栏 */
+    private var moreOpenedComposing: String? = null
+
     fun showMore() {
         if (state == TopPanelState.MORE) return
+        moreReturnState = state
+        moreOpenedComposing = composing.toString()
         state = TopPanelState.MORE
         applyState()
     }
 
     fun closeMore() {
         if (state != TopPanelState.MORE) return
-        state = derivedState()
+        val back = moreReturnState
+        moreReturnState = null
+        moreOpenedComposing = null
+        state = when (back) {
+            TopPanelState.TOOLBAR -> TopPanelState.TOOLBAR
+            TopPanelState.CANDIDATES, TopPanelState.CANDIDATES_EXPANDED ->
+                if (composing.isNotEmpty() || hasCandidates) back else derivedState()
+            else -> derivedState()
+        }
         applyState()
     }
 
@@ -729,8 +815,11 @@ class TopPanelController(
      */
     fun yieldMoreOrToolboxForTyping() {
         if (state != TopPanelState.MORE && state != TopPanelState.TOOLBOX) return
+        moreReturnState = null
+        moreOpenedComposing = null
         state = derivedState()
-        applyState()
+        // 合并同帧 updateInput 的 applyState，分离动画不被同帧打断转边
+        scheduleYieldApply()
     }
 
     /**
@@ -765,7 +854,7 @@ class TopPanelController(
         if (state != TopPanelState.KEYBOARD_SWITCH) return
         keyboardSwitchReturnState = null
         state = derivedState()
-        applyState()
+        scheduleYieldApply()
     }
 
     fun showClipboard() {
@@ -823,6 +912,9 @@ class TopPanelController(
 
     /** 输入框切换 / 失去焦点：回到初始状态（语音异常提示除外，见 voiceSticky） */
     fun resetToIdle() {
+        cancelPendingYieldApply()
+        moreOpenedComposing = null
+        moreReturnState = null
         composing = ""
         hasCandidates = false
         candidateBar.clear()
@@ -836,6 +928,19 @@ class TopPanelController(
         // 语音不可用的提示必须留到用户明确退出为止，不能被输入视图刷新冲掉
         state = if (voiceSticky) TopPanelState.VOICE else TopPanelState.TOOLBAR
         applyState()
+        // 打断正在跑的收窄/分离/展开动画并立即显示待机工具栏：
+        // 输入框已切换，不能等收窄动画播完才露出工具栏，
+        // 更不能让旧动画的 onEnd 把可见性改回去
+        candidateBar.cancelBarAnimation()
+        toolboxView.cancelBarAnimation()
+        morePanel.stopFloating()
+        morePanel.visibility = View.GONE
+        if (state == TopPanelState.TOOLBAR) {
+            candidateBar.visibility = View.GONE
+            toolboxView.visibility = View.GONE
+            toolbar.visibility = View.VISIBLE
+            toolbar.resetIconReveal()
+        }
     }
 
     fun submitClipboard(items: List<ClipboardSummary>, counts: ClipboardCounts) {
@@ -852,6 +957,23 @@ class TopPanelController(
         // 只刷当前可见面板，隐藏面板延迟到显示时刷，applyTheme 不卡首帧；
         // 剪贴板面板不走全量重建（其 applyTheme 内部增量/延迟）
         applyThemeForState(state, theme)
+        // 融合/收缩动画中切深浅色：更多层还盖在上面，必须同步新主题，
+        // 否则动画期间表面/图标停在旧色、结束才跳变
+        if (state != TopPanelState.MORE && morePanel.isFloatingAnimating) {
+            applyThemeForState(TopPanelState.MORE, theme)
+        }
+        if (!theme.floatingModule) {
+            // 切走悬浮皮肤：停融合/展开动画、融合层不再覆盖底层，强制重套可见性
+            candidateBar.cancelBarAnimation()
+            toolboxView.cancelBarAnimation()
+            morePanel.resetFloating(1f)
+            if (appliedState != null) {
+                appliedState = null
+                applyState()
+            }
+        } else if (state == TopPanelState.MORE && !morePanel.isFloatingAnimating) {
+            morePanel.resetFloating(1f)
+        }
     }
 
     private fun applyThemeForState(target: TopPanelState, theme: KeyboardTheme) {
@@ -1023,6 +1145,8 @@ class TopPanelController(
         else TopPanelState.TOOLBAR
 
     private fun applyState() {
+        // 任何立即 apply 都 supersede 待合并的让位 apply
+        cancelPendingYieldApply()
         val previousState = appliedState
         val layout = when {
             state == TopPanelState.TRANSLATION -> PanelLayoutMode.TRANSLATION_ONLY
@@ -1035,23 +1159,279 @@ class TopPanelController(
             else -> PanelLayoutMode.CLIPBOARD_ONLY
         }
 
+        if (previousState == state) {
+            // 同状态刷新也要校正残留层：融合表面是半透磨砂，底层
+            // 候选栏/工具栏若残留 VISIBLE，圆钮与胶囊左缘会透出
+            // 双层叠压（真机截图）。动画进行中不干预，动画层自理。
+            if (!morePanel.isFloatingAnimating) {
+                when (state) {
+                    TopPanelState.MORE -> {
+                        toolbar.visibility = View.GONE
+                        candidateBar.visibility = View.GONE
+                        toolboxView.visibility = View.GONE
+                        morePanel.visibility = View.VISIBLE
+                    }
+                    TopPanelState.CANDIDATES,
+                    TopPanelState.CANDIDATES_EXPANDED -> {
+                        morePanel.visibility = View.GONE
+                        toolbar.visibility = View.GONE
+                        candidateBar.visibility = View.VISIBLE
+                    }
+                    TopPanelState.TOOLBAR -> {
+                        morePanel.visibility = View.GONE
+                        if (!candidateBar.isBarAnimating &&
+                            !toolboxView.isBarAnimating
+                        ) {
+                            candidateBar.visibility = View.GONE
+                            toolboxView.visibility = View.GONE
+                            toolbar.visibility = View.VISIBLE
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
         if (previousState != state) {
             appliedState = state
             val candidateVisible = state == TopPanelState.CANDIDATES ||
                 state == TopPanelState.CANDIDATES_EXPANDED
-            toolbar.visibility = visibleIf(state == TopPanelState.TOOLBAR)
+            val prevCandidate = previousState == TopPanelState.CANDIDATES ||
+                previousState == TopPanelState.CANDIDATES_EXPANDED
+            // ---- 悬浮模块状态转化矩阵（每条边独立动画，不用通用淡入）----
+            // 闲置窄→输入：候选主条左向展开；输入→闲置：收窄靠右+图标淡入
+            // 闲置/输入→更多：两模块水滴融合（窄起步先展开再桥接）
+            // 更多→回原状态：分离回窄胶囊/满宽候选栏/工具箱
+            // 任意→工具箱：闲置展开、输入内容滑入、更多分离落工具箱
+            // 工具箱→回原状态：回闲置收窄、回输入内容滑入
+            // 融合层/展开层自己画表面，底层动画全程隐藏防半透残影。
+            val floating = pendingTheme?.floatingModule == true
+
+            // 捕获当前主条左缘作起步（动画中途打断不跳变），并停旧动画
+            var startLeft = Float.NaN
+            val wasBarAnimating = floating &&
+                (candidateBar.isBarAnimating || toolboxView.isBarAnimating)
+            var moreWasAnimating = false
+            if (floating) {
+                when {
+                    morePanel.isFloatingAnimating && state != TopPanelState.MORE &&
+                        previousState != TopPanelState.MORE -> {
+                        // 分离中途打字/切状态：停分离，从当前左缘转入新动画
+                        moreWasAnimating = true
+                        startLeft = morePanel.currentMainLeftPx()
+                        morePanel.stopFloating()
+                        morePanel.visibility = View.GONE
+                    }
+                    candidateBar.isBarAnimating ->
+                        startLeft = candidateBar.currentMainLeftPx()
+                    toolboxView.isBarAnimating ->
+                        startLeft = toolboxView.currentMainLeftPx()
+                    previousState == TopPanelState.TOOLBAR ->
+                        startLeft = toolbar.idleCapsuleLeftPx()
+                }
+            }
+            var idleLeft = Float.NaN
+            var fullLeft = Float.NaN
+
+            val floatingExpand = floating && state == TopPanelState.MORE &&
+                previousState != null && previousState != TopPanelState.MORE
+            val floatingCollapse = floating && previousState == TopPanelState.MORE &&
+                (state == TopPanelState.TOOLBAR || candidateVisible ||
+                    state == TopPanelState.TOOLBOX)
+            // 窄⇄宽：闲置↔输入、闲置↔工具箱
+            val barExpand = floating && previousState == TopPanelState.TOOLBAR &&
+                (state == TopPanelState.CANDIDATES || state == TopPanelState.TOOLBOX)
+            val barShrink = floating && state == TopPanelState.TOOLBAR &&
+                (previousState == TopPanelState.CANDIDATES ||
+                    previousState == TopPanelState.TOOLBOX)
+            // 满宽内容互换：输入↔工具箱（主条不动，内容滑入）
+            val contentReveal = floating &&
+                ((prevCandidate && state == TopPanelState.TOOLBOX) ||
+                    (previousState == TopPanelState.TOOLBOX &&
+                        state == TopPanelState.CANDIDATES))
+
+            toolbar.visibility = visibleIf(
+                state == TopPanelState.TOOLBAR && !floatingCollapse && !barShrink,
+            )
             voiceHeader.visibility = visibleIf(state == TopPanelState.VOICE)
-            candidateBar.visibility = visibleIf(candidateVisible)
+            candidateBar.visibility = visibleIf(
+                (candidateVisible && !floatingCollapse) ||
+                    (barShrink && previousState == TopPanelState.CANDIDATES),
+            )
             candidateBar.setExpanded(state == TopPanelState.CANDIDATES_EXPANDED)
-            morePanel.visibility = visibleIf(state == TopPanelState.MORE)
-            toolboxView.visibility = visibleIf(state == TopPanelState.TOOLBOX)
+            morePanel.visibility = visibleIf(
+                state == TopPanelState.MORE || floatingCollapse,
+            )
+            toolboxView.visibility = visibleIf(
+                (state == TopPanelState.TOOLBOX && !floatingCollapse) ||
+                    (barShrink && previousState == TopPanelState.TOOLBOX),
+            )
             clipboardHeader.visibility = visibleIf(state == TopPanelState.CLIPBOARD)
             translationHeader.visibility = visibleIf(state == TopPanelState.TRANSLATION)
             phrasesHeader.visibility = visibleIf(state == TopPanelState.PHRASES)
             emojiHeader.visibility = visibleIf(state == TopPanelState.EMOJI)
             keyboardSwitchBar.visibility = visibleIf(state == TopPanelState.KEYBOARD_SWITCH)
             pendingTheme?.let { applyThemeForState(state, it) }
-            animateIn(visiblePanelChild())
+            // 收窄动画的宿主视图也要套主题（它不是当前状态，applyThemeForState 不覆盖）
+            if (barShrink) pendingTheme?.let {
+                applyThemeForState(previousState!!, it)
+            }
+            if (floating) {
+                // 工具栏主题可能尚未下发（当前不在闲置态）：先套主题再算
+                // 窄胶囊左缘，否则高度/热区按旧皮肤算，落位跳变
+                pendingTheme?.let { applyThemeForState(TopPanelState.TOOLBAR, it) }
+                idleLeft = toolbar.idleCapsuleLeftPx()
+                fullLeft = if (toolbar.width > 0) {
+                    FloatingModuleGeometry.mainBarLeftPx(
+                        toolbar.width.toFloat(), toolbar.height.toFloat(),
+                        toolbar.resources.displayMetrics.density,
+                    )
+                } else Float.NaN
+                if (!startLeft.isFinite()) startLeft = fullLeft
+                if (previousState == TopPanelState.TOOLBAR && !wasBarAnimating &&
+                    !moreWasAnimating
+                ) {
+                    // 静止待机起步才是窄胶囊位；分离中途转边保留捕获的
+                    // 当前左缘，不被 idle 覆盖弹回窄胶囊
+                    startLeft = idleLeft
+                }
+            }
+            when {
+                floatingExpand -> {
+                    candidateBar.cancelBarAnimation()
+                    toolboxView.cancelBarAnimation()
+                    if (!morePanel.isFloatingAnimating) morePanel.resetFloating(0f)
+                    // 分离端点与当前左缘区分：跨宿主展开中途打开更多时
+                    // 当前表面左缘就是融合端点（fromMain，不向窄位右退）；
+                    // 闲置静止打开端点为窄胶囊，输入/工具箱为满宽
+                    val separated = if (previousState == TopPanelState.TOOLBAR ||
+                        wasBarAnimating
+                    ) idleLeft else fullLeft
+                    val fromMain = if (wasBarAnimating) startLeft else Float.NaN
+                    morePanel.playFloating(
+                        expand = true,
+                        separatedMainLeftPx = separated,
+                        fromMainLeftPx = fromMain,
+                    ) {
+                        if (state == TopPanelState.MORE) {
+                            toolbar.visibility = View.GONE
+                            candidateBar.visibility = View.GONE
+                            toolboxView.visibility = View.GONE
+                        }
+                    }
+                }
+                floatingCollapse -> {
+                    // 分离端点按回原状态：闲置窄、输入/工具箱满宽
+                    val separated = if (state == TopPanelState.TOOLBAR) idleLeft else fullLeft
+                    morePanel.playFloating(expand = false, separatedMainLeftPx = separated) {
+                        if (state != TopPanelState.MORE) {
+                            morePanel.visibility = View.GONE
+                            toolbar.visibility = visibleIf(state == TopPanelState.TOOLBAR)
+                            if (state == TopPanelState.TOOLBAR) toolbar.playIconReveal()
+                            candidateBar.visibility = visibleIf(
+                                state == TopPanelState.CANDIDATES ||
+                                    state == TopPanelState.CANDIDATES_EXPANDED,
+                            )
+                            toolboxView.visibility =
+                                visibleIf(state == TopPanelState.TOOLBOX)
+                            if (state == TopPanelState.TOOLBOX) {
+                                toolboxView.playContentReveal()
+                            }
+                        }
+                    }
+                }
+                barExpand -> {
+                    if (state == TopPanelState.CANDIDATES) {
+                        toolboxView.cancelBarAnimation()
+                    } else {
+                        candidateBar.cancelBarAnimation()
+                    }
+                    val target: FloatingBarAnimatable =
+                        if (state == TopPanelState.CANDIDATES) candidateBar else toolboxView
+                    // fromLeft=当前表面左缘（跨宿主/分离转边），
+                    // narrowLeft=窄胶囊端点，两者区分续接不重置进度
+                    target.playBarExpand(startLeft, idleLeft)
+                }
+                barShrink -> {
+                    if (previousState == TopPanelState.CANDIDATES) {
+                        toolboxView.cancelBarAnimation()
+                    } else {
+                        candidateBar.cancelBarAnimation()
+                    }
+                    val source: FloatingBarAnimatable =
+                        if (previousState == TopPanelState.CANDIDATES) {
+                            candidateBar
+                        } else {
+                            toolboxView
+                        }
+                    // 分离中途转边收窄从捕获的当前左缘出发，
+                    // 不先弹回满宽再收窄
+                    source.playBarShrink(idleLeft, startLeft) {
+                        if (state == TopPanelState.TOOLBAR) {
+                            candidateBar.visibility = View.GONE
+                            toolboxView.visibility = View.GONE
+                            toolbar.visibility = View.VISIBLE
+                            toolbar.playIconReveal()
+                        }
+                    }
+                }
+                contentReveal -> {
+                    if (wasBarAnimating || moreWasAnimating) {
+                        // 主条还在展开/分离中途互换宿主：新宿主从当前
+                        // 左缘续接展开，不 cancel 弹满宽再滑入
+                        if (state == TopPanelState.TOOLBOX) {
+                            candidateBar.cancelBarAnimation()
+                            toolboxView.playBarExpand(startLeft, idleLeft)
+                        } else {
+                            toolboxView.cancelBarAnimation()
+                            candidateBar.playBarExpand(startLeft, idleLeft)
+                        }
+                    } else {
+                        candidateBar.cancelBarAnimation()
+                        toolboxView.cancelBarAnimation()
+                        if (state == TopPanelState.TOOLBOX) {
+                            toolboxView.playContentReveal()
+                        } else {
+                            candidateBar.playContentReveal()
+                        }
+                    }
+                }
+                else -> {
+                    if (floating && (wasBarAnimating || moreWasAnimating) &&
+                        startLeft.isFinite() && fullLeft.isFinite() &&
+                        kotlin.math.abs(startLeft - fullLeft) > 0.5f &&
+                        (candidateVisible || state == TopPanelState.TOOLBOX)
+                    ) {
+                        // 分离/展开中途转到展开候选等边：宿主从当前
+                        // 左缘续接展开，不 cancel 弹满宽
+                        if (candidateVisible) {
+                            toolboxView.cancelBarAnimation()
+                            candidateBar.playBarExpand(startLeft, idleLeft)
+                        } else {
+                            candidateBar.cancelBarAnimation()
+                            toolboxView.playBarExpand(startLeft, idleLeft)
+                        }
+                    } else if (floating) {
+                        candidateBar.cancelBarAnimation()
+                        toolboxView.cancelBarAnimation()
+                    }
+                    if (floating && previousState == TopPanelState.MORE) {
+                        // 更多里点工具去其它面板：不做收缩动画，进度归零待下次展开
+                        morePanel.resetFloating(0f)
+                    }
+                    if (floating) {
+                        // 其它悬浮转化（展开候选/切换条/面板）：表面连续，
+                        // 不做通用淡入/位移，避免胶囊闪没
+                        visiblePanelChild()?.let {
+                            it.alpha = 1f
+                            it.translationX = 0f
+                            it.translationY = 0f
+                        }
+                    } else {
+                        animateIn(visiblePanelChild())
+                    }
+                }
+            }
         }
 
         if (appliedLayout != layout) {
@@ -1166,6 +1546,18 @@ internal object PanelBackLogic {
         TopPanelState.VOICE -> Action.CANCEL_VOICE
         TopPanelState.TOOLBAR, TopPanelState.CANDIDATES -> Action.NONE
     }
+}
+
+/** 更多融合态打字让位判定（JVM 单测覆盖） */
+internal object MoreTypingYield {
+
+    /**
+     * 打开更多后组词发生变化 = 用户在打字，融合态应分离回候选栏；
+     * 组词与打开瞬间一致（组词中途主动点开更多、联想刷新）不打扰。
+     * 无快照（非 showMore 路径进入）不误判。
+     */
+    fun shouldYield(openedComposing: String?, currentComposing: String): Boolean =
+        openedComposing != null && openedComposing != currentComposing
 }
 
 /** 搜索态按键放行判定（JVM 单测覆盖） */

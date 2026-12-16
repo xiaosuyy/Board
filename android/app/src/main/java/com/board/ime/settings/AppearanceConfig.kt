@@ -59,34 +59,17 @@ enum class AppearanceRadius(val label: String, val minDp: Float, val maxDp: Floa
 data class AppearanceConfig(
     val colors: Map<AppearanceColor, Int> = emptyMap(),
     val radii: Map<AppearanceRadius, Float> = emptyMap(),
-    /** 键盘背景不透明度（0～1，1 = 完全不透明）。只作用于键盘底色，按键 / 候选栏保持实心。 */
+    /**
+     * 键盘背景不透明度（0～1，1 = 完全不透明）。
+     * 普通皮肤只作用于键盘底色（托盘），按键保持实心；悬浮模块皮肤
+     * 托盘恒不透明，此值改为缩放模块面色（圆钮/主条等玻璃面）的
+     * alpha，见 KeyboardTheme.withOverrides。无整窗背景模糊：
+     * 半透明处透出的是清晰的宿主内容。
+     */
     val keyboardBackgroundAlpha: Float = DEFAULT_KEYBOARD_BACKGROUND_ALPHA,
-    /** 键盘背景毛玻璃强度（0～1，0 = 关闭，只半透明；1 = 最大模糊）。需 Android 12+ 才真正模糊。 */
-    val keyboardBlurStrength: Float = DEFAULT_KEYBOARD_BLUR_STRENGTH,
 ) {
     @ColorInt
     fun colorOr(target: AppearanceColor, fallback: Int): Int = colors[target] ?: fallback
-
-    /**
-     * 实际生效的毛玻璃强度：显式设置优先；没设过时由不透明度推出
-     * （越透明越模糊），保证外观页「半透明自动毛玻璃」的说明真实成立。
-     */
-    val effectiveBlurStrength: Float
-        get() {
-            // 坏值（NaN/Infinity，同步或手改 prefs 可能写入）不能透传：
-            // NaN 参与 maxOf/coerceIn 仍是 NaN，下游模糊半径会变 NaN
-            val alpha = if (keyboardBackgroundAlpha.isFinite()) {
-                keyboardBackgroundAlpha.coerceIn(0f, 1f)
-            } else {
-                DEFAULT_KEYBOARD_BACKGROUND_ALPHA
-            }
-            val blur = if (keyboardBlurStrength.isFinite()) {
-                keyboardBlurStrength.coerceIn(0f, 1f)
-            } else {
-                DEFAULT_KEYBOARD_BLUR_STRENGTH
-            }
-            return maxOf(blur, 1f - alpha)
-        }
 
     fun color(target: AppearanceColor): Int? = colors[target]
 
@@ -103,20 +86,15 @@ data class AppearanceConfig(
         const val UNSET_RADIUS = -1f
 
         /**
-         * 键盘背景不透明度：默认 0.85（Liquid Glass）。
-         * 底板半透明 + 窗口级 FLAG_BLUR_BEHIND（强度由 1-alpha 推出 ≈ 0.15）
-         * 形成 iOS 式毛玻璃；用户在外观页拖到 1 即恢复完全不透明。
-         * 只影响「从未存过该值」的默认读取，已保存过不透明度的用户不受影响。
+         * 键盘背景不透明度默认值 0.97：接近不透明，只留极轻的透出感；
+         * 用户在外观页拖到 1 即完全不透明，拖低则宿主内容清晰透出
+         * （不做整窗模糊）。只影响「从未存过该值」的默认读取，
+         * 已保存过不透明度的用户不受影响。
          */
         const val DEFAULT_KEYBOARD_BACKGROUND_ALPHA = 0.97f
 
         /** 下限不能太低，否则键位看不清、误触增加 */
         const val MIN_KEYBOARD_BACKGROUND_ALPHA = 0.2f
         const val MAX_KEYBOARD_BACKGROUND_ALPHA = 1f
-
-        /** 键盘背景毛玻璃：不单独设置，由不透明度推出（1 - alpha）；此为未推出时的兜底值 */
-        const val DEFAULT_KEYBOARD_BLUR_STRENGTH = 0f
-        const val MIN_KEYBOARD_BLUR_STRENGTH = 0f
-        const val MAX_KEYBOARD_BLUR_STRENGTH = 1f
     }
 }

@@ -77,6 +77,7 @@ internal class ToolItemView @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.glassIcons = theme.floatingModule
         textPaint.textSize = theme.moreLabelSize
         textPaint.typeface = CapsuleFont.resolve(
             context, theme.useHandwrittenFont, android.graphics.Typeface.DEFAULT, owner = this,
@@ -92,6 +93,20 @@ internal class ToolItemView @JvmOverloads constructor(
     fun setDragging(value: Boolean) {
         if (dragging == value) return
         dragging = value
+        invalidate()
+    }
+
+    /**
+     * 动画拦截触摸时清子项状态：按下/长按计时/拖动态一并取消，
+     * 不回调拖动取消（宿主已统一清理），避免拦截后子项收不到
+     * ACTION_CANCEL 而残留高亮、或长按计时在动画中途触发拖动。
+     */
+    fun clearPressedState() {
+        handler.removeCallbacks(longPress)
+        pressed = false
+        dragging = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        isPressed = false
         invalidate()
     }
 

@@ -124,6 +124,8 @@ data class KeyboardTheme(
     val useHandwrittenFont: Boolean = false,
     /** 「更多」入口专属形象（仅粉白胶囊） */
     val useKittyMoreIcon: Boolean = false,
+    /** 悬浮模块皮肤：主条与圆形更多钮分离，展开时融合（见 KeyboardPalette） */
+    val floatingModule: Boolean = false,
 ) {
     /**
      * 键盘背景板（tray）圆角：粉白胶囊皮肤背景板方角铺满（半径 0，
@@ -131,7 +133,7 @@ data class KeyboardTheme(
      * 其它主题沿用 [radiusLarge]。
      */
     val trayRadiusPx: Float
-        get() = if (toolbarCapsuleBackground != null) 0f else radiusLarge
+        get() = if (toolbarCapsuleBackground != null && !floatingModule) 0f else radiusLarge
 
     companion object {
 
@@ -290,7 +292,13 @@ data class KeyboardTheme(
                 keyTextSize = dimen(R.dimen.kb_key_text_size),
                 functionKeyTextSize = dimen(R.dimen.kb_key_text_size_function),
 
-                topPanelHeight = dimen(R.dimen.kb_top_panel_height).toInt(),
+                // 悬浮模块：顶栏降一档，圆钮与候选/工具主条同为 38dp 等高对齐
+                topPanelHeight = if (paletteColors?.floatingModule == true) {
+                    (com.board.ime.ui.panel.FloatingModuleGeometry.PANEL_HEIGHT_DP * density)
+                        .roundToInt()
+                } else {
+                    dimen(R.dimen.kb_top_panel_height).toInt()
+                },
                 panelHorizontalPadding = dimen(R.dimen.kb_panel_horizontal_padding).toInt(),
                 panelCornerRadius = dimen(R.dimen.kb_panel_corner_radius),
                 panelPillCornerRadius = dimen(R.dimen.kb_panel_pill_corner_radius),
@@ -341,6 +349,7 @@ data class KeyboardTheme(
                 paletteKeyCornerRadiusPx = paletteColors?.keyCornerRadiusDp?.times(density),
                 useHandwrittenFont = paletteColors?.useHandwrittenFont ?: false,
                 useKittyMoreIcon = paletteColors?.useKittyMoreIcon ?: false,
+                floatingModule = paletteColors?.floatingModule ?: false,
             )
             return base.withOverrides(geometry, appearance, density)
         }
@@ -429,12 +438,24 @@ data class KeyboardTheme(
                     com.board.ime.settings.KeyboardGeometry.MAX_GAP_DP,
                 )
 
-            // 键盘背景 / 工具栏背景 / 候选栏背景合并为「整体键盘背景」：
-            // 三个区域同色、同透明度，中间不再有分界线。
+            // 不透明度滑块的作用范围按皮肤分：
+            // - 普通皮肤：键盘/工具栏/候选栏背景合并为「整体键盘背景」，
+            //   三个区域同色、同透明度，中间不再有分界线；
+            // - 悬浮模块：托盘（按键区背景板）恒不透明，滑块不得把整个
+            //   背景板变透（否则按键悬空、顶栏模块与托盘一起糊掉），
+            //   改为只缩放模块面色 alpha（圆钮/主条玻璃面及其同族的
+            //   panelSurface 面），默认 0.97 时几乎无变化，拖低模块变透、
+            //   托盘与按键保持实心。
+            val backgroundAlpha = if (appearance.keyboardBackgroundAlpha.isFinite()) {
+                appearance.keyboardBackgroundAlpha.coerceIn(0f, 1f)
+            } else {
+                1f
+            }
             val resolvedKeyboardBackground = applyBackgroundAlpha(
                 keyboardBackgroundOverride ?: keyboardBackground,
-                appearance.keyboardBackgroundAlpha,
+                if (floatingModule) 1f else backgroundAlpha,
             )
+            val moduleAlphaScale = if (floatingModule) backgroundAlpha else 1f
 
             return copy(
                 keyboardBackground = resolvedKeyboardBackground,
@@ -461,6 +482,13 @@ data class KeyboardTheme(
                 candidateText = resolvedCandidateText,
                 candidateMutedText = resolvedMutedText,
                 iconColor = resolvedIconColor,
+                // 悬浮模块面色随不透明度滑块缩放；非悬浮 scale=1 原样保留，
+                // 胶囊等其它皮肤的胶囊面/面板面不受滑块影响（与旧行为一致）
+                toolbarCapsuleBackground = toolbarCapsuleBackground?.let {
+                    scaleAlpha(it, moduleAlphaScale)
+                },
+                panelSurface = scaleAlpha(panelSurface, moduleAlphaScale),
+                panelSurfacePressed = scaleAlpha(panelSurfacePressed, moduleAlphaScale),
                 candidateSelectedBackground = selectedBackgroundOverride ?: candidateSelectedBackground,
                 candidateSelectedText = selectedBackgroundOverride?.let(::autoTextColor)
                     ?: candidateSelectedText,
@@ -529,5 +557,19 @@ data class KeyboardTheme(
                 color,
                 ((if (alpha.isFinite()) alpha else 1f).coerceIn(0f, 1f) * 255).roundToInt(),
             )
+
+        /**
+         * 按比例缩放颜色**自身**的 alpha（悬浮模块面色用）：面色本就是
+         * 半透玻璃（alpha<255），滑块是乘数而非绝对值，拖到 1 恢复
+         * 皮肤原面色、拖低更透；坏值按不缩放。
+         */
+        private fun scaleAlpha(color: Int, scale: Float): Int {
+            val safeScale = if (scale.isFinite()) scale.coerceIn(0f, 1f) else 1f
+            if (safeScale >= 1f) return color
+            return androidx.core.graphics.ColorUtils.setAlphaComponent(
+                color,
+                (android.graphics.Color.alpha(color) * safeScale).roundToInt(),
+            )
+        }
     }
 }

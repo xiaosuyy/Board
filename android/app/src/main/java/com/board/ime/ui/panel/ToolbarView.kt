@@ -79,6 +79,8 @@ class ToolbarView @JvmOverloads constructor(
         alpha = 48
     }
     private val avatarMatrix = Matrix()
+    private var avatarShader: BitmapShader? = null
+    private var avatarShaderBitmap: Bitmap? = null
 
     private val preferences by lazy { BoardPreferences(context.applicationContext) }
 
@@ -148,11 +150,20 @@ class ToolbarView @JvmOverloads constructor(
     private val longPress = Runnable { beginDrag() }
 
     fun applyTheme(theme: KeyboardTheme) {
+        // 主题切换会改变悬浮/非悬浮布局骨架：旧热区必须立即作废重建，
+        // 否则尺寸不变时 onSizeChanged 不触发，点位仍按上一皮肤走
+        cancelDrag(animateReturn = false)
+        iconRevealAnimator?.cancel()
+        iconReveal = 1f
+        pressed = null
+        pressedTool = -1
         this.theme = theme
         painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.glassIcons = theme.floatingModule
         painter.kittyMoreIcon = theme.useKittyMoreIcon
         painter.darkMode = theme.isDark
         setBackgroundColor(Color.TRANSPARENT)
+        rebuildBounds()
         requestLayout()
         invalidate()
     }
@@ -185,6 +196,36 @@ class ToolbarView @JvmOverloads constructor(
         contentDescription = "更多，工具栏，收起键盘"
     }
 
+    /** 图标淡入进度（收窄落位时表面不动、只淡入剪切板/收起图标） */
+    private var iconReveal = 1f
+    private var iconRevealAnimator: android.animation.ValueAnimator? = null
+
+    fun playIconReveal() {
+        iconRevealAnimator?.cancel()
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            iconReveal = 1f
+            invalidate()
+            return
+        }
+        iconRevealAnimator = android.animation.ValueAnimator.ofFloat(0.25f, 1f).apply {
+            duration = 200L
+            interpolator = android.view.animation.PathInterpolator(0.65f, 0f, 0.35f, 1f)
+            addUpdateListener {
+                iconReveal = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    /** 立即显示图标（resetToIdle 打断收窄/淡入时不留半透明图标） */
+    fun resetIconReveal() {
+        iconRevealAnimator?.cancel()
+        iconRevealAnimator = null
+        iconReveal = 1f
+        invalidate()
+    }
+
     fun desiredHeight(): Int = theme.topPanelHeight
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -196,6 +237,12 @@ class ToolbarView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (oldw > 0 && (w != oldw || h != oldh)) {
+            // 尺寸变化热区/拖动槽位失效：清拖动态与按下态后重建
+            cancelDrag(animateReturn = false)
+            pressed = null
+            pressedTool = -1
+        }
         rebuildBounds()
     }
 
@@ -207,6 +254,19 @@ class ToolbarView @JvmOverloads constructor(
     private fun effectiveHitSize(): Float {
         val nominal = theme.toolHitSize.toFloat()
         if (width <= 0 || minimal || tools.isEmpty()) return nominal
+        if (theme.floatingModule) {
+            // 悬浮模块：更多在左侧圆钮，主条内只有工具 + 收起；
+            // 热区按主条可用宽收窄，工具再多也不压圆钮/间距、不静默丢弃
+            val density = resources.displayMetrics.density
+            val mainWidth = FloatingModuleGeometry.mainBarRightPx(
+                width.toFloat(), height.toFloat(), density,
+            ) - FloatingModuleGeometry.mainBarLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val available = mainWidth - 2f * theme.toolSidePadding -
+                tools.size * theme.spaceXs.toFloat()
+            return minOf(nominal, available / (tools.size + 1)).coerceAtLeast(1f)
+        }
         val slots = tools.size + 2
         val gaps = (tools.size + 1) * theme.spaceXs.toFloat()
         val available = width - 2f * theme.toolSidePadding - gaps
@@ -219,9 +279,39 @@ class ToolbarView @JvmOverloads constructor(
         return top + (rowHeight - hit) / 2f
     }
 
-    /** 工具区左边界：左边留给「更多」 */
+    /** 工具区左边界：左边留给「更多」（悬浮模块更多在左侧圆钮，工具从主条左缘内排） */
     private fun toolLeftLimit(): Float =
-        theme.toolSidePadding + effectiveHitSize() + theme.spaceXs.toFloat()
+        if (theme.floatingModule) {
+            FloatingModuleGeometry.mainBarLeftPx(
+                width.toFloat(), height.toFloat(), resources.displayMetrics.density,
+            ) + theme.toolSidePadding.toFloat()
+        } else {
+            theme.toolSidePadding + effectiveHitSize() + theme.spaceXs.toFloat()
+        }
+
+    /**
+     * 待机窄胶囊左缘：无输入且未打开更多时，背景胶囊只在右侧大致
+     * 包裹工具（默认剪切板）+ 收起图标，不展开满宽。输入展开/融合
+     * 动画以此为起步左缘，与待机画面严格对齐、无跳变。
+     */
+    fun idleCapsuleLeftPx(): Float {
+        val density = resources.displayMetrics.density
+        if (!theme.floatingModule || width <= 0 || height <= 0) {
+            return FloatingModuleGeometry.mainBarLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+        }
+        val toolCount = if (minimal) 0 else tools.size
+        return FloatingModuleGeometry.idleBarLeftPx(
+            widthPx = width.toFloat(),
+            panelHeightPx = height.toFloat(),
+            density = density,
+            toolCount = toolCount,
+            hitPx = effectiveHitSize(),
+            sidePaddingPx = theme.toolSidePadding.toFloat(),
+            gapPx = theme.spaceXs.toFloat(),
+        )
+    }
 
     private fun rebuildBounds() {
         fixedActions.clear()
@@ -235,6 +325,49 @@ class ToolbarView @JvmOverloads constructor(
         val bottom = top + hit
         val side = theme.toolSidePadding.toFloat()
         val gap = theme.spaceXs.toFloat()
+
+        // 悬浮模块：左侧圆形「更多」底座与主条（工具 + 收起）分离，
+        // 中间留明显间距；更多热区就是圆钮本身，工具不进圆钮区
+        if (theme.floatingModule) {
+            val density = resources.displayMetrics.density
+            val circleLeft = FloatingModuleGeometry.circleLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+            val insetY = FloatingModuleGeometry.INSET_Y_DP * density
+            fixedActions += Action.OPEN_MORE
+            fixedBounds += RectF(circleLeft, insetY, circleLeft + circleD, height - insetY)
+            val mainRight = FloatingModuleGeometry.mainBarRightPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val collapseLeft = mainRight - side - hit
+            // 热区 y 钳在模块 inset 内：热区高大于模块高时不溢出
+            // 胶囊上下缘（点到模块外空白也触发），中心仍与模块对齐
+            val hitTopClamped = maxOf(top, insetY)
+            val hitBottomClamped = minOf(bottom, height - insetY)
+            fixedActions += Action.COLLAPSE_KEYBOARD
+            fixedBounds += RectF(
+                collapseLeft, hitTopClamped, collapseLeft + hit, hitBottomClamped,
+            )
+            if (!minimal) {
+                val visible = ArrayList<ToolId>(tools.size)
+                var x = collapseLeft - hit - gap
+                val leftLimit = toolLeftLimit()
+                tools.forEach { tool ->
+                    // epsilon 容差：等比收窄的浮点误差会让最后一个
+                    // 工具差零点几 px 被误判放不下而静默丢弃
+                    if (x >= leftLimit - BOUNDS_EPSILON_PX) {
+                        toolBounds += RectF(
+                            x, hitTopClamped, x + hit, hitBottomClamped,
+                        )
+                        visible += tool
+                        x -= hit + gap
+                    }
+                }
+                laidOut = visible
+            }
+            return
+        }
 
         // 简洁模式：保留低调「更多」出口（左）+「收起键盘」（右），只隐藏工具
         if (minimal) {
@@ -260,7 +393,7 @@ class ToolbarView @JvmOverloads constructor(
         val visible = ArrayList<ToolId>(tools.size)
         var x = right - hit - gap
         tools.forEach { tool ->
-            if (x >= leftLimit) {
+            if (x >= leftLimit - BOUNDS_EPSILON_PX) {
                 toolBounds += RectF(x, top, x + hit, bottom)
                 visible += tool
                 x -= hit + gap
@@ -278,12 +411,20 @@ class ToolbarView @JvmOverloads constructor(
             drawCapsuleBar(canvas, capsuleColor)
         }
 
+        // 收窄落位图标淡入：只淡图标层，胶囊表面保持不动不闪
+        val iconLayer = if (iconReveal < 1f) {
+            canvas.saveLayerAlpha(null, (iconReveal * 255f).toInt())
+        } else {
+            -1
+        }
+
         // 结构按钮
         for (index in fixedActions.indices) {
             val action = fixedActions[index]
             val rect = fixedBounds[index]
             // iOS 式：静止时图标无底圈，按下时才出现圆形底色
-            if (pressed == action) {
+            // （悬浮模块的圆形更多钮按下只缩放底座，不叠底圈）
+            if (pressed == action && !(theme.floatingModule && action == Action.OPEN_MORE)) {
                 pillPaint.color = theme.panelSurfacePressed
                 canvas.drawCircle(
                     rect.centerX(), rect.centerY(),
@@ -302,7 +443,9 @@ class ToolbarView @JvmOverloads constructor(
             } else {
                 // 窄屏热区收窄时形象图同步收小，不压到相邻工具/胶囊缘
                 val iconSize = if (icon == PanelIcon.MORE) {
-                    minOf(theme.toolIconSize, effectiveHitSize() * 0.62f)
+                    val base = minOf(theme.toolIconSize, effectiveHitSize() * 0.62f)
+                    // 悬浮圆钮按下：图标随底座一起缩到 88%
+                    if (theme.floatingModule && pressed == action) base * 0.88f else base
                 } else theme.toolIconSize
                 // 简洁模式的更多出口低调显示（降透明度），但热区不变、随时可退
                 val iconColor = if (minimal && action == Action.OPEN_MORE) {
@@ -370,6 +513,7 @@ class ToolbarView @JvmOverloads constructor(
                 )
             }
         }
+        if (iconLayer >= 0) canvas.restoreToCount(iconLayer)
     }
 
 
@@ -378,10 +522,37 @@ class ToolbarView @JvmOverloads constructor(
         val density = resources.displayMetrics.density
         val insetX = 8f * density
         val insetY = 5f * density
+        if (theme.floatingModule) {
+            // 分离悬浮：左侧圆形底座独立成块；待机主条是靠右窄胶囊，
+            // 只包裹工具 + 收起，不展开满宽。输入时由候选栏从此左缘
+            // 丝滑展开，点更多时两模块从此位置融合。
+            val mainLeft = idleCapsuleLeftPx()
+            capsuleRect.set(mainLeft, insetY, width - insetX, height - insetY)
+            com.board.ime.ui.CapsuleSurface.draw(
+                canvas, capsuleRect, capsuleRect.height() / 2f,
+                capsuleColor, theme.isDark, density, glass = theme.floatingModule,
+            )
+            val circleLeft = FloatingModuleGeometry.circleLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+            // 按下缩放反馈：圆钮整体缩到 92%（图标同步，见 onDraw）
+            val scale = if (pressed == Action.OPEN_MORE) 0.92f else 1f
+            val shrink = circleD * (1f - scale) / 2f
+            capsuleRect.set(
+                circleLeft + shrink, insetY + shrink,
+                circleLeft + circleD - shrink, height - insetY - shrink,
+            )
+            com.board.ime.ui.CapsuleSurface.draw(
+                canvas, capsuleRect, capsuleRect.height() / 2f,
+                capsuleColor, theme.isDark, density, glass = theme.floatingModule,
+            )
+            return
+        }
         capsuleRect.set(insetX, insetY, width - insetX, height - insetY)
         com.board.ime.ui.CapsuleSurface.draw(
             canvas, capsuleRect, capsuleRect.height() / 2f,
-            capsuleColor, theme.isDark, density,
+            capsuleColor, theme.isDark, density, glass = theme.floatingModule,
         )
     }
 
@@ -537,7 +708,15 @@ class ToolbarView @JvmOverloads constructor(
 
     private fun commitDrag() {
         val tool = laidOut.getOrNull(dragIndex) ?: return
-        val inside = dragY >= 0f && dragY <= height && dragX >= toolLeftLimit()
+        // 悬浮模块：拖到左侧圆形更多钮/间距上（或拖出面板）= 移入更多；
+        // 其余皮肤拖出左界/面板 = 移入更多
+        val inside = if (theme.floatingModule) {
+            // 拖出待机窄胶囊左缘（向左越过胶囊/压圆钮）= 移入更多
+            dragY >= 0f && dragY <= height &&
+                dragX >= idleCapsuleLeftPx() && dragX <= width
+        } else {
+            dragY >= 0f && dragY <= height && dragX >= toolLeftLimit()
+        }
         if (inside) {
             // dragTarget 是「移除前」的插入点（计数包含被拖工具自己，见 targetIndexFor），
             // 而 ToolLayout.reorderToolbar 的 to 是「移除后」的下标：
@@ -632,7 +811,14 @@ class ToolbarView @JvmOverloads constructor(
         val radius = diameter / 2f
         val centerX = rect.centerX()
         val centerY = rect.centerY()
-        val shader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        val shader = if (avatarShaderBitmap === bitmap && avatarShader != null) {
+            avatarShader!!
+        } else {
+            BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                avatarShader = it
+                avatarShaderBitmap = bitmap
+            }
+        }
         val scale = max(diameter / bitmap.width, diameter / bitmap.height)
         avatarMatrix.reset()
         avatarMatrix.setScale(scale, scale)
@@ -674,6 +860,9 @@ class ToolbarView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(avatarListener)
         cancelDrag(animateReturn = false)
+        resetIconReveal()
+        pressed = null
+        pressedTool = -1
         super.onDetachedFromWindow()
     }
 
@@ -715,5 +904,8 @@ class ToolbarView @JvmOverloads constructor(
 
     private companion object {
         const val LONG_PRESS_MS = 350L
+
+        /** 热区排布浮点容差（px）：等比收窄误差不丢最后一个工具 */
+        const val BOUNDS_EPSILON_PX = 0.5f
     }
 }

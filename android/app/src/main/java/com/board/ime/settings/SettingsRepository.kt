@@ -164,17 +164,10 @@ class SettingsRepository(context: Context) {
             AppearanceConfig.MIN_KEYBOARD_BACKGROUND_ALPHA,
             AppearanceConfig.MAX_KEYBOARD_BACKGROUND_ALPHA,
         )
-        // 毛玻璃强度自动跟随「键盘背景不透明度」：底色越透明，背后内容越糊。
-        // 用户拖「不透明度」滑块时，背板直接呈现毛玻璃，无需单独的模糊滑块。
-        val blurStrength = (1f - backgroundAlpha).coerceIn(
-            AppearanceConfig.MIN_KEYBOARD_BLUR_STRENGTH,
-            AppearanceConfig.MAX_KEYBOARD_BLUR_STRENGTH,
-        )
         return AppearanceConfig(
             colors,
             radii,
             keyboardBackgroundAlpha = backgroundAlpha,
-            keyboardBlurStrength = blurStrength,
         )
     }
 
@@ -210,8 +203,8 @@ class SettingsRepository(context: Context) {
             .apply()
     }
 
-    // 毛玻璃强度不单独存、不单独调：由「键盘背景不透明度」推出（见 appearance()），
-    // 拖不透明度滑块即同时改模糊。旧版本写过的 keyboard_blur_strength 只在恢复默认时清掉。
+    // 无模糊强度设置：不透明度只改 alpha，不做整窗背景模糊。
+    // 旧版本遗留的 keyboard_blur_strength 键不再读取，仅在恢复默认时清掉。
 
     /** 一键恢复默认外观（白 / 黑 / 灰 + 少量蓝，配色主题回到「标准」） */
     fun resetAppearance() {

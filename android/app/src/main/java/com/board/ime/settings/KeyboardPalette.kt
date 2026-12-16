@@ -44,6 +44,11 @@ data class PaletteColors(
     val useHandwrittenFont: Boolean = false,
     /** 「更多」入口用专属形象替代原图标（仅粉白胶囊）；false 用原图标/头像逻辑。 */
     val useKittyMoreIcon: Boolean = false,
+    /**
+     * 悬浮模块皮肤：左侧圆形「更多」按钮与候选/工具主条分离悬浮，
+     * 点更多时圆形底座延展与主条融合为连续功能栏（分离⇄融合动画）。
+     */
+    val floatingModule: Boolean = false,
 )
 
 /**
@@ -68,6 +73,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
     INKGOLD("墨金", "炭灰 · 琥珀"),
     CAPSULE("粉白胶囊", "胶囊键帽 · 粉白"),
     WHITE_CAPSULE("白胶囊", "胶囊键帽 · 白蓝"),
+    FLOATING_MODULE("悬浮模块", "分离悬浮 · 融合展开"),
     ;
 
     /** 当前深浅模式下的完整颜色表；[STANDARD] 返回 null（沿用资源默认） */
@@ -82,6 +88,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             INKGOLD -> if (isDark) DARK_INKGOLD else LIGHT_INKGOLD
             CAPSULE -> return if (isDark) DARK_CAPSULE else LIGHT_CAPSULE
             WHITE_CAPSULE -> return if (isDark) DARK_WHITE_CAPSULE else LIGHT_WHITE_CAPSULE
+            FLOATING_MODULE -> return if (isDark) DARK_FLOATING else LIGHT_FLOATING
         }
         return table.resolve(isDark)
     }
@@ -210,6 +217,61 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             toolbarCapsuleBackground = c(0xFF53667F),
             useHandwrittenFont = false,
             useKittyMoreIcon = false,
+        )
+
+        // 悬浮模块·液态玻璃：底/键帽/文字与正常默认键盘一致，
+        // 只在模块表面保留半透磨砂（主条/圆形更多钮同面色，融合无色差）。
+        // 模块面不透明度足够高：浅色键盘压在深色宿主上时不透成灰条，
+        // 与下方浅色键盘同属一套深浅判定（isDark 单一来源）。
+        private val LIGHT_FLOATING = PaletteColors(
+            keyboardBackground = c(0xFFF2F3F7),
+            keyBackground = c(0xD9FFFFFF),
+            keyPressedBackground = c(0xFFD9DCE1),
+            functionKeyBackground = c(0xCCFFFFFF),
+            functionKeyPressedBackground = c(0xFFD9DCE1),
+            keyText = c(0xFF111418),
+            functionKeyText = c(0xFF3C4248),
+            accent = c(0xFF3D52D6),
+            accentText = c(0xFFFFFFFF),
+            divider = c(0xFFD8DADE),
+            panelBackground = c(0xFFF7F8F9),
+            toolbarBackground = c(0xFFF7F8F9),
+            candidateText = c(0xFF111418),
+            candidateMutedText = c(0xFF454B5E),
+            candidateSelectedBackground = c(0xFFD9DDE3),
+            candidateSelectedText = c(0xFF111418),
+            panelSurface = c(0xCCFFFFFF),
+            panelSurfacePressed = c(0xFFE6E9EC),
+            iconColor = c(0xFF3C4248),
+            toolbarCapsuleBackground = c(0xCCFFFFFF),
+            keyCornerRadiusDp = 10f,
+            floatingModule = true,
+        )
+        // 深色悬浮：与正常默认键盘深色模式完全一致（colors.xml kb_dark_*），
+        // 不自创灰蓝；模块面取默认候选栏色半透磨砂。
+        private val DARK_FLOATING = PaletteColors(
+            keyboardBackground = c(0xFF262628),
+            keyBackground = c(0xE64E4E52),
+            keyPressedBackground = c(0xFF6A6A6E),
+            functionKeyBackground = c(0xE64E4E52),
+            functionKeyPressedBackground = c(0xFF6A6A6E),
+            keyText = c(0xFFF2F4F6),
+            functionKeyText = c(0xFFC3C9CF),
+            accent = c(0xFF5B8CFF),
+            accentText = c(0xFF0E1012),
+            divider = c(0xFF2E2E32),
+            panelBackground = c(0xFF232527),
+            toolbarBackground = c(0xFF232527),
+            candidateText = c(0xFFF2F4F6),
+            candidateMutedText = c(0xFFC3C9CF),
+            candidateSelectedBackground = c(0xFF45454A),
+            candidateSelectedText = c(0xFFF2F4F6),
+            panelSurface = c(0xCC2A2D31),
+            panelSurfacePressed = c(0xFF45454A),
+            iconColor = c(0xFFD7DCE1),
+            toolbarCapsuleBackground = c(0xCC232527),
+            keyCornerRadiusDp = 10f,
+            floatingModule = true,
         )
 
         private fun c(value: Long): Int = value.toInt()

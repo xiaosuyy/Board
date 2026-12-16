@@ -163,6 +163,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
                 radiusPx = radius,
                 density = resources.displayMetrics.density,
                 docked = false,
+                topInsetPx = if (theme.floatingModule) theme.topPanelHeight.toFloat() else 0f,
             )
             content.foreground = KeyboardTrayOverlayDrawable(
                 surfaceColor = theme.keyboardBackground,
@@ -170,6 +171,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
                 radiusPx = radius,
                 density = resources.displayMetrics.density,
                 docked = false,
+                topInsetPx = if (theme.floatingModule) theme.topPanelHeight.toFloat() else 0f,
             )
             content.outlineProvider = ViewOutlineProvider.BACKGROUND
         } else {
@@ -180,6 +182,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
                 radiusPx = radius,
                 density = resources.displayMetrics.density,
                 docked = true,
+                topInsetPx = if (theme.floatingModule) theme.topPanelHeight.toFloat() else 0f,
             )
             content.foreground = KeyboardTrayOverlayDrawable(
                 surfaceColor = theme.keyboardBackground,
@@ -187,6 +190,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
                 radiusPx = radius,
                 density = resources.displayMetrics.density,
                 docked = true,
+                topInsetPx = if (theme.floatingModule) theme.topPanelHeight.toFloat() else 0f,
             )
             content.outlineProvider = object : ViewOutlineProvider() {
                 private val path = android.graphics.Path()
@@ -202,7 +206,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
                 }
             }
         }
-        content.clipToOutline = true
+        content.clipToOutline = !theme.floatingModule
         // 换了背景 drawable 后必须重新计算 outline，否则 clipToOutline 还用旧圆角
         content.invalidateOutline()
 

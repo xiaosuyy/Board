@@ -66,6 +66,7 @@ class ClipboardHeader @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.glassIcons = theme.floatingModule
         setBackgroundColor(Color.TRANSPARENT)
         textPaint.textSize = theme.clipboardTitleSize
         caretPaint.strokeWidth = theme.clipboardCaretWidth
@@ -123,13 +124,33 @@ class ClipboardHeader @JvmOverloads constructor(
         val hit = theme.toolHitSize.toFloat()
         val side = theme.toolSidePadding.toFloat()
         val centerY = height / 2f
-        val top = centerY - hit / 2f
-        val bottom = centerY + hit / 2f
-
-        backBounds.set(side, top, side + hit, bottom)
+        val density = resources.displayMetrics.density
+        // 悬浮模块：返回键就是左侧圆形模块（热区=圆钮本身，图标居中），
+        // 右侧按钮收进主条高度内（上下内缩与模块面对齐，按压底不溢出
+        // 玻璃面），右缘贴主条右缘；非悬浮沿用原热区几何。
+        val top: Float
+        val bottom: Float
+        val right: Float
+        if (theme.floatingModule) {
+            val insetY = FloatingModuleGeometry.INSET_Y_DP * density
+            val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+            val circleLeft = FloatingModuleGeometry.circleLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            backBounds.set(circleLeft, insetY, circleLeft + circleD, height - insetY)
+            top = insetY
+            bottom = height - insetY
+            right = FloatingModuleGeometry.mainBarRightPx(
+                width.toFloat(), height.toFloat(), density,
+            ) - hit
+        } else {
+            top = centerY - hit / 2f
+            bottom = centerY + hit / 2f
+            backBounds.set(side, top, side + hit, bottom)
+            right = width - side - hit
+        }
 
         val gap = theme.spaceXs.toFloat()
-        val right = width - side - hit
         editBounds.set(right, top, right + hit, bottom)
         val searchLeft = right - hit - gap
         searchBounds.set(searchLeft, top, searchLeft + hit, bottom)
@@ -137,17 +158,38 @@ class ClipboardHeader @JvmOverloads constructor(
         cloudBounds.set(cloudLeft, top, cloudLeft + hit, bottom)
         clearBounds.set(right, top, right + hit, bottom)
 
-        val fieldLeft = backBounds.right + theme.panelHorizontalPadding
+        val fieldLeft = contentLeftPx()
         val fieldRight = (if (searching) clearBounds.left else cloudBounds.left) -
             theme.panelHorizontalPadding / 2f
         val fieldHeight = hit * FIELD_HEIGHT_RATIO
         fieldBounds.set(fieldLeft, centerY - fieldHeight / 2f, fieldRight, centerY + fieldHeight / 2f)
     }
 
+    /**
+     * 标题 / 搜索框左缘：悬浮时落在主条内（主条左缘 + 内边距），
+     * 不落在圆钮与主条之间的透明间距上；非悬浮沿用返回键右侧。
+     */
+    private fun contentLeftPx(): Float {
+        val density = resources.displayMetrics.density
+        return if (theme.floatingModule) {
+            FloatingModuleGeometry.mainBarLeftPx(width.toFloat(), height.toFloat(), density) +
+                12f * density
+        } else {
+            backBounds.right + theme.panelHorizontalPadding
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         theme.toolbarCapsuleBackground?.let { c ->
-            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+            val density = resources.displayMetrics.density
+            if (theme.floatingModule) {
+                FloatingHeaderSurface.draw(canvas, width, height, c, theme.isDark, density)
+            } else {
+                com.board.ime.ui.CapsuleSurface.drawTopBar(
+                    canvas, width, height, c, theme.isDark, density, glass = false,
+                )
+            }
         }
 
         drawSlot(canvas, backBounds, Slot.BACK, PanelIcon.BACK)
@@ -167,7 +209,7 @@ class ClipboardHeader @JvmOverloads constructor(
         textPaint.color = theme.candidateText
         val metrics = textPaint.fontMetrics
         val baseline = height / 2f - (metrics.ascent + metrics.descent) / 2f
-        canvas.drawText(TITLE, backBounds.right + theme.panelHorizontalPadding, baseline, textPaint)
+        canvas.drawText(TITLE, contentLeftPx(), baseline, textPaint)
     }
 
     /** 搜索框：浅色 pill + 放大镜 + 查询文本（过长时截左边，保证光标处可见） */
@@ -258,12 +300,19 @@ class ClipboardHeader @JvmOverloads constructor(
     ) {
         if (pressed == slot) {
             pillPaint.color = theme.panelSurfacePressed
-            canvas.drawRoundRect(
-                bounds,
-                theme.radiusSmall * 2f,
-                theme.radiusSmall * 2f,
-                pillPaint,
-            )
+            if (theme.floatingModule && slot == Slot.BACK) {
+                // 圆形模块按压底就是圆本身，不画会露出方角的圆角矩形
+                canvas.drawCircle(
+                    bounds.centerX(), bounds.centerY(), bounds.width() / 2f, pillPaint,
+                )
+            } else {
+                canvas.drawRoundRect(
+                    bounds,
+                    theme.radiusSmall * 2f,
+                    theme.radiusSmall * 2f,
+                    pillPaint,
+                )
+            }
         }
         painter.draw(canvas, bounds.centerX(), bounds.centerY(), theme.toolIconSize, icon, tint)
     }
@@ -341,5 +390,56 @@ class ClipboardHeader @JvmOverloads constructor(
         const val TITLE = "剪贴板"
         const val HINT = "输入关键字"
         const val FIELD_HEIGHT_RATIO = 0.68f
+    }
+}
+
+/**
+ * 悬浮模块皮肤下子面板页眉的模块面绘制（各 Header 共用，定义在此处
+ * 避免每个页眉复制一份几何）：不再画一整条满宽玻璃，而是与工具栏/
+ * 候选栏同几何拆成**左侧圆形返回钮 + 间距 + 主条**两个独立模块，
+ * 间距处透出宿主。页眉内容布局（返回槽宽/标题左缘等）由各 Header
+ * 在 applyTheme/rebuildBounds 里按同一套 [FloatingModuleGeometry]
+ * 对齐，保证图标落在圆钮中心、标题/按钮落在主条内。
+ */
+internal object FloatingHeaderSurface {
+
+    private val circleRect = RectF()
+    private val mainRect = RectF()
+
+    fun draw(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        color: Int,
+        isDark: Boolean,
+        density: Float,
+    ) {
+        if (width <= 0 || height <= 0 || !density.isFinite() || density <= 0f) return
+        val insetY = FloatingModuleGeometry.INSET_Y_DP * density
+        val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+        val circleLeft = FloatingModuleGeometry.circleLeftPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        val mainLeft = FloatingModuleGeometry.mainBarLeftPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        val mainRight = FloatingModuleGeometry.mainBarRightPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        // 极窄时主条容不下（左缘越过右缘）：退回整条，避免画出翻转矩形
+        if (circleD <= 0f || mainRight - mainLeft < circleD / 2f) {
+            com.board.ime.ui.CapsuleSurface.drawTopBar(
+                canvas, width, height, color, isDark, density, glass = true,
+            )
+            return
+        }
+        circleRect.set(circleLeft, insetY, circleLeft + circleD, height - insetY)
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, circleRect, circleD / 2f, color, isDark, density, glass = true,
+        )
+        mainRect.set(mainLeft, insetY, mainRight, height - insetY)
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, mainRect, mainRect.height() / 2f, color, isDark, density, glass = true,
+        )
     }
 }

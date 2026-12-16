@@ -79,6 +79,41 @@ class TranslationHeader @JvmOverloads constructor(
         titleView.setTextColor(theme.candidateText)
         serviceView.setTextColor(theme.candidateMutedText)
         backSlot.applyTheme(theme)
+        backSlot.pressScaleEnabled = theme.floatingModule
+        // 悬浮：容器内缩贴模块边缘，返回槽宽=圆钮直径，标题让出间距
+        // 并在主条内留内边距；非悬浮恢复原布局（无内缩/热区宽）
+        val density = resources.displayMetrics.density
+        val insetX = if (theme.floatingModule) {
+            (FloatingModuleGeometry.INSET_X_DP * density).toInt()
+        } else {
+            0
+        }
+        setPadding(insetX, 0, insetX, 0)
+        val backWidth = if (theme.floatingModule) {
+            (FloatingModuleGeometry.MODULE_HEIGHT_DP * density).toInt()
+        } else {
+            theme.toolHitSize
+        }
+        (backSlot.layoutParams as? LayoutParams)?.let {
+            if (it.width != backWidth) {
+                it.width = backWidth
+                backSlot.layoutParams = it
+            }
+        }
+        (titleView.layoutParams as? LayoutParams)?.let {
+            val margin = if (theme.floatingModule) {
+                (FloatingModuleGeometry.GAP_DP * density).toInt()
+            } else {
+                0
+            }
+            if (it.leftMargin != margin) {
+                it.leftMargin = margin
+                titleView.layoutParams = it
+            }
+        }
+        titleView.setPadding(
+            if (theme.floatingModule) (12f * density).toInt() else 0, 0, 0, 0,
+        )
         renderService()
     }
 
@@ -90,7 +125,15 @@ class TranslationHeader @JvmOverloads constructor(
 
     override fun dispatchDraw(canvas: Canvas) {
         theme.toolbarCapsuleBackground?.let { c ->
-            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+            val density = resources.displayMetrics.density
+            if (theme.floatingModule) {
+                // 悬浮：拆圆钮+主条，不画满宽玻璃（见 FloatingHeaderSurface）
+                FloatingHeaderSurface.draw(canvas, width, height, c, theme.isDark, density)
+            } else {
+                com.board.ime.ui.CapsuleSurface.drawTopBar(
+                    canvas, width, height, c, theme.isDark, density, glass = false,
+                )
+            }
         }
         super.dispatchDraw(canvas)
     }

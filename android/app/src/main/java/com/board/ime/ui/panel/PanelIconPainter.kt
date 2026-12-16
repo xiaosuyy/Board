@@ -5,8 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
@@ -69,6 +67,9 @@ class PanelIconPainter(private val resources: Resources) {
      */
     var roundedIcons: Boolean = false
 
+    /** 液态玻璃图标：主色之上叠一层上移白色高光，圆润玻璃质感 */
+    var glassIcons: Boolean = false
+
     /** 「更多」专属形象（仅粉白胶囊）；白胶囊等其它皮肤用原图标。 */
     var kittyMoreIcon: Boolean = false
 
@@ -85,17 +86,6 @@ class PanelIconPainter(private val resources: Resources) {
         BitmapFactory.decodeResource(resources, R.drawable.ic_board_more_b)
     }
 
-    /** 深色模式提亮深蓝 B：整体增益 + 抬升，避免在深底上糊成黑块。 */
-    private val darkBrightenFilter = ColorMatrixColorFilter(
-        ColorMatrix(
-            floatArrayOf(
-                1.9f, 0f, 0f, 0f, 40f,
-                0f, 1.9f, 0f, 0f, 45f,
-                0f, 0f, 1.9f, 0f, 70f,
-                0f, 0f, 0f, 1f, 0f,
-            ),
-        ),
-    )
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val drawRect = RectF()
     private val bitmapDst = RectF()
@@ -114,6 +104,18 @@ class PanelIconPainter(private val resources: Resources) {
         // 优先级：头像开关（ToolbarView 先行）> 皮肤独有形象（粉白 Kitty）> 默认 B 图标
         if (icon == PanelIcon.MORE && kittyMoreIcon && drawMoreBitmap(canvas, rect, color)) return
         if (icon == PanelIcon.MORE && drawDefaultMoreBitmap(canvas, rect, color)) return
+        // 玻璃高光层：低 alpha 投影遍不叠（color alpha<200 即投影）
+        if (glassIcons && Color.alpha(color) >= 200) {
+            val dy = 0.7f * resources.displayMetrics.density
+            obtain(icon, Color.argb(if (darkMode) 110 else 130, 255, 255, 255))
+                ?.let { highlight ->
+                    highlight.setBounds(
+                        rect.left.toInt(), (rect.top - dy).toInt(),
+                        rect.right.toInt(), (rect.bottom - dy).toInt(),
+                    )
+                    highlight.draw(canvas)
+                }
+        }
         val drawable = obtain(icon, color) ?: return
         drawable.setBounds(
             rect.left.toInt(),
@@ -159,7 +161,7 @@ class PanelIconPainter(private val resources: Resources) {
 
     /**
      * 默认「更多」B 图标：宽幅标志，按宽适配（宽约图标边长 1.55 倍、高随比例约 0.89 倍），
-     * 与其它图标视觉等高且不溢出热区。浅色原图直出；深色提亮 + 淡蓝微光晕。
+     * 与其它图标视觉等高且不溢出热区。浅色保持原图黑色；深色改为白色剪影。
      * 低 alpha 的 color 视为投影层：画同色剪影，与浮起投影一致。
      */
     private fun drawDefaultMoreBitmap(canvas: Canvas, rect: RectF, color: Int): Boolean {
@@ -177,13 +179,7 @@ class PanelIconPainter(private val resources: Resources) {
             return true
         }
         if (darkMode) {
-            val grow = 1.5f * resources.displayMetrics.density
-            val halo = haloRect.apply { set(dst.left - grow, dst.top - grow, dst.right + grow, dst.bottom + grow) }
-            bitmapPaint.colorFilter = PorterDuffColorFilter(
-                Color.argb(60, 140, 175, 255), PorterDuff.Mode.SRC_IN,
-            )
-            canvas.drawBitmap(bitmap, null, halo, bitmapPaint)
-            bitmapPaint.colorFilter = darkBrightenFilter
+            bitmapPaint.colorFilter = PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
             canvas.drawBitmap(bitmap, null, dst, bitmapPaint)
             bitmapPaint.colorFilter = null
             return true

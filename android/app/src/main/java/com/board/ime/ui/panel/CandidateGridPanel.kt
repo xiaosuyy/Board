@@ -24,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.board.ime.engine.Candidate
+import com.board.ime.engine.CandidateDisplay
 import com.board.ime.engine.InputMode
 import com.board.ime.engine.rime.ShuangpinScheme
 import com.board.ime.settings.BoardPreferences
@@ -42,7 +43,8 @@ import kotlin.math.ceil
  * 右侧返回图标：拆解态重选该段候选，未拆解从输入末尾删除，长按清空。
  *
  * - 点击任意格 = 选中该候选（下标与候选栏**完全一致**，走同一条 [onCandidateSelected]）；
- * - 第 0 个候选沿用「当前选中」的高亮，和候选栏保持一致的视觉（hint 提示格不高亮）；
+ * - 高亮与候选栏同一份判定（[CandidateDisplay]）：悬浮皮肤只藏
+ *   isRawInput 原样输入且高亮不顺延给纠错，其它皮肤首格高亮；
  * - 候选带英文释义时格内第二行显示释义（与候选栏一致）；长候选按文本宽度跨列，
  *   不再被单格省略号截断；
  * - 音节条只在**全拼中文**下显示：双拼 / 英文 / 日语 / 九键的组词串切不出
@@ -200,10 +202,15 @@ class CandidateGridPanel @JvmOverloads constructor(
     /**
      * 粉白胶囊：展开面板整块放进白色立体胶囊面（厚度边 + 投影 + 高光），
      * 内容裁剪到表面圆角内，滚动时不溢出胶囊。其它主题原样。
+     *
+     * 悬浮模块不画这块满宽玻璃：展开网格占的是键盘区，底下已有恒
+     * 不透明的托盘托底，玻璃只属于顶栏圆钮/主条模块；再叠一整块
+     * 半透面只会把网格区糊成第二层背景板。内容直接落在托盘上，
+     * 格子/音节条的面色（panelSurface 家族）仍随模块面色走。
      */
     override fun dispatchDraw(canvas: Canvas) {
         val capsuleColor = theme.toolbarCapsuleBackground
-        if (capsuleColor == null || width <= 0 || height <= 0) {
+        if (capsuleColor == null || theme.floatingModule || width <= 0 || height <= 0) {
             super.dispatchDraw(canvas)
             return
         }
@@ -214,7 +221,7 @@ class CandidateGridPanel @JvmOverloads constructor(
         )
         val radius = 24f * density
         com.board.ime.ui.CapsuleSurface.draw(
-            canvas, capsuleRect, radius, capsuleColor, theme.isDark, density,
+            canvas, capsuleRect, radius, capsuleColor, theme.isDark, density, glass = false,
             depthDp = 3f, faceOut = capsuleFaceRect,
         )
         capsulePath.reset()
@@ -253,8 +260,9 @@ class CandidateGridPanel @JvmOverloads constructor(
             }
         }
         setBackgroundColor(Color.TRANSPARENT)
-        // 粉白胶囊时内容内缩进胶囊面内（胶囊左右内缩 8dp），避免格子贴边被裁
-        if (theme.toolbarCapsuleBackground != null) {
+        // 粉白胶囊时内容内缩进胶囊面内（胶囊左右内缩 8dp），避免格子贴边被裁；
+        // 悬浮模块无胶囊面（见 dispatchDraw），用标准内缩落在托盘上
+        if (theme.toolbarCapsuleBackground != null && !theme.floatingModule) {
             header.setPadding(dp(18), dp(14), dp(18), dp(2))
             grid.setPadding(dp(14), dp(6), dp(14), dp(14))
         } else {
@@ -333,14 +341,16 @@ class CandidateGridPanel @JvmOverloads constructor(
         mode: InputMode,
     ) {
         val stripSupported = segmentStripSupported(mode)
-        // enabled / isHint 进入 key：只变标志不变文字时也必须重绘（可点性 / 提示态）；
+        // enabled / isHint / isRawInput 进入 key：只变标志不变文字时也必须重绘
+        // （可点性 / 提示态 / 悬浮皮肤下藏不藏原样）；
         // mode / 双拼 / 键盘种类决定音节条显隐，同样进 key
         val key = composing + "#" + segmentChips.toString() + "#" + mode.name +
             (if (stripSupported) "#strip" else "#nostrip") + "#" +
             candidates.joinToString("|") {
                 it.label + "\u0001" + it.englishGloss.orEmpty() +
                     (if (it.enabled) "\u00011" else "\u00010") +
-                    (if (it.isHint) "1" else "0")
+                    (if (it.isHint) "1" else "0") +
+                    (if (it.isRawInput) "1" else "0")
             }
         if (key == lastKey) return
         lastKey = key
@@ -358,7 +368,13 @@ class CandidateGridPanel @JvmOverloads constructor(
         segmentChips: List<Triple<String, Boolean, Boolean>>,
     ) {
         recycleGrid()
-        if (candidates.isEmpty()) {
+        // 与候选栏同一份规则（CandidateDisplay）：悬浮皮肤只藏 isRawInput
+        // 原样输入、真候选不按文字与 composing 相等误藏、生词只剩原样
+        // 时保留显示；高亮不顺延给纠错（英文空格上屏原样）。
+        // 下标仍用原列表下标，点击映射与候选栏完全一致。
+        val hiddenIndices = CandidateDisplay.hiddenIndices(candidates, theme.floatingModule)
+        val highlightIndex = CandidateDisplay.highlightIndex(candidates, theme.floatingModule)
+        if (candidates.indices.all { it in hiddenIndices }) {
             if (segmentChips.isNotEmpty()) {
                 val hint = obtainCell()
                 bindHintCell(hint, "该音节段无候选，退格改拼音或点其它段")
@@ -372,6 +388,7 @@ class CandidateGridPanel @JvmOverloads constructor(
         var row: LinearLayout? = null
         var remaining = 0
         candidates.forEachIndexed { index, candidate ->
+            if (index in hiddenIndices) return@forEachIndexed
             var span = spanFor(candidate)
             if (row == null || span > remaining) {
                 if (row != null && remaining > 0) {
@@ -386,7 +403,7 @@ class CandidateGridPanel @JvmOverloads constructor(
                 span = span.coerceAtMost(COLUMNS)
             }
             val cell = obtainCell()
-            bindCell(cell, index, candidate)
+            bindCell(cell, index, candidate, isHighlightTarget = index == highlightIndex)
             row!!.addView(cell, cellParams(span))
             remaining -= span
         }
@@ -519,10 +536,16 @@ class CandidateGridPanel @JvmOverloads constructor(
         }
     }
 
-    private fun bindCell(cell: TextView, index: Int, candidate: Candidate) {
-        // 首格高亮排除 hint（提示文字不是候选）与禁用格，与候选栏一致；
-        // 首选高亮开关关时首格与其它格完全同色、无遮罩底
-        val highlighted = index == 0 && !candidate.isHint && candidate.enabled && firstHighlight
+    private fun bindCell(
+        cell: TextView,
+        index: Int,
+        candidate: Candidate,
+        isHighlightTarget: Boolean,
+    ) {
+        // 高亮格由 CandidateDisplay 判定（与候选栏一致：hint / 禁用格不
+        // 高亮，悬浮皮肤藏原样后不顺延给纠错）；首选高亮开关关时
+        // 高亮格与其它格完全同色、无遮罩底
+        val highlighted = isHighlightTarget && firstHighlight
         val gloss = candidate.englishGloss?.takeIf {
             CandidateItemMetrics.showsEnglishLine(it)
         }

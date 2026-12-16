@@ -3510,6 +3510,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 
     private fun applyTheme() {
+        // 整窗模糊必须无条件先清：binding 未就绪时下面会提前 return，
+        // 若把清除放在 binding 检查之后，旧版本/旧皮肤留下的整窗模糊
+        // 在视图建成前永远清不掉。磨砂只给圆钮/候选栏等模块自身
+        // 半透材质，不给整个背景，宿主内容保持清晰透出。
+        clearWindowBlur()
         refreshToolActiveStates()
         val scope = currentKeyboardScope()
         // 关键防线：外观 / 尺寸出任何问题都只能影响「好不好看」，
@@ -3548,40 +3553,40 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         binding.panelDivider.layoutParams = binding.panelDivider.layoutParams?.apply {
             height = 0
         }
+        // 顶栏高度随皮肤：悬浮模块 48dp（圆钮与主条 38dp 等高），其它 56dp
+        binding.panelHost.layoutParams = binding.panelHost.layoutParams?.apply {
+            height = resolved.topPanelHeight
+        }
         binding.keyboardView.applyTheme(resolved)
         panelController?.minimalMode = preferences.minimalMode
         panelController?.applyTheme(resolved)
-
-        // 毛玻璃：把「键盘背景不透明度 + 模糊强度」同步到输入法窗口
-        applyWindowBlur(settingsRepository.appearance())
 
         applyLayoutMetrics(resolved, scope)
         refreshInputView()
     }
 
     /**
-     * 把「毛玻璃」参数应用到输入法窗口。
-     *
-     * 输入法窗口本身是 translucent 的（Theme.Board.Ime），键盘外框的半透明背景
-     * 已经能透出背后的 App；这里再用 Android 12+ 的 `FLAG_BLUR_BEHIND` 把背后内容
-     * 模糊掉，形成真正的毛玻璃。低版本没有窗口模糊能力，退化为纯半透明。
+     * 清除整窗模糊：`FLAG_BLUR_BEHIND` 会把键盘窗口背后**整个**
+     * 背景都模糊掉，磨砂感应只落在更多圆钮、候选栏及它们融合后
+     * 的胶囊上，靠模块自身半透材质实现；背景保持清晰。
+     * 每次套主题都清一遍，旧版本/旧皮肤留下的模糊状态不残留。
      */
-    private fun applyWindowBlur(appearance: com.board.ime.settings.AppearanceConfig) {
+    private fun clearWindowBlur() {
         val targetWindow = window?.window ?: return
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return
-
-        val density = resources.displayMetrics.density
-        val maxRadius = (MAX_BLUR_RADIUS_DP * density).toInt()
-        val radius = (appearance.effectiveBlurStrength * maxRadius).toInt()
+        // 两步拆开各自兜底：半径清零失败（个别 ROM 不支持）不能连带
+        // 跳过清 FLAG，反之亦然；任一步成功都比整窗模糊残留好。
         runCatching {
-            targetWindow.setBackgroundBlurRadius(radius)
-            if (radius > 0) {
-                targetWindow.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-            } else {
-                targetWindow.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-            }
+            targetWindow.setBackgroundBlurRadius(0)
         }.onFailure { throwable ->
-            Log.w(TAG, "应用毛玻璃失败（可能是不支持的窗口类型）：${throwable.message}")
+            Log.w(TAG, "清除整窗模糊半径失败：${throwable.message}")
+        }
+        runCatching {
+            targetWindow.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
+            )
+        }.onFailure { throwable ->
+            Log.w(TAG, "清除整窗模糊 FLAG 失败：${throwable.message}")
         }
     }
 
@@ -3641,11 +3646,17 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             binding.keyboardFloat.foreground = trayOverlay(theme, theme.trayRadiusPx, docked = false)
             // outline 跟随背景板形状（粉白胶囊方角 / 其它主题圆角），
             // 并清掉停靠模式残留的顶角 outline，避免旧圆角裁掉悬浮卡四角
-            binding.keyboardFloat.clipToOutline = true
+            // 悬浮模块顶栏透明：不能按托盘 outline 裁剪（会裁掉悬浮模块），
+            // 阴影只在模块本身，不给整卡 elevation
+            binding.keyboardFloat.clipToOutline = !theme.floatingModule
             binding.keyboardFloat.outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
             binding.keyboardFloat.invalidateOutline()
             // 悬浮键盘是独立玻璃卡片：给一层真实阴影与底板区分（停靠模式保持无阴影）
-            binding.keyboardFloat.elevation = 24f * resources.displayMetrics.density
+            binding.keyboardFloat.elevation = if (theme.floatingModule) {
+                0f
+            } else {
+                24f * resources.displayMetrics.density
+            }
             binding.keyboardRoot.setBackgroundColor(Color.TRANSPARENT)
             window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         } else {
@@ -3680,9 +3691,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             radiusPx = radius,
             density = resources.displayMetrics.density,
             docked = true,
+            topInsetPx = trayTopInset(theme),
         )
         view.foreground = trayOverlay(theme, radius, docked = true)
-        view.clipToOutline = true
+        // 悬浮模块顶栏透明只悬浮模块：按托盘裁剪会裁掉模块，关裁剪
+        view.clipToOutline = !theme.floatingModule
         view.outlineProvider = object : android.view.ViewOutlineProvider() {
             private val path = android.graphics.Path()
             override fun getOutline(v: View, outline: android.graphics.Outline) {
@@ -3708,12 +3721,17 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         else -> PanelLayoutMode.CLIPBOARD_ONLY
     }
 
+    /** 悬浮模块：键盘背景只到按键区，工具栏/候选栏区透明透出宿主 */
+    private fun trayTopInset(theme: KeyboardTheme): Float =
+        if (theme.floatingModule) theme.topPanelHeight.toFloat() else 0f
+
     private fun floatingCard(theme: KeyboardTheme, radius: Float) = KeyboardTrayDrawable(
         surfaceColor = theme.keyboardBackground,
         isDark = theme.isDark,
         radiusPx = radius,
         density = resources.displayMetrics.density,
         docked = false,
+        topInsetPx = trayTopInset(theme),
     )
 
     private fun trayOverlay(theme: KeyboardTheme, radius: Float, docked: Boolean) =
@@ -3723,6 +3741,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             radiusPx = radius,
             density = resources.displayMetrics.density,
             docked = docked,
+            topInsetPx = trayTopInset(theme),
         )
 
     /**
@@ -4102,9 +4121,6 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
         /** 外观 / 尺寸变更的合并窗口：60ms 内多次拖动只重绘一次 */
         private const val THEME_REFRESH_DELAY_MS = 60L
-
-        /** 毛玻璃最大模糊半径（dp），随强度 0～1 线性映射 */
-        private const val MAX_BLUR_RADIUS_DP = 25f
 
         /** 译模式「停一下」的判定：最后一次输入后 450ms 没有新输入才发请求 */
         private const val LIVE_TRANSLATE_DELAY_MS = 450L

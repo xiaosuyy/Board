@@ -137,6 +137,40 @@ class VoiceHeader @JvmOverloads constructor(
         this.theme = theme
         setBackgroundColor(Color.TRANSPARENT)
         backSlot.applyTheme(theme)
+        backSlot.pressScaleEnabled = theme.floatingModule
+        // 悬浮：容器内缩贴模块边缘，返回槽宽=圆钮直径，识别文字让出
+        // 间距并在主条内留左右内边距；非悬浮恢复原布局
+        val density = resources.displayMetrics.density
+        val insetX = if (theme.floatingModule) {
+            (FloatingModuleGeometry.INSET_X_DP * density).toInt()
+        } else {
+            0
+        }
+        setPadding(insetX, 0, insetX, 0)
+        val backWidth = if (theme.floatingModule) {
+            (FloatingModuleGeometry.MODULE_HEIGHT_DP * density).toInt()
+        } else {
+            theme.toolHitSize
+        }
+        (backSlot.layoutParams as? LayoutParams)?.let {
+            if (it.width != backWidth) {
+                it.width = backWidth
+                backSlot.layoutParams = it
+            }
+        }
+        (textView.layoutParams as? LayoutParams)?.let {
+            val margin = if (theme.floatingModule) {
+                (FloatingModuleGeometry.GAP_DP * density).toInt()
+            } else {
+                0
+            }
+            if (it.leftMargin != margin) {
+                it.leftMargin = margin
+                textView.layoutParams = it
+            }
+        }
+        val textPad = if (theme.floatingModule) (12f * density).toInt() else 0
+        textView.setPadding(textPad, 0, textPad, 0)
         render(lastState, lastText)
         requestLayout()
         invalidate()
@@ -147,17 +181,31 @@ class VoiceHeader @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         theme.toolbarCapsuleBackground?.let { c ->
-            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+            val density = resources.displayMetrics.density
+            if (theme.floatingModule) {
+                // 悬浮：拆圆钮+主条，不画满宽玻璃（见 FloatingHeaderSurface）
+                FloatingHeaderSurface.draw(canvas, width, height, c, theme.isDark, density)
+            } else {
+                com.board.ime.ui.CapsuleSurface.drawTopBar(
+                    canvas, width, height, c, theme.isDark, density, glass = false,
+                )
+            }
         }
         // 整块文字区域的轻量按压反馈（复用现有按压色，不引入新样式）
         if (pressed) {
             pressPaint.color = theme.panelSurfacePressed
             val radius = theme.radiusSmall * 2f
+            // 悬浮时按压底收进主条高度内，不溢出玻璃面上下缘
+            val insetY = if (theme.floatingModule) {
+                FloatingModuleGeometry.INSET_Y_DP * resources.displayMetrics.density
+            } else {
+                0f
+            }
             canvas.drawRoundRect(
                 textView.left.toFloat(),
-                textView.top.toFloat(),
+                textView.top.toFloat() + insetY,
                 textView.right.toFloat(),
-                textView.bottom.toFloat(),
+                textView.bottom.toFloat() - insetY,
                 radius,
                 radius,
                 pressPaint,

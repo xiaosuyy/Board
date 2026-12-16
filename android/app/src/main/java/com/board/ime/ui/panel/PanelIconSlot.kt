@@ -2,7 +2,11 @@ package com.board.ime.ui.panel
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -49,6 +53,23 @@ internal class PanelIconSlot @JvmOverloads constructor(
     private var capsuleSkin = false
     private var capsuleDark = false
 
+    /** 悬浮模块圆形更多钮：按下整体缩放（与工具栏/候选栏圆钮一致） */
+    var pressScaleEnabled = false
+
+    /** 头像作为更多图标时替代 MORE 图标（与工具栏同一开关/同一图） */
+    private var avatar: Bitmap? = null
+    private val avatarPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val avatarMatrix = Matrix()
+    // 头像 shader 按 bitmap 缓存复用，逐帧只更新 localMatrix 不分配
+    private var avatarShader: BitmapShader? = null
+    private var avatarShaderBitmap: Bitmap? = null
+
+    fun setAvatar(bitmap: Bitmap?) {
+        if (avatar === bitmap) return
+        avatar = bitmap
+        invalidate()
+    }
+
     /** 图标可以中途换（例如收藏 / 取消收藏） */
     fun setIcon(icon: PanelIcon) {
         if (this.icon == icon) return
@@ -78,6 +99,15 @@ internal class PanelIconSlot @JvmOverloads constructor(
         invalidate()
     }
 
+    /** 动画拦截触摸时清按下/高亮态，子项收不到 ACTION_CANCEL 也不残留 */
+    fun clearPressedState() {
+        pressed = false
+        highlighted = false
+        downTimeMs = 0L
+        isPressed = false
+        invalidate()
+    }
+
     fun applyTheme(theme: KeyboardTheme, tint: Int = theme.iconColor) {
         iconColor = tint
         pressedColor = theme.panelSurfacePressed
@@ -85,12 +115,20 @@ internal class PanelIconSlot @JvmOverloads constructor(
         pillRadiusPx = theme.panelPillCornerRadius * 2f
         capsuleSkin = theme.toolbarCapsuleBackground != null
         painter.roundedIcons = capsuleSkin
+        painter.glassIcons = theme.floatingModule
+        painter.kittyMoreIcon = theme.useKittyMoreIcon
+        painter.darkMode = theme.isDark
         capsuleDark = theme.isDark
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val save = if (pressScaleEnabled && pressed) {
+            canvas.save().also {
+                canvas.scale(0.92f, 0.92f, width / 2f, height / 2f)
+            }
+        } else -1
         // Liquid Glass：静止时一层极淡的圆形玻璃底，按下 / 高亮时换按下色圆角底
         if (pressed || highlighted) {
             pillPaint.color = pressedColor
@@ -118,7 +156,34 @@ internal class PanelIconSlot @JvmOverloads constructor(
             }
             painter.draw(canvas, width / 2f, height / 2f + dy, iconSizePx, icon, shadowColor)
         }
-        painter.draw(canvas, width / 2f, height / 2f, iconSizePx, icon, iconColor)
+        val bmp = avatar
+        if (icon == PanelIcon.MORE && bmp != null) {
+            val diameter = minOf(iconSizePx * 1.3f, width * 0.66f)
+            if (diameter > 0f) {
+                val shader = if (avatarShaderBitmap === bmp && avatarShader != null) {
+                    avatarShader!!
+                } else {
+                    BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                        avatarShader = it
+                        avatarShaderBitmap = bmp
+                    }
+                }
+                val scale = maxOf(diameter / bmp.width, diameter / bmp.height)
+                avatarMatrix.reset()
+                avatarMatrix.setScale(scale, scale)
+                avatarMatrix.postTranslate(
+                    width / 2f - bmp.width * scale / 2f,
+                    height / 2f - bmp.height * scale / 2f,
+                )
+                shader.setLocalMatrix(avatarMatrix)
+                avatarPaint.shader = shader
+                canvas.drawCircle(width / 2f, height / 2f, diameter / 2f, avatarPaint)
+                avatarPaint.shader = null
+            }
+        } else {
+            painter.draw(canvas, width / 2f, height / 2f, iconSizePx, icon, iconColor)
+        }
+        if (save >= 0) canvas.restoreToCount(save)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

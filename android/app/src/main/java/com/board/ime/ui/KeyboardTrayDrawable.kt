@@ -28,6 +28,8 @@ class KeyboardTrayDrawable(
     private val radiusPx: Float,
     density: Float,
     private val docked: Boolean,
+    /** 顶部透明区高度（悬浮模块：工具栏/候选栏区无键盘背景，只悬浮模块） */
+    private val topInsetPx: Float = 0f,
 ) : Drawable() {
 
     private val surfacePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -69,7 +71,7 @@ class KeyboardTrayDrawable(
         surfacePaint.shader = glassShader
 
         path.reset()
-        TrayOutline.addTrayPath(path, 0f, 0f, w, h, r, docked)
+        TrayOutline.addTrayPath(path, 0f, topInsetPx, w, h, r, docked)
         canvas.drawPath(path, surfacePaint)
     }
 
@@ -79,7 +81,7 @@ class KeyboardTrayDrawable(
         val h = b.height().toFloat()
         val r = radiusPx
         path.reset()
-        TrayOutline.addTrayPath(path, 0f, 0f, w, h, r, docked)
+        TrayOutline.addTrayPath(path, 0f, topInsetPx, w, h, r, docked)
         outline.setConvexPath(path)
     }
 

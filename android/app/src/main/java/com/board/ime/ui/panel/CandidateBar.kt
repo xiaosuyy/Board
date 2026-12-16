@@ -3,8 +3,12 @@ package com.board.ime.ui.panel
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Canvas
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Shader
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,7 +25,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.board.ime.R
 import com.board.ime.engine.Candidate
+import com.board.ime.engine.CandidateDisplay
 import com.board.ime.engine.InputMode
+import com.board.ime.profile.AvatarStore
 import com.board.ime.settings.BoardPreferences
 import com.board.ime.ui.CapsuleFont
 import com.board.ime.ui.KeyboardTheme
@@ -59,13 +65,16 @@ class CandidateBar @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0,
-) : HorizontalScrollView(context, attrs, defStyleAttr) {
+) : HorizontalScrollView(context, attrs, defStyleAttr), FloatingBarAnimatable {
 
     var onCandidateSelected: ((index: Int) -> Unit)? = null
     var onComposingClicked: (() -> Unit)? = null
 
     /** 点右侧「∨ / ∧」：展开 / 收起全部候选（对齐微信候选栏的展开按钮） */
     var onExpandToggled: (() -> Unit)? = null
+
+    /** 悬浮模块皮肤：点左侧独立圆形「更多」钮（与候选主条分离） */
+    var onMoreRequested: (() -> Unit)? = null
 
     /** 是否处于「展开全部候选」状态（决定右侧按钮画 ∨ 还是 ∧） */
     var expanded: Boolean = false
@@ -97,6 +106,28 @@ class CandidateBar @JvmOverloads constructor(
 
     private val preferences by lazy { BoardPreferences(context.applicationContext) }
 
+    private var avatar: Bitmap? = null
+    private var avatarAsMoreIcon = false
+    private val avatarPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val avatarMatrix = Matrix()
+    // 头像 shader 按 bitmap 缓存，逐帧只更新 localMatrix
+    private var avatarShader: BitmapShader? = null
+    private var avatarShaderBitmap: Bitmap? = null
+
+    /** 内容滑入结束时刻（uptimeMillis）：滑入期拦截触摸防误选移动中的候选 */
+    private var contentRevealUntilMs = 0L
+
+    /** 内容实际左右缘（行坐标，onLayout 更新）：渐隐判定用 */
+    private var contentLeftPx = 0f
+    private var contentRightPx = 0f
+
+    private fun refreshAvatar() {
+        avatarAsMoreIcon = preferences.avatarAsMoreIcon
+        val bitmap = AvatarStore.loadBitmap(context.applicationContext)
+        if (avatar !== bitmap) avatar = bitmap
+        invalidate()
+    }
+
     private val highlightListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == preferences.firstCandidateHighlightKey) {
             val enabled = preferences.firstCandidateHighlightEnabled
@@ -106,11 +137,15 @@ class CandidateBar @JvmOverloads constructor(
                 renderInternal()
             }
         }
+        if (key == AvatarStore.KEY_AVATAR_UPDATED_AT ||
+            key == preferences.avatarAsMoreIconKey
+        ) refreshAvatar()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         preferences.registerListener(highlightListener)
+        refreshAvatar()
         val enabled = preferences.firstCandidateHighlightEnabled
         if (firstHighlight != enabled) {
             firstHighlight = enabled
@@ -121,8 +156,129 @@ class CandidateBar @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(highlightListener)
+        // 内容滑入/主条动画 detach 落终态并重置行变换：
+        // 收窄落终态的 alpha=0.35 或滑入中途的 alpha/位移
+        // 不能卡到重挂后（候选半透明/错位）
+        row.animate().cancel()
+        contentRevealUntilMs = 0L
+        barAnimator.finishOnDetach()
+        row.alpha = 1f
+        row.translationX = 0f
+        row.translationY = 0f
+        clearChildPressedStates()
         super.onDetachedFromWindow()
     }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (oldw > 0 && w != oldw) {
+            barAnimator.rebaseForWidthDelta((w - oldw).toFloat())
+        }
+    }
+
+    override fun onLayout(
+        changed: Boolean, left: Int, top: Int, right: Int, bottom: Int,
+    ) {
+        super.onLayout(changed, left, top, right, bottom)
+        // 内容实际左右缘（行坐标）：渐隐只在内容真的进入渐隐区时画，
+        // 不拿行尾 padding 当内容
+        var contentLeft = Float.MAX_VALUE
+        var contentRight = 0f
+        for (i in 0 until row.childCount) {
+            val child = row.getChildAt(i)
+            if (child.visibility != VISIBLE) continue
+            if (child.left.toFloat() < contentLeft) contentLeft = child.left.toFloat()
+            if (child.right.toFloat() > contentRight) contentRight = child.right.toFloat()
+        }
+        contentLeftPx = if (contentLeft == Float.MAX_VALUE) 0f else contentLeft
+        contentRightPx = contentRight
+    }
+
+    // ---- 悬浮模块主条窄⇄宽（待机窄胶囊 → 输入展开候选栏）----
+    private val barAnimator = FloatingBarAnimator(
+        owner = this,
+        fullLeftPx = {
+            FloatingModuleGeometry.mainBarLeftPx(
+                width.toFloat(), height.toFloat(), resources.displayMetrics.density,
+            )
+        },
+        onProgress = { progress, narrowLeft ->
+            if (theme.floatingModule && narrowLeft.isFinite()) {
+                val fullLeft = FloatingModuleGeometry.mainBarLeftPx(
+                    width.toFloat(), height.toFloat(), resources.displayMetrics.density,
+                )
+                // 候选随胶囊展开从右侧滑入落位，与表面左缘同一进度
+                row.translationX = (narrowLeft - fullLeft) * (1f - progress)
+                row.alpha = 0.35f + 0.65f * progress
+            } else {
+                row.translationX = 0f
+                row.alpha = 1f
+            }
+        },
+    )
+
+    override val isBarAnimating: Boolean
+        get() = barAnimator.isBarAnimating
+
+    override fun currentMainLeftPx(): Float = barAnimator.currentMainLeftPx()
+
+    /** 动画拦截触摸前清子项按下态，子项收不到 CANCEL 也不残留 */
+    private fun clearChildPressedStates() {
+        pillView.isPressed = false
+        hintView.isPressed = false
+        candidateViews.forEach { it.isPressed = false }
+    }
+
+    /**
+     * 主条动画与内容滑入同写 row.alpha/translationX：起主条动画
+     * 前先 cancel 滑入的 ViewPropertyAnimator，否则两者逐帧互相
+     * 覆盖，内容抖动/透明度错乱。
+     */
+    private fun prepareForBarAnimation() {
+        row.animate().cancel()
+        contentRevealUntilMs = 0L
+        clearChildPressedStates()
+    }
+
+    override fun playBarExpand(fromLeftPx: Float, narrowLeftPx: Float, onEnd: () -> Unit) {
+        prepareForBarAnimation()
+        barAnimator.playBarExpand(fromLeftPx, narrowLeftPx, onEnd)
+    }
+
+    override fun playBarShrink(toLeftPx: Float, fromLeftPx: Float, onEnd: () -> Unit) {
+        prepareForBarAnimation()
+        barAnimator.playBarShrink(toLeftPx, fromLeftPx, onEnd)
+    }
+
+    override fun cancelBarAnimation() {
+        prepareForBarAnimation()
+        barAnimator.cancelBarAnimation()
+        row.translationY = 0f
+    }
+
+    /**
+     * 工具箱→输入：主条已满宽不展开，候选内容从右侧滑入淡入，
+     * 与闲置→输入的胶囊展开是两条不同的转化动画。
+     * 主条动画中调用则先落满宽再滑入（同属性不打架）；
+     * 跨宿主续接展开由 TopPanelController 走 playBarExpand，不走这里。
+     */
+    fun playContentReveal() {
+        if (!theme.floatingModule || !android.animation.ValueAnimator.areAnimatorsEnabled()) return
+        if (isBarAnimating) cancelBarAnimation()
+        row.animate().cancel()
+        clearChildPressedStates()
+        row.alpha = 0.35f
+        row.translationX = 24f * resources.displayMetrics.density
+        row.translationY = 0f
+        contentRevealUntilMs = android.os.SystemClock.uptimeMillis() + CONTENT_REVEAL_MS
+        row.animate().alpha(1f).translationX(0f).setDuration(CONTENT_REVEAL_MS)
+            .setInterpolator(android.view.animation.PathInterpolator(0.65f, 0f, 0.35f, 1f))
+            .withEndAction { contentRevealUntilMs = 0L }
+            .start()
+    }
+
+    private val isContentRevealing: Boolean
+        get() = contentRevealUntilMs > android.os.SystemClock.uptimeMillis()
 
     private var theme: KeyboardTheme = KeyboardTheme.from(
         context,
@@ -299,11 +455,16 @@ class CandidateBar @JvmOverloads constructor(
     /** 右侧展开按钮这一条是否正在被按下（只用于 tap 判定，不影响横向滑动） */
     private var actionTouching = false
 
+    /** 悬浮模块圆形更多钮是否正在被按下（缩放反馈 + tap 判定） */
+    private var moreTouching = false
+
     /** 右侧展开按钮左侧的渐隐画笔：候选在进入按钮区前先淡出，不再用实色遮罩（实色与半透明托盘必然色差） */
     private val hintFadePaint = Paint().apply { style = Paint.Style.FILL }
     private val capsuleRect = RectF()
     private val capsuleFaceRect = RectF()
     private var hintFadeShaderKey: Long = Long.MIN_VALUE
+    private val leftFadePaint = Paint().apply { style = Paint.Style.FILL }
+    private var leftFadeShaderKey: Long = Long.MIN_VALUE
 
     init {
         isHorizontalScrollBarEnabled = false
@@ -311,7 +472,9 @@ class CandidateBar @JvmOverloads constructor(
         row.setPadding(
             theme.panelHorizontalPadding,
             0,
-            theme.panelHorizontalPadding + actionWidthPx,
+            // 末候选尾 padding 额外 8dp：滑到尾时末候选不贴展开箭头/渐隐区
+            theme.panelHorizontalPadding + actionWidthPx +
+                (8f * resources.displayMetrics.density).toInt(),
             0,
         )
         addView(
@@ -347,16 +510,41 @@ class CandidateBar @JvmOverloads constructor(
     }
 
     fun applyTheme(theme: KeyboardTheme) {
+        // 对称重置滑入变换（alpha/translationX/Y 三者都清，
+        // 旧式漏 translationX，滑入中途切主题候选错位残留）；
+        // 主条动画中则由动画器按当前进度恢复变换，不闪回满宽
         row.animate().cancel()
-        row.alpha = 1f
-        row.translationY = 0f
+        contentRevealUntilMs = 0L
+        clearChildPressedStates()
+        if (!theme.floatingModule) cancelBarAnimation()
         this.theme = theme
+        if (isBarAnimating) {
+            barAnimator.refresh()
+        } else {
+            row.alpha = 1f
+            row.translationX = 0f
+            row.translationY = 0f
+        }
         painter.roundedIcons = theme.toolbarCapsuleBackground != null
+        painter.glassIcons = theme.floatingModule
+        painter.kittyMoreIcon = theme.useKittyMoreIcon
+        painter.darkMode = theme.isDark
         setBackgroundColor(Color.TRANSPARENT)
+        // 悬浮模块：行首让出圆形更多钮+间距，首个候选不被圆钮遮挡；
+        // 横滚裁剪在主条内（见 drawFloating），候选不会滑到圆钮下
+        val floatingReserve = if (theme.floatingModule) {
+            kotlin.math.round(
+                FloatingModuleGeometry.circleDiameterPx(
+                    theme.topPanelHeight.toFloat(), resources.displayMetrics.density,
+                ) + FloatingModuleGeometry.GAP_DP * resources.displayMetrics.density,
+            ).toInt()
+        } else 0
         row.setPadding(
-            theme.panelHorizontalPadding,
+            theme.panelHorizontalPadding + floatingReserve,
             0,
-            theme.panelHorizontalPadding + actionWidthPx,
+            // 末候选尾 padding 额外 8dp，滑到尾不贴展开箭头/渐隐区
+            theme.panelHorizontalPadding + actionWidthPx +
+                (8f * resources.displayMetrics.density).toInt(),
             0,
         )
 
@@ -498,13 +686,15 @@ class CandidateBar @JvmOverloads constructor(
             it.isNotEmpty() && list.firstOrNull()?.text != it
         }
 
-        // 释义 / enabled / isHint 也进入 key：它们决定颜色、选中底与可点性，
-        // 只变标志不变文字时也必须重绘；普通刷新（相同内容）仍然早退
+        // 释义 / enabled / isHint / isRawInput 也进入 key：它们决定颜色、选中底、
+        // 可点性与悬浮皮肤下藏不藏原样，只变标志不变文字时也必须重绘；
+        // 普通刷新（相同内容）仍然早退
         val key = (pill ?: "") + "|" +
             list.joinToString("|") {
                 it.label + "\u0001" + it.englishGloss.orEmpty() +
                     (if (it.enabled) "\u00011" else "\u00010") +
-                    (if (it.isHint) "1" else "0")
+                    (if (it.isHint) "1" else "0") +
+                    (if (it.isRawInput) "1" else "0")
             } +
             "#" + hint.orEmpty()
         if (key == lastRenderedKey) return
@@ -512,45 +702,63 @@ class CandidateBar @JvmOverloads constructor(
         lastRenderedKey = key
 
         // 粉白胶囊：候选首次出现时整行淡入上浮（120ms）；连打更新不动画，避免闪烁。
-        if (theme.toolbarCapsuleBackground != null && wasEmpty && list.isNotEmpty()) {
+        // 悬浮模块由窄胶囊展开动画统一驱动，不叠加淡入（会与展开进度打架）。
+        if (theme.toolbarCapsuleBackground != null && !theme.floatingModule &&
+            wasEmpty && list.isNotEmpty()
+        ) {
             row.animate().cancel()
             row.alpha = 0.35f
             row.translationY = 6f * resources.displayMetrics.density
             row.animate().alpha(1f).translationY(0f).setDuration(120L)
                 .setInterpolator(android.view.animation.DecelerateInterpolator())
                 .start()
-        } else if (list.isEmpty()) {
+        } else if (list.isEmpty() && !isBarAnimating) {
             row.animate().cancel()
+            contentRevealUntilMs = 0L
             row.alpha = 1f
+            row.translationX = 0f
             row.translationY = 0f
         }
 
         // ---- 拼音 pill ----
         // 简洁模式：不显示正在输入的拼音 / 单词，只留候选词
-        val showPill = pill != null && !minimal
+        val showPill = pill != null && !minimal && !theme.floatingModule
         pillView.visibility = if (showPill) VISIBLE else GONE
         if (pill != null) pillView.text = pill
         firstDivider.visibility = if (showPill && list.isNotEmpty()) VISIBLE else GONE
 
         // ---- 候选 ----
+        // 悬浮皮肤「候选只出词」：只藏 isRawInput 来源标记的原样输入，
+        // 绝不按 text == composing 猜——九键 composing 就是首选词、
+        // 日语 composing 是假名、自定义词也可能等于组词串，按文字比对
+        // 会误藏真候选。生词只剩原样时不藏，候选栏不整条空白。
+        // 高亮与空格语义一致：英文空格上屏原样、不选纠错，原样首项
+        // 被藏后高亮不顺延给第一个可见纠错（见 CandidateDisplay）。
+        val hiddenIndices = CandidateDisplay.hiddenIndices(list, theme.floatingModule)
+        val highlightIndex = CandidateDisplay.highlightIndex(list, theme.floatingModule)
         val shown = list.take(MAX_CANDIDATES)
+        var anyVisibleBefore = false
         for (index in candidateViews.indices) {
             val view = candidateViews[index]
             val candidate = shown.getOrNull(index)
             val divider = candidateDividers.getOrNull(index - 1)
-            if (candidate == null) {
+            if (candidate == null || index in hiddenIndices) {
                 view.visibility = GONE
                 view.tag = null
                 divider?.visibility = GONE
                 continue
             }
-            // 简洁模式：候选之间不画分割线
-            if (divider != null) divider.visibility = if (minimal) GONE else VISIBLE
+            // 简洁模式：候选之间不画分割线；首个可见候选前也不画
+            // （原样首项被藏时不能在行首留一条孤线）
+            if (divider != null) {
+                divider.visibility = if (minimal || !anyVisibleBefore) GONE else VISIBLE
+            }
+            anyVisibleBefore = true
             view.visibility = VISIBLE
             // 候选 index：与引擎给出的候选列表下标完全一致（英文释义不参与）
             view.tag = index
             // 首选高亮开关关：首个候选与其它候选完全同色、无遮罩底
-            val selected = index == 0 && !candidate.isHint && candidate.enabled && firstHighlight
+            val selected = index == highlightIndex && firstHighlight
             val chineseColor = when {
                 candidate.isHint -> theme.candidateMutedText
                 // 简洁模式：候选无选中色，首个候选也用普通文字色
@@ -601,6 +809,55 @@ class CandidateBar @JvmOverloads constructor(
     }
 
     /**
+     * 右侧渐隐带（箭头区左侧）：渐变在本地坐标 [-fadeWidth, 0] 建一次
+     * 按面色+带宽缓存，绘制时平移画布到箭头区左缘——旧式把滚动位置
+     * 编进渐变坐标，横滚/动画逐帧新建 LinearGradient 分配。
+     * 只在内容真的进入渐隐区时调用（调用方判定）。
+     */
+    private fun drawRightFade(
+        canvas: Canvas, stripLeft: Float, top: Float, bottom: Float,
+        fadeWidth: Float, fadeBase: Int,
+    ) {
+        val key = ((fadeBase.toLong() and 0xFFFFFFFFL) shl 32) or
+            (fadeWidth.toBits().toLong() and 0xFFFFFFFFL)
+        if (key != hintFadeShaderKey) {
+            hintFadeShaderKey = key
+            hintFadePaint.shader = android.graphics.LinearGradient(
+                -fadeWidth, 0f, 0f, 0f,
+                intArrayOf(fadeBase and 0x00FFFFFF, fadeBase),
+                floatArrayOf(0f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+        }
+        val save = canvas.save()
+        canvas.translate(stripLeft, 0f)
+        canvas.drawRect(-fadeWidth, top, 0f, bottom, hintFadePaint)
+        canvas.restoreToCount(save)
+    }
+
+    /** 左侧渐隐带（主条左缘）：本地坐标 [0, fadeWidth] 缓存渐变，同上 */
+    private fun drawLeftFade(
+        canvas: Canvas, leftEdge: Float, top: Float, bottom: Float,
+        fadeWidth: Float, surface: Int,
+    ) {
+        val key = ((surface.toLong() and 0xFFFFFFFFL) shl 32) or
+            (fadeWidth.toBits().toLong() and 0xFFFFFFFFL)
+        if (key != leftFadeShaderKey) {
+            leftFadeShaderKey = key
+            leftFadePaint.shader = android.graphics.LinearGradient(
+                0f, 0f, fadeWidth, 0f,
+                intArrayOf(surface, surface and 0x00FFFFFF),
+                floatArrayOf(0f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+        }
+        val save = canvas.save()
+        canvas.translate(leftEdge, 0f)
+        canvas.drawRect(0f, top, fadeWidth, bottom, leftFadePaint)
+        canvas.restoreToCount(save)
+    }
+
+    /**
      * 右侧滚动提示：只有「还能向右滚」时才画一个极简 `›`。
      *
      * 状态每次绘制时从 [canScrollHorizontally] 现算，因此：滑到最右自动消失、
@@ -608,6 +865,10 @@ class CandidateBar @JvmOverloads constructor(
      * 提示画在行尾预留的空带里，不覆盖候选文字、不占用候选点击区域。
      */
     override fun dispatchDraw(canvas: Canvas) {
+        if (theme.floatingModule && width > 0 && height > 0) {
+            drawFloating(canvas)
+            return
+        }
         // 粉白胶囊：候选栏整条放进白色立体胶囊（厚度边 + 投影 + 高光），
         // 固定在可视区（不随横滚移动），与工具栏胶囊条同款
         val capsuleColor = theme.toolbarCapsuleBackground
@@ -619,7 +880,7 @@ class CandidateBar @JvmOverloads constructor(
             )
             com.board.ime.ui.CapsuleSurface.draw(
                 canvas, capsuleRect, capsuleRect.height() / 2f,
-                capsuleColor, theme.isDark, density,
+                capsuleColor, theme.isDark, density, glass = theme.floatingModule,
                 faceOut = capsuleFaceRect,
             )
         }
@@ -638,26 +899,21 @@ class CandidateBar @JvmOverloads constructor(
         canvas.clipRect(scrollX.toFloat(), 0f, stripLeft, height.toFloat())
         super.dispatchDraw(canvas)
         canvas.restoreToCount(save)
-        // 渐隐带：从透明渐变到背景本色（胶囊皮肤渐变到胶囊面色），候选字在带内自然淡出
-        val fadeBase = capsuleColor ?: theme.keyboardBackground
-        val key = (stripLeft.toBits().toLong() shl 32) or
-            (fadeBase.toLong() and 0xFFFFFFFFL)
-        if (key != hintFadeShaderKey) {
-            hintFadeShaderKey = key
-            hintFadePaint.shader = android.graphics.LinearGradient(
-                stripLeft - fadeWidth, 0f, stripLeft, 0f,
-                intArrayOf(
-                    fadeBase and 0x00FFFFFF,
-                    fadeBase,
-                ),
-                floatArrayOf(0f, 1f),
-                android.graphics.Shader.TileMode.CLAMP,
-            )
-        }
-        if (capsuleColor != null) {
-            canvas.drawRect(stripLeft - fadeWidth, capsuleFaceRect.top, stripLeft, capsuleFaceRect.bottom, hintFadePaint)
-        } else {
-            canvas.drawRect(stripLeft - fadeWidth, 0f, stripLeft, height.toFloat(), hintFadePaint)
+        // 渐隐带：从透明渐变到背景本色（胶囊皮肤渐变到胶囊面色），
+        // 候选字在带内自然淡出；内容没进箭头区时不画，
+        // 不在空胶囊/末候选尾巴上盖一条渐变
+        if (contentRightPx + row.translationX > stripLeft - fadeWidth) {
+            val fadeBase = capsuleColor ?: theme.keyboardBackground
+            if (capsuleColor != null) {
+                drawRightFade(
+                    canvas, stripLeft, capsuleFaceRect.top, capsuleFaceRect.bottom,
+                    fadeWidth, fadeBase,
+                )
+            } else {
+                drawRightFade(
+                    canvas, stripLeft, 0f, height.toFloat(), fadeWidth, fadeBase,
+                )
+            }
         }
         val cx = stripLeft + actionWidthPx / 2f
         val cy = height / 2f
@@ -677,6 +933,131 @@ class CandidateBar @JvmOverloads constructor(
     }
 
     /**
+     * 悬浮模块候选栏：左侧圆形「更多」钮与主条（候选 + 主条内右侧展开箭头）
+     * 分离悬浮，中间明显间距；两者同面色同高度，融合时无色差。
+     * 候选横滚裁剪在主条内（左缘不进圆钮区、进入箭头区前渐隐），
+     * 圆钮固定在可视区左端，永不被候选遮挡。
+     */
+    private fun drawFloating(canvas: Canvas) {
+        val density = resources.displayMetrics.density
+        val surface = theme.toolbarCapsuleBackground ?: theme.panelSurface
+        // 展开/收窄动画中主条左缘由进度驱动：待机窄胶囊靠右，
+        // 输入时向左展开为候选栏宽，结束输入反向收窄
+        val mainLeft = FloatingModuleGeometry.separatedMainLeftPx(
+            currentMainLeftPx(), width.toFloat(), height.toFloat(), density,
+        )
+        val mainRight = FloatingModuleGeometry.mainBarRightPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        capsuleRect.set(
+            scrollX + mainLeft,
+            FloatingModuleGeometry.INSET_Y_DP * density,
+            scrollX + mainRight,
+            height - FloatingModuleGeometry.INSET_Y_DP * density,
+        )
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            surface, theme.isDark, density, glass = theme.floatingModule,
+            faceOut = capsuleFaceRect,
+        )
+        // 圆形更多钮（按下缩放反馈）
+        val circleLeft = FloatingModuleGeometry.circleLeftPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+        val scale = if (moreTouching) 0.92f else 1f
+        val shrink = circleD * (1f - scale) / 2f
+        capsuleRect.set(
+            scrollX + circleLeft + shrink,
+            FloatingModuleGeometry.INSET_Y_DP * density + shrink,
+            scrollX + circleLeft + circleD - shrink,
+            height - FloatingModuleGeometry.INSET_Y_DP * density - shrink,
+        )
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            surface, theme.isDark, density, glass = theme.floatingModule,
+        )
+
+        val showChevron = candidates.isNotEmpty() || expanded
+        val stripRight = scrollX + mainRight
+        val stripLeft = stripRight - theme.panelHorizontalPadding - actionWidthPx
+        val clipRight = if (showChevron) stripLeft else stripRight
+        val save = canvas.save()
+        // 左裁剪在主条左缘：候选横滚时不滑进间距/圆钮区，圆钮不被遮挡
+        canvas.clipRect(scrollX + mainLeft, 0f, clipRight, height.toFloat())
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+        // 主条左缘渐隐：只在已横滚（scrollX>0）且内容真的进入
+        // 左渐隐区时画；静止在行首时不盖首个候选左缘
+        run {
+            val fadeWidth = 16f * density
+            val leftEdge = scrollX + mainLeft
+            if (scrollX > 0 &&
+                contentLeftPx + row.translationX < leftEdge + fadeWidth
+            ) {
+                drawLeftFade(
+                    canvas, leftEdge, capsuleFaceRect.top, capsuleFaceRect.bottom,
+                    fadeWidth, surface,
+                )
+            }
+        }
+
+        if (showChevron) {
+            val fadeWidth = 16f * density
+            // 右渐隐只在内容进入箭头区时画，候选少时不盖末候选/空表面
+            if (contentRightPx + row.translationX > stripLeft - fadeWidth) {
+                drawRightFade(
+                    canvas, stripLeft, capsuleFaceRect.top, capsuleFaceRect.bottom,
+                    fadeWidth, surface,
+                )
+            }
+            val icon = if (expanded) PanelIcon.CHEVRON_UP else PanelIcon.CHEVRON_DOWN
+            // 展开箭头随主条展开淡入、收窄淡出，不在窄胶囊上突然出现
+            val chevronColor = Color.argb(
+                (Color.alpha(theme.candidateMutedText) * barAnimator.progress).toInt(),
+                Color.red(theme.candidateMutedText),
+                Color.green(theme.candidateMutedText),
+                Color.blue(theme.candidateMutedText),
+            )
+            painter.draw(
+                canvas, stripLeft + actionWidthPx / 2f, height / 2f,
+                theme.toolIconSize, icon, chevronColor,
+            )
+        }
+        // 更多图标居圆钮中心，按下随底座缩；头像开关开时与工具栏一致显示头像
+        val moreSize = theme.toolIconSize * if (moreTouching) 0.88f else 1f
+        val bmp = avatar
+        if (avatarAsMoreIcon && bmp != null) {
+            val diameter = minOf(moreSize * 1.3f, circleD * 0.66f)
+            if (diameter > 0f) {
+                val cx = scrollX + circleLeft + circleD / 2f
+                val cy = height / 2f
+                val shader = if (avatarShaderBitmap === bmp && avatarShader != null) {
+                    avatarShader!!
+                } else {
+                    BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                        avatarShader = it
+                        avatarShaderBitmap = bmp
+                    }
+                }
+                val scale = maxOf(diameter / bmp.width, diameter / bmp.height)
+                avatarMatrix.reset()
+                avatarMatrix.setScale(scale, scale)
+                avatarMatrix.postTranslate(cx - bmp.width * scale / 2f, cy - bmp.height * scale / 2f)
+                shader.setLocalMatrix(avatarMatrix)
+                avatarPaint.shader = shader
+                canvas.drawCircle(cx, cy, diameter / 2f, avatarPaint)
+                avatarPaint.shader = null
+            }
+        } else {
+            painter.draw(
+                canvas, scrollX + circleLeft + circleD / 2f, height / 2f,
+                moreSize, PanelIcon.MORE, theme.iconColor,
+            )
+        }
+    }
+
+    /**
      * 右侧按钮的点击判定。
      *
      * 按钮画在 [dispatchDraw] 的保留条里、不是子 View；而候选格子在 `scrollX = 0` 时会一直
@@ -685,6 +1066,84 @@ class CandidateBar @JvmOverloads constructor(
      * [HorizontalScrollView]（横向滑动不受影响）。
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (theme.floatingModule && width > 0) {
+            val density = resources.displayMetrics.density
+            val circleLeft = FloatingModuleGeometry.circleLeftPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+            val insetY = FloatingModuleGeometry.INSET_Y_DP * density
+            // 圆形更多钮（含与主条间距带左半）：按下/松手都必须落在钮内，
+            // 滑出即取消，滑到键盘区松手不误触发
+            val inCircle = ev.x >= 0f &&
+                ev.x <= circleLeft + circleD + FloatingModuleGeometry.GAP_DP * density / 2f &&
+                ev.y >= insetY && ev.y <= height - insetY
+            val wasMoreTouching = moreTouching
+            if (wasMoreTouching || inCircle) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> if (inCircle) {
+                        moreTouching = true
+                        invalidate()
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val touching = moreTouching && inCircle
+                        if (touching != moreTouching) {
+                            moreTouching = touching
+                            invalidate()
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (moreTouching && inCircle) {
+                            moreTouching = false
+                            invalidate()
+                            performClick()
+                            onMoreRequested?.invoke()
+                        } else if (moreTouching) {
+                            moreTouching = false
+                            invalidate()
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
+                        moreTouching = false
+                        invalidate()
+                    }
+                }
+                if (wasMoreTouching || inCircle) {
+                    return true
+                }
+            }
+            // 主条展开/收窄、内容滑入中候选在移动：拦截触摸防误选，
+            // 圆钮已在上面放行
+            if (isBarAnimating || isContentRevealing) {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    clearChildPressedStates()
+                }
+                return true
+            }
+            // 展开箭头在主条内右侧（同样要求松手在区内）
+            val mainRight = FloatingModuleGeometry.mainBarRightPx(
+                width.toFloat(), height.toFloat(), density,
+            )
+            val inChevron = (candidates.isNotEmpty() || expanded) &&
+                ev.x >= mainRight - theme.panelHorizontalPadding - actionWidthPx &&
+                ev.x < mainRight && ev.y >= 0f && ev.y <= height.toFloat()
+            if (actionTouching || inChevron) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> if (inChevron) actionTouching = true
+                    MotionEvent.ACTION_MOVE -> if (!inChevron) actionTouching = false
+                    MotionEvent.ACTION_UP -> {
+                        if (actionTouching && inChevron) {
+                            actionTouching = false
+                            onExpandToggled?.invoke()
+                        } else actionTouching = false
+                    }
+                    MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE ->
+                        actionTouching = false
+                }
+                return true
+            }
+            return super.dispatchTouchEvent(ev)
+        }
         val inActionStrip = (candidates.isNotEmpty() || expanded) &&
             ev.x >= width - theme.panelHorizontalPadding - actionWidthPx
         if (inActionStrip) {
@@ -716,6 +1175,8 @@ class CandidateBar @JvmOverloads constructor(
     private fun dividerHeight(): Int = (theme.candidateChipHeight * 0.55f).roundToInt()
 
     private companion object {
+        const val CONTENT_REVEAL_MS = 220L
+
         /**
          * 候选栏**单行**最多渲染多少个候选（横向滑动的上限，不是屏幕同时可见的数量）。
          *

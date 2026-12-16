@@ -95,20 +95,46 @@ class EmojiHeader @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         setBackgroundColor(Color.TRANSPARENT)
-        setPadding(theme.panelHorizontalPadding, 0, theme.panelHorizontalPadding, 0)
+        val density = resources.displayMetrics.density
+        if (theme.floatingModule) {
+            // 悬浮：左内缩贴圆钮左缘、右内缩贴主条右缘，标题区让出
+            // 圆钮与主条之间的间距（内容只落在模块内）
+            val insetX = (FloatingModuleGeometry.INSET_X_DP * density).toInt()
+            setPadding(insetX, 0, insetX, 0)
+            (titleHost.layoutParams as? LayoutParams)?.let {
+                it.leftMargin = (FloatingModuleGeometry.GAP_DP * density).toInt()
+                titleHost.layoutParams = it
+            }
+        } else {
+            setPadding(theme.panelHorizontalPadding, 0, theme.panelHorizontalPadding, 0)
+            (titleHost.layoutParams as? LayoutParams)?.let {
+                if (it.leftMargin != 0) {
+                    it.leftMargin = 0
+                    titleHost.layoutParams = it
+                }
+            }
+        }
+        backSlot.pressScaleEnabled = theme.floatingModule
         titleView.setTextColor(theme.accent)
         queryView.setTextColor(theme.candidateText)
         backSlot.applyTheme(theme)
         backspaceSlot.applyTheme(theme)
         searchSlot.applyTheme(theme)
-        listOf(backSlot, backspaceSlot, searchSlot).forEach { slot ->
-            (slot.layoutParams as? LayoutParams)?.let {
-                if (it.width != theme.toolHitSize) {
-                    it.width = theme.toolHitSize
-                    slot.layoutParams = it
+        // 返回槽悬浮时宽=圆钮直径（图标居中于圆钮），其余槽保持热区宽
+        val backWidth = if (theme.floatingModule) {
+            (FloatingModuleGeometry.MODULE_HEIGHT_DP * density).toInt()
+        } else {
+            theme.toolHitSize
+        }
+        listOf(backSlot to backWidth, backspaceSlot to theme.toolHitSize, searchSlot to theme.toolHitSize)
+            .forEach { (slot, slotWidth) ->
+                (slot.layoutParams as? LayoutParams)?.let {
+                    if (it.width != slotWidth) {
+                        it.width = slotWidth
+                        slot.layoutParams = it
+                    }
                 }
             }
-        }
         renderText()
     }
 
@@ -141,7 +167,15 @@ class EmojiHeader @JvmOverloads constructor(
 
     override fun dispatchDraw(canvas: Canvas) {
         theme.toolbarCapsuleBackground?.let { c ->
-            com.board.ime.ui.CapsuleSurface.drawTopBar(canvas, width, height, c, theme.isDark, resources.displayMetrics.density)
+            val density = resources.displayMetrics.density
+            if (theme.floatingModule) {
+                // 悬浮：拆圆钮+主条，不画满宽玻璃（见 FloatingHeaderSurface）
+                FloatingHeaderSurface.draw(canvas, width, height, c, theme.isDark, density)
+            } else {
+                com.board.ime.ui.CapsuleSurface.drawTopBar(
+                    canvas, width, height, c, theme.isDark, density, glass = false,
+                )
+            }
         }
         super.dispatchDraw(canvas)
     }

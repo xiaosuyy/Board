@@ -169,8 +169,10 @@ class BasicEngine(
         val lower = input.lowercase()
 
         val result = ArrayList<Candidate>(MAX_CANDIDATES)
-        // 第一个候选永远保留“原样输入”，保证直接回车 / 空格不会丢字
-        result += Candidate(text = input)
+        // 第一个候选永远保留“原样输入”，保证直接回车 / 空格不会丢字；
+        // 打 isRawInput 来源标记，悬浮皮肤只凭它藏原样（见 CandidateDisplay），
+        // 纠错 / 补全候选不标，哪怕文字与输入相同也是真候选
+        result += Candidate(text = input, isRawInput = true)
         val seen = HashSet<String>()
         seen += lower
 

@@ -12,7 +12,7 @@ import kotlin.math.pow
  * - 两套皮肤浅/深都必须有完整色表、胶囊条与 20dp 键帽圆角；
  * - 粉白带手写字体 + Kitty 更多图标，白胶囊两者都没有、底行走默认色；
  * - 关键文字/底色对比度不低于 4.5:1（次要字不低于 4.5，选中字同）；
- * - 外观坏值（NaN）不透传到圆角/模糊/键高。
+ * - 外观坏值（NaN）不透传到圆角/键高。
  *
  * 只测胶囊显式色表：锚点推导走 android.graphics.Color，JVM 桩下不可测。
  */
@@ -106,11 +106,8 @@ class KeyboardPaletteCapsuleTest {
         val config = AppearanceConfig(
             radii = mapOf(AppearanceRadius.KEY to Float.NaN),
             keyboardBackgroundAlpha = Float.NaN,
-            keyboardBlurStrength = Float.NaN,
         )
         assertEquals(10f, config.radiusDp(AppearanceRadius.KEY, 10f))
-        assertTrue(config.effectiveBlurStrength.isFinite())
-        assertTrue(config.effectiveBlurStrength in 0f..1f)
     }
 
     @Test

@@ -40,6 +40,7 @@ class KeyboardSwitchBar @JvmOverloads constructor(
     private val backSlot = PanelIconSlot(context, PanelIcon.BACK)
     private val capsuleRect = RectF()
     private val capsuleFaceRect = RectF()
+    private val circleRect = RectF()
     private val capsuleClipPath = Path()
     private val optionViews = ArrayList<TextView>()
     private var options: List<KeyboardKind> = emptyList()
@@ -55,19 +56,27 @@ class KeyboardSwitchBar @JvmOverloads constructor(
 
     /** 粉白胶囊：整条进白色立体胶囊（厚度边 + 投影 + 高光），内容裁剪在胶囊内 */
     override fun dispatchDraw(canvas: Canvas) {
-        val capsuleColor = theme.toolbarCapsuleBackground
-        if (capsuleColor == null || width <= 0 || height <= 0) {
+        if (width <= 0 || height <= 0) {
             super.dispatchDraw(canvas)
             return
         }
         val density = resources.displayMetrics.density
+        if (theme.floatingModule) {
+            drawFloating(canvas, density)
+            return
+        }
+        val capsuleColor = theme.toolbarCapsuleBackground
+        if (capsuleColor == null) {
+            super.dispatchDraw(canvas)
+            return
+        }
         capsuleRect.set(
             8f * density, 5f * density,
             width - 8f * density, height - 5f * density,
         )
         com.board.ime.ui.CapsuleSurface.draw(
             canvas, capsuleRect, capsuleRect.height() / 2f,
-            capsuleColor, theme.isDark, density,
+            capsuleColor, theme.isDark, density, glass = theme.floatingModule,
             faceOut = capsuleFaceRect,
         )
         val save = canvas.save()
@@ -77,6 +86,55 @@ class KeyboardSwitchBar @JvmOverloads constructor(
         canvas.clipPath(capsuleClipPath)
         super.dispatchDraw(canvas)
         canvas.restoreToCount(save)
+    }
+
+    /**
+     * 悬浮模块切换条：左侧圆形返回钮与主条（键盘选项）分离悬浮，
+     * 与候选栏/工具箱同几何——旧式整条单胶囊与其它悬浮状态
+     * 表面不一致，切进来整条跳变、返回钮压在主条上。
+     */
+    private fun drawFloating(canvas: Canvas, density: Float) {
+        val surface = theme.toolbarCapsuleBackground ?: theme.panelSurface
+        val insetY = FloatingModuleGeometry.INSET_Y_DP * density
+        val mainLeft = FloatingModuleGeometry.mainBarLeftPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        val mainRight = FloatingModuleGeometry.mainBarRightPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        capsuleRect.set(mainLeft, insetY, mainRight, height - insetY)
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            surface, theme.isDark, density, glass = true,
+            faceOut = capsuleFaceRect,
+        )
+        val circleLeft = FloatingModuleGeometry.circleLeftPx(
+            width.toFloat(), height.toFloat(), density,
+        )
+        val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
+        capsuleRect.set(circleLeft, insetY, circleLeft + circleD, height - insetY)
+        com.board.ime.ui.CapsuleSurface.draw(
+            canvas, capsuleRect, capsuleRect.height() / 2f,
+            surface, theme.isDark, density, glass = true,
+        )
+        val save = canvas.save()
+        capsuleClipPath.reset()
+        val r = capsuleFaceRect.height() / 2f
+        capsuleClipPath.addRoundRect(capsuleFaceRect, r, r, Path.Direction.CW)
+        circleRect.set(circleLeft, insetY, circleLeft + circleD, height - insetY)
+        capsuleClipPath.addRoundRect(
+            circleRect, circleRect.height() / 2f, circleRect.height() / 2f,
+            Path.Direction.CW,
+        )
+        canvas.clipPath(capsuleClipPath)
+        super.dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+    }
+
+    override fun onDetachedFromWindow() {
+        backSlot.clearPressedState()
+        optionViews.forEach { it.isPressed = false }
+        super.onDetachedFromWindow()
     }
 
     /** 下发另外两种键盘选项（顺序即显示顺序） */
@@ -114,13 +172,46 @@ class KeyboardSwitchBar @JvmOverloads constructor(
     fun applyTheme(theme: KeyboardTheme) {
         this.theme = theme
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        val capsulePad = if (theme.toolbarCapsuleBackground != null) (8f * resources.displayMetrics.density).toInt() else 0
-        setPadding(capsulePad, 0, capsulePad, 0)
-        backSlot.applyTheme(theme)
-        (backSlot.layoutParams as? LayoutParams)?.let {
-            it.width = theme.toolHitSize
-            backSlot.layoutParams = it
+        backSlot.clearPressedState()
+        optionViews.forEach { it.isPressed = false }
+        val density = resources.displayMetrics.density
+        if (theme.floatingModule) {
+            // 左圆钮（返回）+ 间距 + 主条选项，与工具箱同几何：
+            // 返回钮热区就是圆钮本身，选项只在主条内不压圆钮/间距
+            val insetX = kotlin.math.round(
+                FloatingModuleGeometry.INSET_X_DP * density,
+            ).toInt()
+            setPadding(0, 0, insetX, 0)
+            val circleD = kotlin.math.round(
+                FloatingModuleGeometry.circleDiameterPx(
+                    theme.topPanelHeight.toFloat(), density,
+                ),
+            ).toInt()
+            (backSlot.layoutParams as? LayoutParams)?.let {
+                it.width = circleD
+                it.leftMargin = insetX
+                it.rightMargin = kotlin.math.round(
+                    FloatingModuleGeometry.GAP_DP * density,
+                ).toInt()
+                backSlot.layoutParams = it
+            }
+            backSlot.pressScaleEnabled = true
+        } else {
+            val capsulePad = if (theme.toolbarCapsuleBackground != null) {
+                (8f * density).toInt()
+            } else {
+                0
+            }
+            setPadding(capsulePad, 0, capsulePad, 0)
+            (backSlot.layoutParams as? LayoutParams)?.let {
+                it.width = theme.toolHitSize
+                it.leftMargin = 0
+                it.rightMargin = 0
+                backSlot.layoutParams = it
+            }
+            backSlot.pressScaleEnabled = false
         }
+        backSlot.applyTheme(theme)
         val optionTypeface = CapsuleFont.resolve(
             context, theme.useHandwrittenFont, android.graphics.Typeface.DEFAULT, owner = this,
         ) { if (this.theme.useHandwrittenFont) applyTheme(this.theme) }
@@ -142,10 +233,14 @@ class KeyboardSwitchBar @JvmOverloads constructor(
             }
             (view.layoutParams as? LayoutParams)?.let { lp ->
                 lp.marginEnd = if (index < optionViews.lastIndex) theme.spaceXs else 0
-                val vMargin = if (theme.toolbarCapsuleBackground != null) {
-                    (7f * resources.displayMetrics.density).toInt()
-                } else {
-                    theme.spaceXs
+                val vMargin = when {
+                    // 悬浮主条面上下 inset 内，按压底不溢出主条
+                    theme.floatingModule -> kotlin.math.round(
+                        FloatingModuleGeometry.INSET_Y_DP * density,
+                    ).toInt()
+                    theme.toolbarCapsuleBackground != null ->
+                        (7f * density).toInt()
+                    else -> theme.spaceXs
                 }
                 lp.topMargin = vMargin
                 lp.bottomMargin = vMargin
