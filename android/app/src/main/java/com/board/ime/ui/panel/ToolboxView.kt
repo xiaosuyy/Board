@@ -205,7 +205,11 @@ class ToolboxView @JvmOverloads constructor(
 
     /** 粉白胶囊：整条进白色立体胶囊（厚度边 + 投影 + 高光），内容裁剪在胶囊内 */
     override fun dispatchDraw(canvas: Canvas) {
-        val capsuleColor = theme.toolbarCapsuleBackground
+        val capsuleColor = if (theme.floatingModule) {
+            theme.floatingModuleSurface
+        } else {
+            theme.toolbarCapsuleBackground
+        }
         if (capsuleColor == null || width <= 0 || height <= 0) {
             super.dispatchDraw(canvas)
             return

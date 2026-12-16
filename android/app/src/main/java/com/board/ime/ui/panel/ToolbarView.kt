@@ -407,8 +407,14 @@ class ToolbarView @JvmOverloads constructor(
 
         // 粉白胶囊等皮肤：整条工具栏是一条立体白色胶囊（分层柔影 +
         // 底部厚度侧壁 + 顶部高光），与键帽同一套高度语言
-        theme.toolbarCapsuleBackground?.let { capsuleColor ->
-            drawCapsuleBar(canvas, capsuleColor)
+        // 悬浮胶囊：任意皮肤都画分离模块（面色由皮肤派生）；非悬浮
+        // 只有胶囊皮肤画整条胶囊条，其它皮肤顶栏透明落在托盘上
+        if (theme.floatingModule) {
+            drawCapsuleBar(canvas, theme.floatingModuleSurface)
+        } else {
+            theme.toolbarCapsuleBackground?.let { capsuleColor ->
+                drawCapsuleBar(canvas, capsuleColor)
+            }
         }
 
         // 收窄落位图标淡入：只淡图标层，胶囊表面保持不动不闪

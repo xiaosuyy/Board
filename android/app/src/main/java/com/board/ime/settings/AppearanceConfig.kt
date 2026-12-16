@@ -67,6 +67,13 @@ data class AppearanceConfig(
      * 半透明处透出的是清晰的宿主内容。
      */
     val keyboardBackgroundAlpha: Float = DEFAULT_KEYBOARD_BACKGROUND_ALPHA,
+    /**
+     * 悬浮胶囊开关：与配色主题正交，任意皮肤都可开。开启后顶栏
+     * （候选/工具/更多/工具箱/子面板页眉）分离悬浮为圆形更多钮 +
+     * 主条胶囊，水滴融合/窄胶囊/状态动画同悬浮模块形态；皮肤自身
+     * 配色、键帽、图标保留。关闭恢复该皮肤原顶栏。
+     */
+    val floatingCapsule: Boolean = false,
 ) {
     @ColorInt
     fun colorOr(target: AppearanceColor, fallback: Int): Int = colors[target] ?: fallback

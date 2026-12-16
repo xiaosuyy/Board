@@ -657,7 +657,11 @@ class MorePanel @JvmOverloads constructor(
      * 与工具栏/候选栏一致；工具横滑裁剪在胶囊左右缘内，不溢到灰底。
      */
     override fun dispatchDraw(canvas: Canvas) {
-        val capsuleColor = theme.toolbarCapsuleBackground
+        val capsuleColor = if (theme.floatingModule) {
+            theme.floatingModuleSurface
+        } else {
+            theme.toolbarCapsuleBackground
+        }
         if (capsuleColor == null || width <= 0 || height <= 0) {
             super.dispatchDraw(canvas)
             return

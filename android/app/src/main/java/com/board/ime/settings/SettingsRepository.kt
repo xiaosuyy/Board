@@ -131,10 +131,42 @@ class SettingsRepository(context: Context) {
     /** 配色主题（默认「标准」，即原有的白 / 黑 / 灰 + 蓝） */
     var palette: KeyboardPalette
         // 类型被写坏（同步/手改）时按默认处理，不让设置页/输入法崩
-        get() = KeyboardPalette.fromName(
-            runCatching { prefs.getString(KEY_PALETTE, null) }.getOrNull(),
-        )
-        set(value) = prefs.edit().putString(KEY_PALETTE, value.name).apply()
+        get() {
+            val stored = KeyboardPalette.fromName(
+                runCatching { prefs.getString(KEY_PALETTE, null) }.getOrNull(),
+            )
+            if (stored != KeyboardPalette.FLOATING_MODULE) return stored
+            // 旧「悬浮模块」皮肤迁移：本质是默认皮肤 + 悬浮胶囊开启。
+            // 落盘映射（标准 + 开关开），不丢已选用户的形态；之后
+            // 关开关只回标准顶栏，不再跳回旧皮肤条目。
+            prefs.edit()
+                .putString(KEY_PALETTE, KeyboardPalette.STANDARD.name)
+                .putBoolean(KEY_FLOATING_CAPSULE, true)
+                .apply()
+            return KeyboardPalette.STANDARD
+        }
+        set(value) = prefs.edit().putString(
+            KEY_PALETTE,
+            // 旧条目不再作为皮肤写入（设置页已不展示），防外部误写复活
+            if (value == KeyboardPalette.FLOATING_MODULE) {
+                KeyboardPalette.STANDARD.name
+            } else {
+                value.name
+            },
+        ).apply()
+
+    /** 悬浮胶囊开关（与配色主题正交，任意皮肤可开） */
+    var floatingCapsule: Boolean
+        get() = runCatching {
+            if (prefs.contains(KEY_FLOATING_CAPSULE)) {
+                prefs.getBoolean(KEY_FLOATING_CAPSULE, false)
+            } else {
+                // 迁移前旧皮肤用户：appearance() 可能先于 palette 读取，
+                // 按旧条目判开，palette 读取时再落盘映射
+                prefs.getString(KEY_PALETTE, null) == KeyboardPalette.FLOATING_MODULE.name
+            }
+        }.getOrDefault(false)
+        set(value) = prefs.edit().putBoolean(KEY_FLOATING_CAPSULE, value).apply()
 
     fun appearance(): AppearanceConfig {
         val colors = HashMap<AppearanceColor, Int>()
@@ -168,6 +200,7 @@ class SettingsRepository(context: Context) {
             colors,
             radii,
             keyboardBackgroundAlpha = backgroundAlpha,
+            floatingCapsule = floatingCapsule,
         )
     }
 
@@ -214,6 +247,7 @@ class SettingsRepository(context: Context) {
             remove(KEY_KEYBOARD_BACKGROUND_ALPHA)
             remove(KEY_KEYBOARD_BLUR_STRENGTH)
             remove(KEY_PALETTE)
+            remove(KEY_FLOATING_CAPSULE)
         }.apply()
     }
 
@@ -235,6 +269,7 @@ class SettingsRepository(context: Context) {
         private const val NO_COLOR = 0
 
         private const val KEY_PALETTE = "palette"
+        private const val KEY_FLOATING_CAPSULE = "floating_capsule"
         private const val KEY_KEYBOARD_BACKGROUND_ALPHA = "keyboard_background_alpha"
         private const val KEY_KEYBOARD_BLUR_STRENGTH = "keyboard_blur_strength"
         private const val KEY_LEVEL = "height_level"

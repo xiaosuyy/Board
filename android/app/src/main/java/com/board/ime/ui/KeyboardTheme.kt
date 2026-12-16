@@ -124,8 +124,17 @@ data class KeyboardTheme(
     val useHandwrittenFont: Boolean = false,
     /** 「更多」入口专属形象（仅粉白胶囊） */
     val useKittyMoreIcon: Boolean = false,
-    /** 悬浮模块皮肤：主条与圆形更多钮分离，展开时融合（见 KeyboardPalette） */
+    /**
+     * 悬浮胶囊形态（设置开关，与皮肤正交）：主条与圆形更多钮分离，
+     * 展开时融合。旧「悬浮模块」皮肤已映射为标准皮肤 + 此开关。
+     */
     val floatingModule: Boolean = false,
+    /**
+     * 悬浮模块面色（圆钮/主条/融合胶囊共用，半透磨砂）：由当前皮肤
+     * 派生——胶囊皮肤用其胶囊面、其它皮肤用 panelSurface，alpha 封顶
+     * 80% 只透模块本身；不借其它皮肤颜色，避免串色。
+     */
+    @param:ColorInt val floatingModuleSurface: Int = 0,
 ) {
     /**
      * 键盘背景板（tray）圆角：粉白胶囊皮肤背景板方角铺满（半径 0，
@@ -189,6 +198,9 @@ data class KeyboardTheme(
             )
 
             val density = res.displayMetrics.density
+            // 悬浮胶囊开关与皮肤正交；旧悬浮模块条目直传时仍按开处理（兼容）
+            val floatingModule = appearance.floatingCapsule ||
+                palette == KeyboardPalette.FLOATING_MODULE
 
             val base = KeyboardTheme(
                 isDark = isDark,
@@ -292,8 +304,8 @@ data class KeyboardTheme(
                 keyTextSize = dimen(R.dimen.kb_key_text_size),
                 functionKeyTextSize = dimen(R.dimen.kb_key_text_size_function),
 
-                // 悬浮模块：顶栏降一档，圆钮与候选/工具主条同为 38dp 等高对齐
-                topPanelHeight = if (paletteColors?.floatingModule == true) {
+                // 悬浮胶囊：顶栏降一档，圆钮与候选/工具主条同为 38dp 等高对齐
+                topPanelHeight = if (floatingModule) {
                     (com.board.ime.ui.panel.FloatingModuleGeometry.PANEL_HEIGHT_DP * density)
                         .roundToInt()
                 } else {
@@ -349,7 +361,15 @@ data class KeyboardTheme(
                 paletteKeyCornerRadiusPx = paletteColors?.keyCornerRadiusDp?.times(density),
                 useHandwrittenFont = paletteColors?.useHandwrittenFont ?: false,
                 useKittyMoreIcon = paletteColors?.useKittyMoreIcon ?: false,
-                floatingModule = paletteColors?.floatingModule ?: false,
+                floatingModule = floatingModule,
+                floatingModuleSurface = moduleSurface(
+                    paletteColors?.toolbarCapsuleBackground
+                        ?: color(
+                            paletteColors?.panelSurface,
+                            R.color.kb_light_panel_surface,
+                            R.color.kb_dark_panel_surface,
+                        ),
+                ),
             )
             return base.withOverrides(geometry, appearance, density)
         }
@@ -487,6 +507,18 @@ data class KeyboardTheme(
                 toolbarCapsuleBackground = toolbarCapsuleBackground?.let {
                     scaleAlpha(it, moduleAlphaScale)
                 },
+                // 模块面随不透明度滑块缩放；用户改键盘背景且皮肤无胶囊面时
+                // 模块面跟随新底色（候选/图标字色已按新底色派生，不串色）
+                floatingModuleSurface = scaleAlpha(
+                    if (floatingModule && keyboardBackgroundOverride != null &&
+                        toolbarCapsuleBackground == null
+                    ) {
+                        moduleSurface(keyboardBackgroundOverride)
+                    } else {
+                        floatingModuleSurface
+                    },
+                    moduleAlphaScale,
+                ),
                 panelSurface = scaleAlpha(panelSurface, moduleAlphaScale),
                 panelSurfacePressed = scaleAlpha(panelSurfacePressed, moduleAlphaScale),
                 candidateSelectedBackground = selectedBackgroundOverride ?: candidateSelectedBackground,
@@ -557,6 +589,10 @@ data class KeyboardTheme(
                 color,
                 ((if (alpha.isFinite()) alpha else 1f).coerceIn(0f, 1f) * 255).roundToInt(),
             )
+
+        /** 模块面色：保留皮肤 RGB，alpha 封顶 80%（磨砂半透只在模块上） */
+        private fun moduleSurface(color: Int): Int =
+            KeyboardPalette.moduleSurfaceColor(color)
 
         /**
          * 按比例缩放颜色**自身**的 alpha（悬浮模块面色用）：面色本就是

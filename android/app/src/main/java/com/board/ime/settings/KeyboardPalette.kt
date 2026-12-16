@@ -1,8 +1,6 @@
 package com.board.ime.settings
 
-import android.graphics.Color
 import androidx.annotation.ColorInt
-import androidx.core.graphics.ColorUtils
 import kotlin.math.roundToInt
 
 /**
@@ -73,6 +71,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
     INKGOLD("墨金", "炭灰 · 琥珀"),
     CAPSULE("粉白胶囊", "胶囊键帽 · 粉白"),
     WHITE_CAPSULE("白胶囊", "胶囊键帽 · 白蓝"),
+    // 旧条目仅作兼容解析：已映射为「标准 + 悬浮胶囊开关」，设置页不再展示
     FLOATING_MODULE("悬浮模块", "分离悬浮 · 融合展开"),
     ;
 
@@ -94,6 +93,16 @@ enum class KeyboardPalette(val label: String, val caption: String) {
     }
 
     companion object {
+        /**
+         * 悬浮胶囊模块面色派生：保留皮肤面色 RGB（胶囊皮肤用胶囊面、
+         * 其它皮肤用 panelSurface，调用方选基色），alpha 封顶 80%，
+         * 磨砂半透只落在模块本身，不借其它皮肤颜色。
+         */
+        fun moduleSurfaceColor(base: Int): Int {
+            val alpha = minOf((base ushr 24) and 0xFF, 0xCC)
+            return (alpha shl 24) or (base and 0x00FFFFFF)
+        }
+
         fun fromName(value: String?): KeyboardPalette =
             entries.firstOrNull { it.name == value } ?: STANDARD
 
@@ -322,12 +331,14 @@ private fun Anchors.resolve(isDark: Boolean): PaletteColors {
 /** 从 [from] 向 [to] 混色；只用于同色系推导，alpha 一律不透明 */
 private fun blend(from: Int, to: Int, amount: Float): Int {
     val t = amount.coerceIn(0f, 1f)
-    fun channel(a: Int, b: Int): Int = (a + (b - a) * t).roundToInt().coerceIn(0, 255)
-    return Color.rgb(
-        channel(Color.red(from), Color.red(to)),
-        channel(Color.green(from), Color.green(to)),
-        channel(Color.blue(from), Color.blue(to)),
-    )
+    fun channel(shift: Int): Int {
+        val a = (from shr shift) and 0xFF
+        val b = (to shr shift) and 0xFF
+        return (a + (b - a) * t).roundToInt().coerceIn(0, 255)
+    }
+    // 手工拼色不走 android.graphics.Color：单测 JVM 里 Color 是 stub
+    // 返回 0，锚点皮肤色表在测试中会整表变黑、对比度无从验证
+    return (0xFF shl 24) or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
 }
 
 /**
@@ -336,9 +347,11 @@ private fun blend(from: Int, to: Int, amount: Float): Int {
  * 配色的浅色强调色（亮度 0.33~0.46）配白字，对比度只有约 2:1，
  * 回车键文字基本看不清；改后配深字，对比度约 6~8:1。
  */
-private fun autoTextColor(background: Int): Int =
-    if (ColorUtils.calculateLuminance(background) > 0.21) {
-        Color.rgb(0x22, 0x22, 0x24)
-    } else {
-        Color.rgb(0xF7, 0xF8, 0xFA)
+private fun autoTextColor(background: Int): Int {
+    fun channel(shift: Int): Double {
+        val c = ((background shr shift) and 0xFF) / 255.0
+        return if (c <= 0.03928) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
     }
+    val luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    return if (luminance > 0.21) 0xFF222224.toInt() else 0xFFF7F8FA.toInt()
+}

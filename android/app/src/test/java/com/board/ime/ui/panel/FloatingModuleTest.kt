@@ -50,6 +50,44 @@ class FloatingModuleTest {
     }
 
     @Test
+    fun `every palette derives floating surface from own colors readable`() {
+        // 悬浮胶囊开关对所有皮肤开放：模块面必须来自皮肤自身面色
+        // （胶囊面优先、否则 panelSurface），alpha 封顶 80%，不串色；
+        // 候选字/图标落在模块面上可读（深浅两版逐一验）
+        for (palette in KeyboardPalette.entries) {
+            if (palette == KeyboardPalette.STANDARD) continue
+            for (dark in listOf(false, true)) {
+                val c = palette.colors(dark)!!
+                val base = c.toolbarCapsuleBackground ?: c.panelSurface
+                val surface = KeyboardPalette.moduleSurfaceColor(base)
+                assertEquals(
+                    "$palette dark=$dark 面色 RGB 须为皮肤自身",
+                    base and 0x00FFFFFF, surface and 0x00FFFFFF,
+                )
+                assertTrue(
+                    "$palette dark=$dark 面色 alpha 封顶 80%",
+                    ((surface ushr 24) and 0xFF) <= 0xCC,
+                )
+                assertTrue(
+                    "$palette dark=$dark 候选字对比 ${contrast(c.candidateText, surface)} text=${Integer.toHexString(c.candidateText)} surface=${Integer.toHexString(surface)} base=${Integer.toHexString(base)}",
+                    contrast(c.candidateText, surface) >= 4.5,
+                )
+                assertTrue(
+                    "$palette dark=$dark 图标对比 ${contrast(c.iconColor, surface)}",
+                    contrast(c.iconColor, surface) >= 3.0,
+                )
+                assertTrue(
+                    "$palette dark=$dark 选中字对比",
+                    contrast(c.candidateSelectedText, c.candidateSelectedBackground) >= 4.3,
+                )
+            }
+        }
+        // 标准皮肤面色基色为资源 panelSurface（浅白/深灰），同样封顶
+        assertEquals(0xCCFFFFFF.toInt(), KeyboardPalette.moduleSurfaceColor(0xFFFFFFFF.toInt()))
+        assertEquals(0xCC2A2D31.toInt(), KeyboardPalette.moduleSurfaceColor(0xFF2A2D31.toInt()))
+    }
+
+    @Test
     fun `separated geometry circle left main bar right with gap`() {
         val density = 2f
         val width = 720f // 360dp

@@ -881,6 +881,18 @@ class SettingsSectionActivity : AppCompatActivity() {
         val palettes = SettingsUi.card(this)
         palettes.addView(SettingsUi.heading(this, "配色主题"))
         palettes.addView(paletteStrip(resolvedTheme.isDark))
+        palettes.addView(
+            SettingsUi.switchRow(
+                this,
+                "悬浮胶囊",
+                settingsRepository.floatingCapsule,
+                subtitle = "任意配色主题都可开启：顶栏分离悬浮为圆形更多钮与主条胶囊，" +
+                    "点更多水滴融合展开；关闭恢复该主题原顶栏",
+            ) { enabled ->
+                settingsRepository.floatingCapsule = enabled
+                refreshAppearancePreview()
+            },
+        )
         val hasAvatar = com.board.ime.profile.AvatarStore.hasAvatar(this)
         palettes.addView(
             SettingsUi.switchRow(
@@ -1047,7 +1059,10 @@ class SettingsSectionActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(2f), 0, dp(2f))
         }
-        KeyboardPalette.entries.forEach { palette ->
+        // 旧「悬浮模块」已改为下方悬浮胶囊开关，不再作为皮肤条目展示
+        KeyboardPalette.entries
+            .filter { it != KeyboardPalette.FLOATING_MODULE }
+            .forEach { palette ->
             val colors = palette.colors(isDark)
             val preview = if (colors == null) {
                 PalettePreview(

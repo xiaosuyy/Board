@@ -180,7 +180,12 @@ class VoiceHeader @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        theme.toolbarCapsuleBackground?.let { c ->
+        val capsuleColor = if (theme.floatingModule) {
+            theme.floatingModuleSurface
+        } else {
+            theme.toolbarCapsuleBackground
+        }
+        capsuleColor?.let { c ->
             val density = resources.displayMetrics.density
             if (theme.floatingModule) {
                 // 悬浮：拆圆钮+主条，不画满宽玻璃（见 FloatingHeaderSurface）

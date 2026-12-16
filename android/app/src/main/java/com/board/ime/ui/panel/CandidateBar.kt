@@ -940,7 +940,7 @@ class CandidateBar @JvmOverloads constructor(
      */
     private fun drawFloating(canvas: Canvas) {
         val density = resources.displayMetrics.density
-        val surface = theme.toolbarCapsuleBackground ?: theme.panelSurface
+        val surface = theme.floatingModuleSurface
         // 展开/收窄动画中主条左缘由进度驱动：待机窄胶囊靠右，
         // 输入时向左展开为候选栏宽，结束输入反向收窄
         val mainLeft = FloatingModuleGeometry.separatedMainLeftPx(

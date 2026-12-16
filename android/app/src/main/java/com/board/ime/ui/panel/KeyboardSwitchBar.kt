@@ -94,7 +94,7 @@ class KeyboardSwitchBar @JvmOverloads constructor(
      * 表面不一致，切进来整条跳变、返回钮压在主条上。
      */
     private fun drawFloating(canvas: Canvas, density: Float) {
-        val surface = theme.toolbarCapsuleBackground ?: theme.panelSurface
+        val surface = theme.floatingModuleSurface
         val insetY = FloatingModuleGeometry.INSET_Y_DP * density
         val mainLeft = FloatingModuleGeometry.mainBarLeftPx(
             width.toFloat(), height.toFloat(), density,

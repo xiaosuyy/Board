@@ -181,7 +181,12 @@ class ClipboardHeader @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        theme.toolbarCapsuleBackground?.let { c ->
+        val capsuleColor = if (theme.floatingModule) {
+            theme.floatingModuleSurface
+        } else {
+            theme.toolbarCapsuleBackground
+        }
+        capsuleColor?.let { c ->
             val density = resources.displayMetrics.density
             if (theme.floatingModule) {
                 FloatingHeaderSurface.draw(canvas, width, height, c, theme.isDark, density)
@@ -214,7 +219,12 @@ class ClipboardHeader @JvmOverloads constructor(
 
     /** 搜索框：浅色 pill + 放大镜 + 查询文本（过长时截左边，保证光标处可见） */
     private fun drawSearchField(canvas: Canvas) {
-        pillPaint.color = if (theme.toolbarCapsuleBackground != null) theme.candidateSelectedBackground else theme.panelSurface
+        pillPaint.color = if (theme.toolbarCapsuleBackground != null || theme.floatingModule) {
+            // 悬浮时搜索框落在模块面上：用选中面色与模块面拉开，不糊成一片
+            theme.candidateSelectedBackground
+        } else {
+            theme.panelSurface
+        }
         canvas.drawRoundRect(fieldBounds, theme.radiusMedium, theme.radiusMedium, pillPaint)
 
         val iconSize = theme.iconMedium

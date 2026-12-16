@@ -1469,7 +1469,8 @@ class TopPanelController(
         view.animate().cancel()
         // 粉白胶囊：白胶囊背景在各状态间连续存在，不淡出（否则白底闪没再出现），
         // 只做轻微上移衔接；其它主题保持 alpha 淡入
-        val capsule = pendingTheme?.toolbarCapsuleBackground != null
+        val capsule = pendingTheme?.toolbarCapsuleBackground != null ||
+            pendingTheme?.floatingModule == true
         view.alpha = if (capsule) 1f else 0f
         view.translationY = if (capsule) enterOffsetPx * 0.5f else enterOffsetPx
         view.animate()
