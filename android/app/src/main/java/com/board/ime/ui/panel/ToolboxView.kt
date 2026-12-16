@@ -156,7 +156,8 @@ class ToolboxView @JvmOverloads constructor(
             Entry(Action.TRANSLATE, PanelIcon.TRANSLATE, "翻译"),
             Entry(Action.VOICE, PanelIcon.VOICE, "语音"),
             Entry(Action.PHRASES, PanelIcon.PHRASES, "常用语"),
-            Entry(Action.SYMBOLS, PanelIcon.EDIT, "符号"),
+            // 符号入口用 # 图标（原铅笔 EDIT 像编辑，与底行「符号」对不上）
+            Entry(Action.SYMBOLS, PanelIcon.SYMBOLS, "符号"),
             Entry(Action.SETTINGS, PanelIcon.SETTINGS, "设置"),
             Entry(Action.SWITCH_KEYBOARD, PanelIcon.SWITCH_KEYBOARD, "切换键盘"),
         )

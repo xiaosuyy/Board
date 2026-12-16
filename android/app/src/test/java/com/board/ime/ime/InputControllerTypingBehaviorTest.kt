@@ -281,13 +281,15 @@ class InputControllerTypingBehaviorTest {
     }
 
     @Test
-    fun `enter does nothing in single line editor without action`() {
+    fun `enter falls back to enter key event in single line editor without action`() {
         val connection = FakeConnection()
         val controller = englishController(connection, textEditorInfo())
         type(controller, "hi")
         controller.onSpace()
         controller.onEnter()
-        assertEquals("hi ", connection.content())
+        // 无组词无 action：补发 KEYCODE_ENTER 交宿主处理（跳下一项 / 提交），
+        // 假连接按多行语义插入换行证明键事件确实发出去了
+        assertEquals("hi \n", connection.content())
     }
 
     @Test

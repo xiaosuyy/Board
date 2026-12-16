@@ -27,7 +27,9 @@ enum class TranslationUiState {
  * 翻译会话：**原文与译文只存在于这里的内存字段**。
  *
  * 生命周期（与隐私基线一致）：
- * - 打开：读取当前输入框文本（一次性，只放内存）→ 短暂停顿后**自动翻译一次**；
+ * - 打开：读取当前输入框文本（一次性，只放内存）→ 短暂停顿后**自动翻译一次**
+ *   （邮箱 / 网址 / 验证码框由宿主传 autoTranslate=false：只显示原文，
+ *   用户点 [翻译] 才外发，切语言也不自动重翻）；
  * - 翻译：除打开时的自动翻译外，只有用户点 [翻译] / [重试] 才会再发请求；请求可被取消；
  * - 退出 / 替换 / 失败 / IME 销毁：立即清空 `sourceText`、`resultText`；
  * - **没有历史、没有缓存、没有最近翻译**，也不写任何本地存储与日志。
@@ -101,14 +103,22 @@ class TranslationSession(
 
     private var job: Job? = null
 
+    /** 本次打开是否允许自动外发（打开自动翻 + 切语言自动重翻）；手动点翻译不受限 */
+    private var autoTranslateEnabled: Boolean = true
+
     /**
      * 请求代次：关闭 / 重开 / 切语言后，旧请求即使吞掉取消异常
      * 迟到返回，也不会把旧译文写进新会话。
      */
     private var generation = 0L
 
-    /** 打开面板：读一次当前输入框文本（只放内存）；停顿一下自动翻译一次 */
-    fun open() {
+    /**
+     * 打开面板：读一次当前输入框文本（只放内存）；停顿一下自动翻译一次。
+     * [autoTranslate]=false 时不自动外发（邮箱 / 网址 / 验证码框），
+     * 等用户点 [翻译]。
+     */
+    fun open(autoTranslate: Boolean = true) {
+        autoTranslateEnabled = autoTranslate
         cancelJob()
         generation++
         anchor = host.currentInputAnchor()
@@ -125,7 +135,9 @@ class TranslationSession(
         }
         state = if (isProviderReady()) TranslationUiState.IDLE else TranslationUiState.NOT_CONFIGURED
         render()
-        if (state == TranslationUiState.IDLE && sourceText.isNotBlank()) {
+        if (autoTranslateEnabled && state == TranslationUiState.IDLE &&
+            sourceText.isNotBlank()
+        ) {
             startTranslation(AUTO_TRANSLATE_DELAY_MS)
         }
     }
@@ -202,8 +214,9 @@ class TranslationSession(
         refreshAfterLanguageChange()
     }
 
-    /** 语言变了旧译文就作废：稍等一下再翻，连续切换只发最后一次 */
+    /** 语言变了旧译文就作废：稍等一下再翻，连续切换只发最后一次（禁自动外发时不翻） */
     private fun refreshAfterLanguageChange() {
+        if (!autoTranslateEnabled) return
         if (state == TranslationUiState.NOT_CONFIGURED) return
         if (sourceText.isBlank()) return
         startTranslation(LANGUAGE_SWITCH_DELAY_MS)

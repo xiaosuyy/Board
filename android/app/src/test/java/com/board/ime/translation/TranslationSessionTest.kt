@@ -187,6 +187,28 @@ class TranslationSessionTest {
     }
 
     @Test
+    fun openWithoutAutoTranslateWaitsForManualTranslate() {
+        // B2：邮箱 / 网址 / 验证码框打开面板不自动外发，用户点翻译才发送；
+        // 切语言也不自动重翻
+        val host = FakeHost().apply { inputText = "user@example.com" }
+        val provider = CountingProvider(TranslationOutcome.Success(
+            TranslationResult("[en] x", TranslationLanguage.CHINESE, TranslationLanguage.ENGLISH),
+        ))
+        val subject = session(host, provider)
+
+        subject.open(autoTranslate = false)
+        assertEquals(TranslationUiState.IDLE, subject.state)
+        assertEquals(0, provider.calls)
+
+        subject.cycleTargetLanguage()
+        assertEquals("切语言不得自动外发", 0, provider.calls)
+
+        subject.translate()
+        assertEquals(1, provider.calls)
+        assertEquals(TranslationUiState.RESULT, subject.state)
+    }
+
+    @Test
     fun emptyTextIsRejectedWithoutCallingProvider() {
         val host = FakeHost().apply { inputText = "   " }
         val provider = CountingProvider(

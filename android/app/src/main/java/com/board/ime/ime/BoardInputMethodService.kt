@@ -21,7 +21,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -158,17 +157,32 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         override fun discardComposition() = controller.discardComposition()
 
         override fun commitExternalText(text: String): Boolean {
+            // 数字 / 电话 / 日期时间 / 验证码框：语音结果只保留数字与号码符号，
+            // 非数字语音不直上污染号码；过滤后为空明确提示并丢弃（不假装上屏）
+            val info = currentInputEditorInfo
+            val filtered = if (EditorClassification.isNumberLike(info) ||
+                EditorClassification.isOtp(info)
+            ) {
+                EditorClassification.filterVoiceTextForNumberEditor(text)
+            } else {
+                text
+            }
+            if (filtered.isEmpty()) {
+                notify("数字输入框只接受数字语音，已忽略")
+                return true
+            }
+            if (filtered != text) notify("已过滤语音中的非数字内容")
             // 统一过门：排队按键先重放，语音文本按点击顺序上屏不反转
             val generation = editorGeneration
             val queued = queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) {
                 if (generation == editorGeneration) {
                     controller.discardComposition()
-                    controller.commitText(text)
+                    controller.commitText(filtered)
                 }
             }
             if (queued) return true
             controller.discardComposition()
-            return controller.commitText(text)
+            return controller.commitText(filtered)
         }
 
         override fun showVoicePanel() {
@@ -241,8 +255,20 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
 
+    /** 语音入口敏感门：密码 / 验证码框禁用（说密码等于外放，识别文本还会落面板） */
+    private fun voiceEntryBlocked(): Boolean {
+        if (!EditorClassification.voiceBlocked(currentInputEditorInfo)) return false
+        showHint("密码 / 验证码输入框不使用语音输入")
+        return true
+    }
+
     /** 语音工具入口：点一次开始；识别中再点一次 = 结束收音（结果照常上屏） */
     private fun onVoiceTool() {
+        // 识别中再点是结束收音，不拦；新开录音才过敏感门
+        val active = voiceSession?.currentState == VoiceState.LISTENING ||
+            voiceSession?.currentState == VoiceState.PROCESSING ||
+            voiceSession?.currentState == VoiceState.RESULT
+        if (!active && voiceEntryBlocked()) return
         val session = voiceSession
             ?: VoiceInputSession(this, voiceHost, voiceEngine).also { voiceSession = it }
         session.toggle()
@@ -557,22 +583,18 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      */
     private var emailOrUrlEditor = false
 
-    private fun isEmailOrUrlEditor(info: EditorInfo?): Boolean =
-        info != null && isEmailOrUrlInputType(info.inputType)
+    /**
+     * 当前编辑器是验证码框（含 OTP-by-hint）：与控制器共用
+     * [EditorClassification] 同一判定，翻译不自动外发、语音禁用。
+     */
+    private var otpEditor = false
 
-    private fun isSensitiveEditor(info: EditorInfo?): Boolean {
-        if (info == null) return false
-        if (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0) return true
-        if (info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0) return true
-        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
-        return when (info.inputType and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            else -> false
-        }
-    }
+    // 类别判定与控制器共用 EditorClassification 一份口径，不再各写一套
+    private fun isEmailOrUrlEditor(info: EditorInfo?): Boolean =
+        EditorClassification.isEmailOrUrl(info)
+
+    private fun isSensitiveEditor(info: EditorInfo?): Boolean =
+        EditorClassification.isSensitive(info)
     private var liveTranslateJob: Job? = null
     private var lastLiveSource: LiveSource? = null
     private var liveHintShownFor: String? = null
@@ -692,7 +714,14 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             Toast.makeText(this, "密码 / 敏感输入框不进行翻译", Toast.LENGTH_SHORT).show()
             return
         }
-        translationSession().open()
+        // OTP-by-hint / 邮箱 / 网址框：打开只显示原文，不自动外发，
+        // 用户点「翻译」才发送（敏感判定与控制器共用 EditorClassification）
+        val autoSendBlocked =
+            EditorClassification.translationAutoSendBlocked(currentInputEditorInfo)
+        if (autoSendBlocked) {
+            showHint("当前输入框需手动点「翻译」才会发送原文")
+        }
+        translationSession().open(autoTranslate = !autoSendBlocked)
     }
 
     /** 翻译隐私说明（服务商透明 + 数据去向），与语音用同一套卡片 */
@@ -853,11 +882,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 停顿约 0.45 秒后把当前行自动翻译，译文作为候选显示，回车 / 点它替换原文。
      */
     private fun toggleTranslateMode() {
-        if (!translateMode && (sensitiveEditor || emailOrUrlEditor)) {
+        if (!translateMode && (sensitiveEditor || emailOrUrlEditor || otpEditor)) {
             Toast.makeText(
                 this,
-                if (emailOrUrlEditor && !sensitiveEditor) {
-                    "邮箱 / 网址输入框不开启译模式"
+                if ((emailOrUrlEditor || otpEditor) && !sensitiveEditor) {
+                    "邮箱 / 网址 / 验证码输入框不开启译模式"
                 } else {
                     "密码 / 敏感输入框不进行翻译"
                 },
@@ -892,7 +921,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 组词 / 已上屏内容变化后调用：计算原文，停顿一下再自动翻译 */
     private fun scheduleLiveTranslation() {
-        if (!translateMode || sensitiveEditor || emailOrUrlEditor ||
+        if (!translateMode || sensitiveEditor || emailOrUrlEditor || otpEditor ||
             applyingTranslationReplace
         ) return
         val snapshot = when (val result = liveTranslationSource()) {
@@ -1018,7 +1047,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * [LIVE_TRANSLATE_READ_CHARS]，多读 1 字探截断。
      */
     private fun liveTranslationSource(): com.board.ime.translation.LiveSourceResult {
-        if (sensitiveEditor || emailOrUrlEditor) {
+        if (sensitiveEditor || emailOrUrlEditor || otpEditor) {
             return com.board.ime.translation.LiveSourceResult.None
         }
         // 取源口径只在控制器一份（自定义首位 / 拆解整串 / 长行 / 邮箱判定），
@@ -1028,8 +1057,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 回车 / 点译文：原文没变才允许上屏，防止把过期译文替换掉刚改的内容 */
     private fun commitLiveTranslationIfFresh(): Boolean {
-        // 邮箱 / 网址 / 敏感框里残留的译文不许回车上屏（控制器内另有同门）
-        if (sensitiveEditor || emailOrUrlEditor) {
+        // 邮箱 / 网址 / 验证码 / 敏感框里残留的译文不许回车上屏（控制器内另有同门）
+        if (sensitiveEditor || emailOrUrlEditor || otpEditor) {
             injectLiveTranslation(null)
             lastLiveSource = null
             return false
@@ -1475,6 +1504,11 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             }
         }
         panel.onTranslationInfo = { showTranslationInfoCard() }
+        panel.onSearchStarted = { controller.beginSearchKeyboard() }
+        panel.onSearchEnded = { controller.endSearchKeyboard() }
+        panel.onEmojiBackspace = {
+            if (!queueIfSchemaPending { controller.onBackspace() }) controller.onBackspace()
+        }
         panel.onPhrasesClose = { panelController?.closePhrases() }
         panel.onPhrasesAdd = { addPhrase() }
         panel.onPhrasesUse = { entry -> if (!queueIfSchemaPending(SchemaGateQueue.Priority.HIGH) { usePhrase(entry) }) usePhrase(entry) }
@@ -1554,7 +1588,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         hidingForCollapse = false
         sensitiveEditor = isSensitiveEditor(info)
         emailOrUrlEditor = isEmailOrUrlEditor(info)
-        if (!restarting || sensitiveEditor || emailOrUrlEditor) {
+        otpEditor = EditorClassification.isOtp(info)
+        if (!restarting || sensitiveEditor || emailOrUrlEditor || otpEditor) {
             // 新输入（或敏感 / 邮箱 / 网址框）：译模式不跨输入框保留，防自动读取/发送
             translateMode = false
             liveGeneration++
@@ -2065,6 +2100,31 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
 
+    private var lastVoiceTypingHintAt = 0L
+
+    /**
+     * 语音录音 / 待上屏结果期间打字：禁止盲打（语音结果上屏会 discardComposition，
+     * 刚打的组词会被丢掉）。提示并消费按键；语音异常提示态则关面板放行打字。
+     */
+    private fun voiceTypingBlocked(): Boolean {
+        val session = voiceSession ?: return false
+        return when (session.currentState) {
+            VoiceState.LISTENING, VoiceState.PROCESSING, VoiceState.RESULT -> {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastVoiceTypingHintAt > 2_000L) {
+                    lastVoiceTypingHintAt = now
+                    showHint("语音输入中，先结束或取消语音再打字")
+                }
+                true
+            }
+            VoiceState.ERROR -> {
+                session.cancel()
+                false
+            }
+            VoiceState.IDLE -> false
+        }
+    }
+
     override fun onKey(key: KeySpec) {
         // 剪贴板搜索不经引擎，门控期也直通，不被方案切换拖住
         // 表情搜索与剪贴板搜索同理直通搜索框，不入队串到编辑器
@@ -2085,7 +2145,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             return
         }
         playKeyFeedback(key)
-        if (isTypingKeyType(key.type)) yieldKeyboardSwitchBarForTyping()
+        if (isTypingKeyType(key.type)) {
+            // 语音录音中打字会丢组词：禁止并提示；更多 / 工具箱打开时打字自动收起
+            if (voiceTypingBlocked()) return
+            panel?.yieldMoreOrToolboxForTyping()
+            yieldKeyboardSwitchBarForTyping()
+        }
         // 译模式：回车换用译文（没有新鲜译文时仍按普通回车处理）
         if (key.type == KeyType.ENTER && translateMode && commitLiveTranslationIfFresh()) {
             return
@@ -2130,9 +2195,13 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         if (key.type == KeyType.LANGUAGE) {
             getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
         } else if (key.type == KeyType.PUNCTUATION) {
+            if (voiceTypingBlocked()) return
+            panelController?.yieldMoreOrToolboxForTyping()
             yieldKeyboardSwitchBarForTyping()
             controller.onPunctuationPeriod()
         } else if (key.type == KeyType.ENTER) {
+            if (voiceTypingBlocked()) return
+            panelController?.yieldMoreOrToolboxForTyping()
             yieldKeyboardSwitchBarForTyping()
             controller.onEnterNewline()
         } else if (key.type == KeyType.SHIFT) {
@@ -2165,13 +2234,19 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         // 搜索态长按退格连发先给面板搜索框，不删编辑器正文
         val panel = panelController
         if (panel != null && panel.handleSearchKey(key)) return
-        if (isTypingKeyType(key.type)) yieldKeyboardSwitchBarForTyping()
+        if (isTypingKeyType(key.type)) {
+            if (voiceTypingBlocked()) return
+            panel?.yieldMoreOrToolboxForTyping()
+            yieldKeyboardSwitchBarForTyping()
+        }
         controller.onKeyRepeat(key)
     }
 
     override fun onKeySwipeDown(key: KeySpec) {
         if (queueIfSchemaPending { onKeySwipeDown(key) }) return
         playKeyFeedback(key)
+        if (voiceTypingBlocked()) return
+        panelController?.yieldMoreOrToolboxForTyping()
         yieldKeyboardSwitchBarForTyping()
         controller.onLetterSwipeDown(key.text.orEmpty())
     }
@@ -2179,6 +2254,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     /** 按住上滑：逗号键→句号；第一行字母键→右上角数字（q→1 … p→0） */
     override fun onKeySwipeUp(key: KeySpec) {
         if (queueIfSchemaPending { onKeySwipeUp(key) }) return
+        if (voiceTypingBlocked()) return
+        panelController?.yieldMoreOrToolboxForTyping()
         when (key.type) {
             KeyType.PUNCTUATION -> {
                 playKeyFeedback(key)
@@ -2215,6 +2292,8 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      * 不做按键音 / 震动：微信这个手势也没有任何反馈，光标移动本身就是反馈。
      */
     override fun onCursorMove(direction: Int, steps: Int) {
+        // 语音期间移光标会提交组词、结果落点也变：同打字一并禁止
+        if (voiceTypingBlocked()) return
         if (queueCountIfSchemaPending(mergeKey = "cursor:$direction:$steps") { count ->
                 controller.moveCursor(direction, steps * count)
             }
@@ -2236,6 +2315,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     /** 长按空格触发：启动离线语音输入（按住录音） */
     private fun onSpaceVoicePress() {
+        if (voiceEntryBlocked()) return
         val session = voiceSession
             ?: VoiceInputSession(this, voiceHost, voiceEngine).also { voiceSession = it }
         session.pressStart()
@@ -2368,7 +2448,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             }
             // 内容读好才结束组词（原样），顺序冻结在标记位置
             if (controller.hasComposition) controller.commitCompositionAsIs()
-            if (!controller.commitText(content)) {
+            if (!controller.pasteText(content)) {
                 Toast.makeText(
                     this@BoardInputMethodService,
                     "上屏失败，内容仍在剪贴板历史中",
@@ -2954,32 +3034,45 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         }
     }
 
-    /** 剪贴板里的返回键：先退临时视图 / 搜索，最后才交给系统关输入法 */
+    /**
+     * 系统返回键：面板逐级关闭（更多 / 常用语 / 翻译 / 语音 / 剪贴板 /
+     * 表情 / 工具箱 / 切换条 / 候选展开），不收起整个键盘；
+     * 翻译关闭清会话数据，语音返回取消识别。无面板时才交给系统。
+     */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
         if (keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+            if (voicePrivacyCard != null) {
+                dismissVoicePrivacyCard()
+                return true
+            }
             val panel = panelController
-            if (panel != null && panel.currentState == TopPanelState.CLIPBOARD) {
-                panel.handleClipboardBack()
-                return true
+            val action = panel?.let {
+                com.board.ime.ui.panel.PanelBackLogic.actionFor(it.currentState)
             }
-            // 候选展开态：返回键先收起，不关闭键盘
-            if (panel != null && panel.currentState == TopPanelState.CANDIDATES_EXPANDED) {
-                panel.collapseCandidates()
-                return true
-            }
-            // 表情面板：搜索中先退出搜索，再关闭面板
-            if (panel != null && panel.currentState == TopPanelState.EMOJI) {
-                panel.handleEmojiBack()
-                return true
-            }
-            // v + 空格 快捷面板：返回键只收起面板
-            if (panel != null && panel.currentState == TopPanelState.TOOLBOX) {
-                panel.closeToolbox()
-                return true
-            }
-            // 键盘切换条：返回键回工具栏，不关键盘、不切换
-            if (panel != null && panel.currentState == TopPanelState.KEYBOARD_SWITCH) {
-                panel.closeKeyboardSwitch()
+            if (panel != null && action != null &&
+                action != com.board.ime.ui.panel.PanelBackLogic.Action.NONE
+            ) {
+                when (action) {
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLIPBOARD_BACK ->
+                        panel.handleClipboardBack()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.COLLAPSE_CANDIDATES ->
+                        panel.collapseCandidates()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.EMOJI_BACK ->
+                        panel.handleEmojiBack()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLOSE_TOOLBOX ->
+                        panel.closeToolbox()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLOSE_KEYBOARD_SWITCH ->
+                        panel.closeKeyboardSwitch()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLOSE_MORE ->
+                        panel.closeMore()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLOSE_PHRASES ->
+                        panel.closePhrases()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CLOSE_TRANSLATION ->
+                        translationSession().close()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.CANCEL_VOICE ->
+                        voiceSession?.cancel() ?: panel.closeVoice()
+                    com.board.ime.ui.panel.PanelBackLogic.Action.NONE -> Unit
+                }
                 return true
             }
         }
@@ -3118,13 +3211,21 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     private fun ensureEngineKind() {
         val desired = preferences.engineKind
         if (appliedEngineKind == desired) return
+        // 换引擎种类重建控制器前捕获旧层，建好后恢复：
+        // 否则 onStartInput(keepLayer=true) 保留的是新控制器默认字母层，
+        // 停在 123 / 符号页（含页码）会全丢
+        val oldMode = controller.mode
+        val oldSymbolPage = controller.currentSymbolPage
+        val oldLetterMode = controller.letterMode
         buildController(desired, initialLetterMode())
+        controller.restoreLayer(oldMode, oldSymbolPage, oldLetterMode)
         // 新控制器 / 引擎默认是「联想开启」：立刻按当前编辑器重接隐私门，
         // 不能等下次进入输入框才关（密码 / 禁止个性化学习框会漏学习）
         val info = currentInputEditorInfo
         sensitiveEditor = isSensitiveEditor(info)
         emailOrUrlEditor = isEmailOrUrlEditor(info)
-        if (sensitiveEditor || emailOrUrlEditor) {
+        otpEditor = EditorClassification.isOtp(info)
+        if (sensitiveEditor || emailOrUrlEditor || otpEditor) {
             translateMode = false
             liveGeneration++
             liveTranslateJob?.cancel()
@@ -3376,8 +3477,9 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         val binding = binding ?: return
         binding.keyboardView.keyboardLayout = controller.currentLayout
         binding.keyboardView.keyboardMode = controller.mode
-        binding.keyboardView.letterLanguage = controller.letterMode
+        binding.keyboardView.letterLanguage = controller.effectiveLetterMode
         binding.keyboardView.languageIsJapanese = controller.keyboardKind == KeyboardKind.JAPANESE
+        binding.keyboardView.languageLocked = controller.languageLocked
         binding.keyboardView.setShiftState(active = controller.shiftActive, locked = controller.capsLock)
         // 回车键按 EditorInfo 显示动作标签（发送 / 搜索 / 前往…），有标签时画强调色胶囊（iOS 行为）
         binding.keyboardView.enterLabel = controller.editorInfo?.let { info ->
@@ -4038,18 +4140,12 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
     }
 }
 
-/** 邮箱 / 网址类输入框判定（纯函数，便于单测；与控制器内同口径） */
-internal fun isEmailOrUrlInputType(inputType: Int): Boolean {
-    if ((inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
-    return when (inputType and InputType.TYPE_MASK_VARIATION) {
-        InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
-        InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
-        InputType.TYPE_TEXT_VARIATION_URI,
-        -> true
-
-        else -> false
-    }
-}
+/**
+ * 邮箱 / 网址类输入框判定（纯函数，便于单测；口径在 [EditorClassification]，
+ * 控制器与服务共用同一份）。
+ */
+internal fun isEmailOrUrlInputType(inputType: Int): Boolean =
+    EditorClassification.isEmailOrUrlInputType(inputType)
 
 /**
  * 是否「打字」键：按下即应让键盘切换条让位给候选栏 / 工具栏。

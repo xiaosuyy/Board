@@ -14,8 +14,9 @@ import com.board.ime.ui.KeyboardTheme
  * 表情面板的顶部固定行（与其它状态共用 56dp 高度）。
  *
  * ```
- * [←]      表情              [🔍]
+ * [←]      表情          [⌫] [🔍]
  * ```
+ * 退格键删刚上屏的表情（表情面板占键盘位置时没有键盘退格可用）。
  * - 非搜索时中间显示「表情」标题；
  * - 搜索时标题区显示当前输入的关键字（拼音 / 英文 / 中文），右侧变回「×」= 退出搜索。
  */
@@ -30,7 +31,11 @@ class EmojiHeader @JvmOverloads constructor(
     /** 搜索图标：未搜索时开始搜索，搜索中退出搜索 */
     var onToggleSearch: (() -> Unit)? = null
 
+    /** 退格：删光标前一个字（刚点错的表情不用退出面板删） */
+    var onBackspace: (() -> Unit)? = null
+
     private val backSlot = PanelIconSlot(context, PanelIcon.BACK)
+    private val backspaceSlot = PanelIconSlot(context, PanelIcon.BACKSPACE)
     private val searchSlot = PanelIconSlot(context, PanelIcon.SEARCH)
     private val titleHost = LinearLayout(context)
     private val titleView = TextView(context)
@@ -74,11 +79,14 @@ class EmojiHeader @JvmOverloads constructor(
         titleHost.addView(titleView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         titleHost.addView(queryView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(titleHost, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(backspaceSlot, LayoutParams(theme.toolHitSize, LayoutParams.MATCH_PARENT))
         addView(searchSlot, LayoutParams(theme.toolHitSize, LayoutParams.MATCH_PARENT))
 
         backSlot.contentDescription = "返回"
+        backspaceSlot.contentDescription = "退格"
         searchSlot.contentDescription = "搜索表情"
         backSlot.onSlotClick = { onBack?.invoke() }
+        backspaceSlot.onSlotClick = { onBackspace?.invoke() }
         searchSlot.onSlotClick = { onToggleSearch?.invoke() }
 
         applyTheme(theme)
@@ -91,8 +99,9 @@ class EmojiHeader @JvmOverloads constructor(
         titleView.setTextColor(theme.accent)
         queryView.setTextColor(theme.candidateText)
         backSlot.applyTheme(theme)
+        backspaceSlot.applyTheme(theme)
         searchSlot.applyTheme(theme)
-        listOf(backSlot, searchSlot).forEach { slot ->
+        listOf(backSlot, backspaceSlot, searchSlot).forEach { slot ->
             (slot.layoutParams as? LayoutParams)?.let {
                 if (it.width != theme.toolHitSize) {
                     it.width = theme.toolHitSize

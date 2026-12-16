@@ -1,5 +1,6 @@
 package com.board.ime.ui.panel
 
+import com.board.ime.keyboard.KeyType
 import com.board.ime.ui.ThemeReveal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,6 +122,53 @@ class PanelAuditFixesTest {
         assertFalse(KeyboardSwitchPickGuard.shouldAccept(shownAtMs = 1_000L, nowMs = 1_299L))
         assertTrue(KeyboardSwitchPickGuard.shouldAccept(shownAtMs = 1_000L, nowMs = 1_300L))
         assertTrue(KeyboardSwitchPickGuard.shouldAccept(shownAtMs = 0L, nowMs = 10L))
+    }
+
+    // ------------------------------------------------ 返回键逐级关闭 / 搜索放行
+
+    @Test
+    fun `返回键覆盖更多常用语翻译语音面板逐级关闭`() {
+        assertEquals(
+            PanelBackLogic.Action.CLOSE_MORE,
+            PanelBackLogic.actionFor(TopPanelState.MORE),
+        )
+        assertEquals(
+            PanelBackLogic.Action.CLOSE_PHRASES,
+            PanelBackLogic.actionFor(TopPanelState.PHRASES),
+        )
+        assertEquals(
+            PanelBackLogic.Action.CLOSE_TRANSLATION,
+            PanelBackLogic.actionFor(TopPanelState.TRANSLATION),
+        )
+        assertEquals(
+            PanelBackLogic.Action.CANCEL_VOICE,
+            PanelBackLogic.actionFor(TopPanelState.VOICE),
+        )
+        assertEquals(
+            PanelBackLogic.Action.CLIPBOARD_BACK,
+            PanelBackLogic.actionFor(TopPanelState.CLIPBOARD),
+        )
+        assertEquals(
+            PanelBackLogic.Action.EMOJI_BACK,
+            PanelBackLogic.actionFor(TopPanelState.EMOJI),
+        )
+        // 工具栏 / 候选栏无面板可关，返回交给系统
+        assertEquals(
+            PanelBackLogic.Action.NONE,
+            PanelBackLogic.actionFor(TopPanelState.TOOLBAR),
+        )
+        assertEquals(
+            PanelBackLogic.Action.NONE,
+            PanelBackLogic.actionFor(TopPanelState.CANDIDATES),
+        )
+    }
+
+    @Test
+    fun `搜索态语言键放行其余打字键不放行`() {
+        assertTrue(SearchKeyLogic.passesThrough(KeyType.LANGUAGE))
+        assertFalse(SearchKeyLogic.passesThrough(KeyType.CHARACTER))
+        assertFalse(SearchKeyLogic.passesThrough(KeyType.T9_DIGIT))
+        assertFalse(SearchKeyLogic.passesThrough(KeyType.BACKSPACE))
     }
 
     // ------------------------------------------------ 表情隐私门

@@ -369,6 +369,10 @@ class RimeEngine(
      * NUMBER 模式下，当前数字串**完全等于**某个纯数字 code 时的自定义候选（前缀不匹配）。
      * 其它模式（CHINESE / ENGLISH / SYMBOL）一律返回空，避免影响既有行为。
      */
+    /** 数字直上屏后影子数字串的自定义词查询（控制器核对光标前文本后调用） */
+    fun numericCustomCandidatesFor(code: String): List<Candidate> =
+        numericCustomCandidates(code)
+
     private fun numericCustomCandidates(composing: String): List<Candidate> {
         // 数字自定义词是注入候选：无联想/禁止个性化/密码框都不展示
         if (learningGateClosed) return emptyList()

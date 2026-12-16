@@ -49,6 +49,8 @@ enum class PanelIcon(@DrawableRes val res: Int, @DrawableRes val capsuleRes: Int
     CLOUD(R.drawable.ic_board_cloud, R.drawable.ic_board_capsule_cloud),
     DEVICE(R.drawable.ic_board_device, R.drawable.ic_board_capsule_device),
     DOWNLOAD(R.drawable.ic_board_download, R.drawable.ic_board_capsule_download),
+    BACKSPACE(R.drawable.ic_board_backspace, R.drawable.ic_board_capsule_backspace),
+    SYMBOLS(R.drawable.ic_board_symbols, R.drawable.ic_board_capsule_symbols),
 }
 
 /**

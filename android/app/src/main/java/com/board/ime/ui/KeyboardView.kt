@@ -115,6 +115,17 @@ class KeyboardView @JvmOverloads constructor(
             invalidate()
         }
 
+    /**
+     * 语言键被编辑器锁定英文（密码 / 邮箱 / 网址 / 验证码）：
+     * 只显示置灰的「EN」，不画中/EN 暗示可切。
+     */
+    var languageLocked: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     var shiftActive: Boolean = false
         set(value) {
             if (field == value) return
@@ -151,7 +162,7 @@ class KeyboardView @JvmOverloads constructor(
     private val keys = ArrayList<KeySpec>()
     private val bounds = ArrayList<RectF>()
 
-    /** 合并块的外接矩形：stackId → 整块范围（数字层左侧 @ % ？ 连成一块） */
+    /** 合并块的外接矩形：stackId → 整块范围（数字盘左侧 - * # / 九键左侧 ，。？ 连成一块） */
     private val stackRects = HashMap<Int, RectF>()
 
     /**
@@ -987,15 +998,15 @@ class KeyboardView @JvmOverloads constructor(
                     color = theme.keyText,
                 )
                 // 键面副标签（第一行数字 / 第二行标点）：右上角小字、主文字色降透明度；
-                // 英文模式下标点副标签换半角显示
+                // 显示与上屏共用映射：英文半角、日语 ，→、 / 、→・、中文全角
                 key.subLabel?.let { rawSub ->
-                    val sub = if (keyboardMode == InputMode.ENGLISH) {
-                        rawSub.map { ch ->
-                            com.board.ime.keyboard.KeyboardLayouts.HALF_WIDTH_PUNCT[ch] ?: ch
-                        }.joinToString("")
-                    } else {
-                        rawSub
-                    }
+                    val sub = rawSub.map { ch ->
+                        com.board.ime.keyboard.KeyboardLayouts.secondRowPunctFor(
+                            ch,
+                            english = keyboardMode == InputMode.ENGLISH,
+                            japanese = keyboardMode == InputMode.JAPANESE,
+                        )
+                    }.joinToString("")
                     textPaint.color = contentColor(dimmedColor(theme.keyText, SUB_LABEL_ALPHA))
                     textPaint.textSize = theme.keyTextSize * 0.45f
                     val m = textPaint.fontMetrics
@@ -1041,7 +1052,7 @@ class KeyboardView @JvmOverloads constructor(
                 size = theme.keyTextSize,
             )
 
-            // 微信字母层底行的「，。」：主标点是逗号，上方小号浅色句号提示上滑输入
+            // 标点键「，。」（当前布局未使用）：主标点是逗号，上方小号浅色句号提示上滑输入
             KeyType.PUNCTUATION -> {
                 val cx = rect.centerX()
                 drawCenteredText(
@@ -1078,11 +1089,14 @@ class KeyboardView @JvmOverloads constructor(
                         canvas = canvas,
                         rect = rect,
                         text = when (keyboardMode) {
-                            // 中文显示「空格」、英文显示「Space」、日文显示「空白」，数字/符号层留空
+                            // 中文显示「空格」、英文显示「Space」、日文显示「空白」；
+                            // 123 / 符号层空格显示背后语言名作模式指示（中文 / English / 日本語），
+                            // 数字盘空格是窄侧键，留空
                             InputMode.CHINESE -> "空格"
                             InputMode.ENGLISH -> "Space"
                             InputMode.JAPANESE -> "空白"
-                            else -> ""
+                            InputMode.NUMBER, InputMode.SYMBOL -> letterLanguage.displayName
+                            InputMode.NUMBER_PAD -> ""
                         },
                         color = if (capsuleSkin) bottomTextColor() else theme.functionKeyText,
                         size = theme.functionKeyTextSize,
@@ -1116,11 +1130,11 @@ class KeyboardView @JvmOverloads constructor(
             KeyType.LANGUAGE -> drawLanguageLabel(canvas, rect)
 
             KeyType.TO_NUMBERS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "123" })
-            KeyType.TO_LETTERS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "ABC" })
+            KeyType.TO_LETTERS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "←" })
             KeyType.TO_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "符号" })
-            KeyType.TO_MORE_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "符号" })
-            KeyType.TO_EXTRA_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
-            KeyType.TO_MAIN_SYMBOLS -> drawFunctionLabel(canvas, rect, "符号")
+            KeyType.TO_MORE_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "#+=" })
+            KeyType.TO_EXTRA_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "更多" })
+            KeyType.TO_MAIN_SYMBOLS -> drawFunctionLabel(canvas, rect, key.displayText.ifEmpty { "符号" })
 
             // 九键底部行的语音键：声波波形（普通键底色，用主文字色）
             KeyType.VOICE -> drawVoiceGlyph(canvas, rect, if (capsuleSkin) bottomTextColor() else theme.keyText)
@@ -1253,6 +1267,11 @@ class KeyboardView @JvmOverloads constructor(
         val base = if (capsuleSkin) bottomTextColor() else theme.functionKeyText
         val strong = contentColor(base)
         val weak = contentColor(dimmedColor(base, LANGUAGE_WEAK_ALPHA))
+        if (languageLocked) {
+            // 密码 / 邮箱 / 网址 / 验证码框固定英文：只画置灰 EN，不暗示可切中/日
+            drawLabel(canvas, rect, "EN", weak, size)
+            return
+        }
         val left = if (languageIsJapanese) "日" else "中"
         val leftActive = letterLanguage ==
             (if (languageIsJapanese) InputMode.JAPANESE else InputMode.CHINESE)

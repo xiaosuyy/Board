@@ -17,7 +17,7 @@ import com.board.ime.ui.KeyboardTheme
  * 顶部面板控制器。
  *
  * 只做两件事：
- * 1. 决定 TopPanel 当前显示哪一种状态（四种互斥，**高度始终相同**）
+ * 1. 决定 TopPanel 当前显示哪一种状态（各状态互斥，**高度始终相同**）
  * 2. 把面板里的交互事件分发给宿主
  *
  * ```
@@ -104,6 +104,13 @@ class TopPanelController(
 
     /** 「收起键盘」：宿主调用 InputMethodService 的隐藏能力 */
     var onCollapseKeyboard: (() -> Unit)? = null
+
+    /** 剪贴板 / 表情搜索开始 / 结束：宿主据此临时切英文全键盘（九键搜拼音）并恢复 */
+    var onSearchStarted: (() -> Unit)? = null
+    var onSearchEnded: (() -> Unit)? = null
+
+    /** 表情面板退格（非搜索态删编辑器光标前一字；搜索态删查询词由面板内部处理） */
+    var onEmojiBackspace: (() -> Unit)? = null
 
     /** 当前键盘种类（宿主提供，决定切换条显示另外哪两种） */
     var keyboardKindProvider: (() -> com.board.ime.settings.KeyboardKind)? = null
@@ -274,6 +281,7 @@ class TopPanelController(
 
     /** 打开表情面板（固定高度不变；先显示最近 + 全部） */
     fun showEmoji() {
+        if (emojiSearching) onSearchEnded?.invoke()
         emojiSearching = false
         emojiQuery = ""
         emojiHeader.setSearching(false)
@@ -305,7 +313,9 @@ class TopPanelController(
     }
 
     private fun startEmojiSearch() {
+        if (emojiSearching) return
         emojiSearching = true
+        onSearchStarted?.invoke()
         emojiQuery = ""
         emojiHeader.setSearching(true)
         emojiHeader.setQuery("")
@@ -316,6 +326,7 @@ class TopPanelController(
     private fun stopEmojiSearch() {
         if (!emojiSearching) return
         emojiSearching = false
+        onSearchEnded?.invoke()
         emojiQuery = ""
         emojiHeader.setSearching(false)
         emojiHeader.setQuery("")
@@ -324,6 +335,7 @@ class TopPanelController(
     }
 
     private fun resetEmojiState() {
+        if (emojiSearching) onSearchEnded?.invoke()
         emojiSearching = false
         emojiQuery = ""
         emojiResults = emptyList()
@@ -383,11 +395,12 @@ class TopPanelController(
                 true
             }
 
-            // 换行 / 重输 / 语音 / 中英切换 / 未实现键：搜索态内一律消费，
-            // 漏给控制器会往编辑器插换行、清组词、开语音或切语言。
-            // Shift 与切层键（123 / ABC / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
+            // 换行 / 重输 / 语音 / 未实现键：搜索态内一律消费，
+            // 漏给控制器会往编辑器插换行、清组词或开语音。
+            // 语言键已在 handleSearchKey 入口放行；Shift 与切层键
+            // （123 / ← / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
             KeyType.ENTER_NEWLINE, KeyType.RESET, KeyType.VOICE,
-            KeyType.LANGUAGE, KeyType.NOT_IMPLEMENTED -> true
+            KeyType.NOT_IMPLEMENTED -> true
 
             else -> false
         }
@@ -612,6 +625,13 @@ class TopPanelController(
 
         emojiHeader.onBack = { handleEmojiBack() }
         emojiHeader.onToggleSearch = { toggleEmojiSearch() }
+        emojiHeader.onBackspace = {
+            if (isEmojiSearching) {
+                handleEmojiSearchKey(KeySpec(KeyType.BACKSPACE))
+            } else {
+                onEmojiBackspace?.invoke()
+            }
+        }
         emojiPanel.onPick = { emoji -> dispatchEmojiInsert(emoji) }
         clipboardHeader.onToggleEdit = { toggleClipboardEdit() }
         clipboardHeader.onToggleSearch = { toggleSearch() }
@@ -699,6 +719,16 @@ class TopPanelController(
 
     fun closeMore() {
         if (state != TopPanelState.MORE) return
+        state = derivedState()
+        applyState()
+    }
+
+    /**
+     * 更多 / 工具箱打开时开始打字：自动收起回候选栏 / 工具栏，
+     * 不让用户对着工具面板盲打组词。宿主在打字键进控制器前调用。
+     */
+    fun yieldMoreOrToolboxForTyping() {
+        if (state != TopPanelState.MORE && state != TopPanelState.TOOLBOX) return
         state = derivedState()
         applyState()
     }
@@ -869,6 +899,7 @@ class TopPanelController(
         if (searching) return
         setClipboardEditing(false)
         searching = true
+        onSearchStarted?.invoke()
         query = ""
         clipboardHeader.setSearching(true)
         clipboardHeader.setQuery(query)
@@ -880,6 +911,7 @@ class TopPanelController(
     private fun stopSearch(notify: Boolean = true) {
         if (!searching) return
         searching = false
+        onSearchEnded?.invoke()
         query = ""
         clipboardHeader.setSearching(false)
         clipboardHeader.setQuery(query)
@@ -911,6 +943,9 @@ class TopPanelController(
      * 这样键盘仍然摆在原位，TopPanel 也完全不变。
      */
     fun handleSearchKey(key: KeySpec): Boolean {
+        // 语言键放行给控制器：搜索态能切中/EN（九键切英文全键盘打拼音 / 英文，
+        // 不只数字）；切语言不往编辑器打字、不污染搜索词
+        if (SearchKeyLogic.passesThrough(key.type)) return false
         if (state == TopPanelState.EMOJI) return handleEmojiSearchKey(key)
         if (!searching || state != TopPanelState.CLIPBOARD) return false
         return when (key.type) {
@@ -949,13 +984,12 @@ class TopPanelController(
 
             KeyType.ENTER -> true
 
-            // 换行 / 重输 / 语音 / 中英切换 / 未实现键：搜索态内一律消费，
-            // 漏给控制器会往编辑器插换行、清组词、开语音或切语言。
-            // Shift 与切层键（123 / ABC / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
-            // 注：长按退格连发走宿主 onKeyRepeat、不经过这里，面板层拦不住，
-            // 需宿主在 onKeyRepeat 里先问 handleSearchKey（见汇报）。
+            // 换行 / 重输 / 语音 / 未实现键：搜索态内一律消费，
+            // 漏给控制器会往编辑器插换行、清组词或开语音。
+            // 语言键已在 handleSearchKey 入口放行；Shift 与切层键
+            // （123 / ← / 符号）不产生文本，放行以便搜大写 / 数字 / 符号。
             KeyType.ENTER_NEWLINE, KeyType.RESET, KeyType.VOICE,
-            KeyType.LANGUAGE, KeyType.NOT_IMPLEMENTED -> true
+            KeyType.NOT_IMPLEMENTED -> true
 
             else -> false
         }
@@ -1102,4 +1136,44 @@ internal object EmojiInsertGate {
         recordRecentAllowed -> Route.LEGACY
         else -> Route.BLOCKED
     }
+}
+
+/** 系统返回键的面板逐级关闭映射（JVM 单测覆盖；宿主按映射执行会话关闭 / 取消） */
+internal object PanelBackLogic {
+
+    enum class Action {
+        CLIPBOARD_BACK,
+        COLLAPSE_CANDIDATES,
+        EMOJI_BACK,
+        CLOSE_TOOLBOX,
+        CLOSE_KEYBOARD_SWITCH,
+        CLOSE_MORE,
+        CLOSE_PHRASES,
+        CLOSE_TRANSLATION,
+        CANCEL_VOICE,
+        NONE,
+    }
+
+    fun actionFor(state: TopPanelState): Action = when (state) {
+        TopPanelState.CLIPBOARD -> Action.CLIPBOARD_BACK
+        TopPanelState.CANDIDATES_EXPANDED -> Action.COLLAPSE_CANDIDATES
+        TopPanelState.EMOJI -> Action.EMOJI_BACK
+        TopPanelState.TOOLBOX -> Action.CLOSE_TOOLBOX
+        TopPanelState.KEYBOARD_SWITCH -> Action.CLOSE_KEYBOARD_SWITCH
+        TopPanelState.MORE -> Action.CLOSE_MORE
+        TopPanelState.PHRASES -> Action.CLOSE_PHRASES
+        TopPanelState.TRANSLATION -> Action.CLOSE_TRANSLATION
+        TopPanelState.VOICE -> Action.CANCEL_VOICE
+        TopPanelState.TOOLBAR, TopPanelState.CANDIDATES -> Action.NONE
+    }
+}
+
+/** 搜索态按键放行判定（JVM 单测覆盖） */
+internal object SearchKeyLogic {
+
+    /**
+     * 语言键放行给控制器切中/EN：九键搜索能切英文全键盘打拼音 / 英文，
+     * 不被搜索态吞掉只剩数字。切层 / Shift 走各 handler 的 else 放行。
+     */
+    fun passesThrough(type: KeyType): Boolean = type == KeyType.LANGUAGE
 }

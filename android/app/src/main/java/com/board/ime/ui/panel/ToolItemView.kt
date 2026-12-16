@@ -24,6 +24,13 @@ internal class ToolItemView @JvmOverloads constructor(
 
     var onItemClick: (() -> Unit)? = null
 
+    init {
+        // 图标 + 文字自绘，TalkBack 读标签而不是无名按钮
+        contentDescription = label
+        isClickable = true
+        isFocusable = true
+    }
+
     /** 开关型工具的开启态：图标与文字用强调色 */
     var active: Boolean = false
         set(value) {

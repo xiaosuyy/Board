@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
  *
  * - 颜色全部来自 res/values/colors.xml（kb_light_* / kb_dark_*）
  * - 尺寸来自 dimens.xml；候选词字号来自设置（[CandidateTextSize]），可即时生效
- * - 顶部面板高度是**唯一固定值**（[topPanelHeight]），四种状态共用
+ * - 顶部面板高度是**唯一固定值**（[topPanelHeight]），各面板状态共用
  */
 data class KeyboardTheme(
     val isDark: Boolean,

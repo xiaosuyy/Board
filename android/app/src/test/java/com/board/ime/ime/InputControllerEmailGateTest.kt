@@ -217,13 +217,15 @@ class InputControllerEmailGateTest {
     fun `email and url editors hide custom smart emoji and translation candidates`() {
         for (info in listOf(emailInfo, webEmailInfo, urlInfo)) {
             val invoked = ArrayList<String>()
-            val controller = chineseWithInjected(FakeConnection(), info, invoked)
+            val connection = FakeConnection()
+            val controller = chineseWithInjected(connection, info, invoked)
+            // 本次会话强制英文层：中文偏好不进拼音组词，字母逐字直上
+            assertEquals(InputMode.ENGLISH, controller.mode)
+            assertEquals(InputMode.CHINESE, controller.letterMode)
             restoreComposing(controller)
+            assertEquals("riqi", connection.content())
             assertNull(controller.liveTranslation)
-            assertEquals(
-                listOf("日期", "日记", "历法"),
-                controller.candidates.map { it.text },
-            )
+            assertTrue(controller.candidates.isEmpty())
             assertTrue("注入回调不应被调用: $invoked", invoked.isEmpty())
         }
     }
@@ -239,13 +241,14 @@ class InputControllerEmailGateTest {
     }
 
     @Test
-    fun `space picks engine candidate not injected in email editor`() {
+    fun `space is plain space not injected pick in email editor`() {
         val connection = FakeConnection()
         val controller = chineseWithInjected(connection, emailInfo, ArrayList())
         restoreComposing(controller)
         controller.candidates // 渲染快照
         controller.onSpace()
-        assertEquals("日期", connection.content())
+        // 字母已逐字直上，空格就是普通空格，不选注入候选也不补尾随
+        assertEquals("riqi ", connection.content())
     }
 
     @Test

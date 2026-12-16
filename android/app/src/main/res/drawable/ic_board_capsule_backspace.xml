@@ -1,0 +1,6 @@
+<!-- 粉白胶囊皮肤专用：线宽约 +35%、全圆头圆角，其它主题用 ic_board_* 原版 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FF000000" android:strokeWidth="2.43" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M21,5.5 H9.2 L3.4,12 L9.2,18.5 H21 Z M12.2,9.8 L16.6,14.2 M16.6,9.8 L12.2,14.2" />
+</vector>

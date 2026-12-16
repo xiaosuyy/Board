@@ -96,7 +96,11 @@ class ToolbarView @JvmOverloads constructor(
         }
     }
 
-    /** 简洁模式：待机时只显示最右「收起键盘」，隐藏更多 / 切换键盘 / 工具 */
+    /**
+     * 简洁模式：待机时只显示低调「更多」出口 + 最右「收起键盘」，隐藏工具。
+     * 更多必须保留：日语 / 九键 / 密码英文下没有 v+空格工具箱，
+     * 隐藏更多等于简洁模式自锁、键盘内无路退出。
+     */
     private var minimal = false
 
     /** 当前布局（列表顺序 = 从右往左） */
@@ -162,13 +166,23 @@ class ToolbarView @JvmOverloads constructor(
         invalidate()
     }
 
-    /** 简洁模式：true 时待机只显示最右「收起键盘」 */
+    /** 简洁模式：true 时待机只显示低调「更多」+「收起键盘」 */
     fun setMinimal(value: Boolean) {
         if (minimal == value) return
         minimal = value
+        contentDescription = if (value) {
+            "更多（简洁模式出口），收起键盘"
+        } else {
+            "更多，工具栏，收起键盘"
+        }
         cancelDrag(animateReturn = false)
         rebuildBounds()
         invalidate()
+    }
+
+    init {
+        // 自绘工具栏的无障碍描述（更多图标本身没有 contentDescription）
+        contentDescription = "更多，工具栏，收起键盘"
     }
 
     fun desiredHeight(): Int = theme.topPanelHeight
@@ -222,8 +236,10 @@ class ToolbarView @JvmOverloads constructor(
         val side = theme.toolSidePadding.toFloat()
         val gap = theme.spaceXs.toFloat()
 
-        // 简洁模式：只保留最右「收起键盘」
+        // 简洁模式：保留低调「更多」出口（左）+「收起键盘」（右），只隐藏工具
         if (minimal) {
+            fixedActions += Action.OPEN_MORE
+            fixedBounds += RectF(side, top, side + hit, bottom)
             val right = width - side - hit
             fixedActions += Action.COLLAPSE_KEYBOARD
             fixedBounds += RectF(right, top, right + hit, bottom)
@@ -288,7 +304,18 @@ class ToolbarView @JvmOverloads constructor(
                 val iconSize = if (icon == PanelIcon.MORE) {
                     minOf(theme.toolIconSize, effectiveHitSize() * 0.62f)
                 } else theme.toolIconSize
-                drawToolIcon(canvas, rect.centerX(), rect.centerY(), iconSize, icon, theme.iconColor, pressed = pressed == action)
+                // 简洁模式的更多出口低调显示（降透明度），但热区不变、随时可退
+                val iconColor = if (minimal && action == Action.OPEN_MORE) {
+                    android.graphics.Color.argb(
+                        (android.graphics.Color.alpha(theme.iconColor) * 0.45f).toInt(),
+                        android.graphics.Color.red(theme.iconColor),
+                        android.graphics.Color.green(theme.iconColor),
+                        android.graphics.Color.blue(theme.iconColor),
+                    )
+                } else {
+                    theme.iconColor
+                }
+                drawToolIcon(canvas, rect.centerX(), rect.centerY(), iconSize, icon, iconColor, pressed = pressed == action)
             }
         }
 
