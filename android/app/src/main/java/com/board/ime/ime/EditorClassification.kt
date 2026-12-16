@@ -25,20 +25,40 @@ internal object EditorClassification {
         "(?<![a-z])(otp|verification code|verify code|sms code)(?![a-z])",
     )
 
-    fun isEmailOrUrl(info: EditorInfo?): Boolean =
-        info != null && isEmailOrUrlInputType(info.inputType)
+    /** 邮箱框：强制英文直输 + 域名补全（与网址框分开判定） */
+    fun isEmail(info: EditorInfo?): Boolean =
+        info != null && isEmailInputType(info.inputType)
 
-    fun isEmailOrUrlInputType(inputType: Int): Boolean {
+    fun isEmailInputType(inputType: Int): Boolean {
         if ((inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
         return when (inputType and InputType.TYPE_MASK_VARIATION) {
             InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
             InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
-            InputType.TYPE_TEXT_VARIATION_URI,
             -> true
 
             else -> false
         }
     }
+
+    /**
+     * 网址框（浏览器地址栏等）：**不强制英文**——地址栏兼作搜索框，
+     * 必须能切中文打搜索词；切英文时逐字直输打域名。隐私门（不学习 /
+     * 不注入候选 / 翻译不自动外发）仍与邮箱框同级，见 [isEmailOrUrl]。
+     */
+    fun isUrl(info: EditorInfo?): Boolean =
+        info != null && isUrlInputType(info.inputType)
+
+    fun isUrlInputType(inputType: Int): Boolean =
+        (inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            (inputType and InputType.TYPE_MASK_VARIATION) ==
+            InputType.TYPE_TEXT_VARIATION_URI
+
+    /** 邮箱 / 网址框的共同隐私口径（不含语言强制，语言只认邮箱） */
+    fun isEmailOrUrl(info: EditorInfo?): Boolean =
+        info != null && isEmailOrUrlInputType(info.inputType)
+
+    fun isEmailOrUrlInputType(inputType: Int): Boolean =
+        isEmailInputType(inputType) || isUrlInputType(inputType)
 
     /** 密码 / 验证码类输入框（按 EditorInfo.inputType 判定，含数字密码） */
     fun isPassword(info: EditorInfo?): Boolean {

@@ -214,20 +214,123 @@ class InputControllerEmailGateTest {
     }
 
     @Test
-    fun `email and url editors hide custom smart emoji and translation candidates`() {
-        for (info in listOf(emailInfo, webEmailInfo, urlInfo)) {
+    fun `email editors force english and hide injected candidates`() {
+        for (info in listOf(emailInfo, webEmailInfo)) {
             val invoked = ArrayList<String>()
             val connection = FakeConnection()
             val controller = chineseWithInjected(connection, info, invoked)
             // 本次会话强制英文层：中文偏好不进拼音组词，字母逐字直上
             assertEquals(InputMode.ENGLISH, controller.mode)
             assertEquals(InputMode.CHINESE, controller.letterMode)
+            assertTrue(controller.languageLocked)
             restoreComposing(controller)
             assertEquals("riqi", connection.content())
             assertNull(controller.liveTranslation)
             assertTrue(controller.candidates.isEmpty())
             assertTrue("注入回调不应被调用: $invoked", invoked.isEmpty())
         }
+    }
+
+    @Test
+    fun `url editor allows chinese search but hides injected candidates`() {
+        val invoked = ArrayList<String>()
+        val connection = FakeConnection()
+        val controller = chineseWithInjected(connection, urlInfo, invoked)
+        // 地址栏兼搜索框：不强制英文，按中文偏好开局，语言键不锁
+        assertEquals(InputMode.CHINESE, controller.mode)
+        assertEquals(InputMode.CHINESE, controller.effectiveLetterMode)
+        assertFalse(controller.languageLocked)
+        restoreComposing(controller)
+        // 中文组词不直上，基本候选照常；注入候选仍被隐私门关死
+        assertEquals("riqi", controller.composing.toString())
+        assertEquals(listOf("日期", "日记", "历法"), controller.candidates.map { it.text })
+        assertNull(controller.liveTranslation)
+        assertTrue("注入回调不应被调用: $invoked", invoked.isEmpty())
+        controller.onSpace()
+        assertEquals("日期", connection.content())
+    }
+
+    @Test
+    fun `url editor toggles to english direct commit for domains`() {
+        val connection = FakeConnection()
+        val controller = InputController(BasicEngine(), InputMode.CHINESE)
+        controller.onStartInput(connection, urlInfo)
+        controller.toggleLanguage()
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        "example".forEach {
+            controller.onKey(KeySpec(KeyType.CHARACTER, text = it.toString()))
+        }
+        // 英文逐字直上不进组词，域名输入不被候选纠错拖住
+        assertEquals("example", connection.content())
+        assertEquals("", controller.composing.toString())
+        controller.toggleLanguage()
+        assertEquals(InputMode.CHINESE, controller.mode)
+    }
+
+    @Test
+    fun `field categories force or allow chinese appropriately`() {
+        fun modeOf(info: EditorInfo): InputController {
+            val controller = InputController(BasicEngine(), InputMode.CHINESE)
+            controller.onStartInput(FakeConnection(), info)
+            return controller
+        }
+        // 允许中文：搜索过滤 / 网页编辑 / 姓名 / 地址 / 短信 / 普通文本 /
+        // 文件名与用户名常见的 NO_SUGGESTIONS、禁止个性化学习
+        val allowChinese = listOf(
+            infoOf(InputType.TYPE_TEXT_VARIATION_FILTER),
+            infoOf(InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT),
+            infoOf(InputType.TYPE_TEXT_VARIATION_PERSON_NAME),
+            infoOf(InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS),
+            infoOf(InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE),
+            infoOf(InputType.TYPE_TEXT_VARIATION_NORMAL),
+            infoOf(InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS),
+            textInfo.apply {
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            },
+        )
+        for (info in allowChinese) {
+            val controller = modeOf(info)
+            assertEquals(InputMode.CHINESE, controller.mode)
+            assertFalse(controller.languageLocked)
+        }
+        // 保留强制英文：各类密码
+        for (variation in listOf(
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+        )) {
+            val controller = modeOf(infoOf(variation))
+            assertEquals(InputMode.ENGLISH, controller.mode)
+            assertTrue(controller.languageLocked)
+        }
+        // 保留数字盘：数字 / 电话 / 日期时间 / 数字密码 / 验证码 hint
+        val pads = listOf(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_NUMBER },
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_PHONE },
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_DATETIME },
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_NUMBER or
+                    InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            },
+            textInfo.apply { hintText = "请输入验证码" },
+        )
+        for (info in pads) {
+            assertEquals(InputMode.NUMBER_PAD, modeOf(info).mode)
+        }
+    }
+
+    @Test
+    fun `restart transitions between url email and text restore language`() {
+        val connection = FakeConnection()
+        val controller = InputController(BasicEngine(), InputMode.CHINESE)
+        controller.onStartInput(connection, urlInfo)
+        assertEquals(InputMode.CHINESE, controller.mode)
+        controller.onRestartInput(connection, emailInfo)
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        assertTrue(controller.languageLocked)
+        controller.onRestartInput(connection, urlInfo)
+        assertEquals(InputMode.CHINESE, controller.mode)
+        assertFalse(controller.languageLocked)
     }
 
     @Test
@@ -256,6 +359,8 @@ class InputControllerEmailGateTest {
         val connection = FakeConnection()
         val info = urlInfo.apply { imeOptions = EditorInfo.IME_ACTION_GO }
         val controller = chineseWithInjected(connection, info, ArrayList())
+        // 切英文直输域名后回车执行前往，不被注入候选抢占
+        controller.toggleLanguage()
         restoreComposing(controller)
         controller.candidates
         controller.onEnter()
@@ -408,6 +513,12 @@ class InputControllerEmailGateTest {
         )
         assertFalse(isEmailOrUrlInputType(InputType.TYPE_CLASS_NUMBER))
         assertFalse(isEmailOrUrlInputType(0))
+        // 邮箱与网址分开判定：只有邮箱强制英文
+        assertTrue(EditorClassification.isEmail(emailInfo))
+        assertTrue(EditorClassification.isEmail(webEmailInfo))
+        assertFalse(EditorClassification.isEmail(urlInfo))
+        assertTrue(EditorClassification.isUrl(urlInfo))
+        assertFalse(EditorClassification.isUrl(emailInfo))
     }
 
     @Test

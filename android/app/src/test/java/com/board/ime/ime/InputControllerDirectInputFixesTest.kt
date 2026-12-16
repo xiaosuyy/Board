@@ -21,6 +21,7 @@ import com.board.ime.keyboard.KeySpec
 import com.board.ime.keyboard.KeyType
 import com.board.ime.settings.KeyboardKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -286,8 +287,8 @@ class InputControllerDirectInputFixesTest {
     // ---------------------------------------------------------- 2 邮箱强制英文
 
     @Test
-    fun `email and url force english for session without touching preference`() {
-        for (editor in listOf(emailInfo, urlInfo)) {
+    fun `email forces english for session without touching preference`() {
+        for (editor in listOf(emailInfo)) {
             val connection = FakeConnection()
             val controller = controller(connection, editor, InputMode.CHINESE)
             assertEquals(InputMode.ENGLISH, controller.mode)
@@ -311,6 +312,32 @@ class InputControllerDirectInputFixesTest {
             controller.onStartInput(connection, textInfo, keepLayer = false)
             assertEquals(InputMode.CHINESE, controller.mode)
         }
+    }
+
+    @Test
+    fun `url keeps chinese preference across layers and kind switch`() {
+        val connection = FakeConnection()
+        val controller = controller(connection, urlInfo, InputMode.CHINESE)
+        assertEquals(InputMode.CHINESE, controller.mode)
+        assertFalse(controller.languageLocked)
+        // 123 / 符号回弹回中文层，不被拽去英文
+        controller.onKey(KeySpec(KeyType.TO_NUMBERS))
+        controller.onKey(KeySpec(KeyType.TO_LETTERS))
+        assertEquals(InputMode.CHINESE, controller.mode)
+        controller.symbolAutoReturn = { true }
+        controller.onKey(KeySpec(KeyType.TO_SYMBOLS))
+        controller.onKey(KeySpec(KeyType.SYMBOL, text = "!"))
+        assertEquals(InputMode.CHINESE, controller.mode)
+        // 中/EN 可切，切英文直输、切回中文组词
+        controller.onKey(KeySpec(KeyType.LANGUAGE))
+        assertEquals(InputMode.ENGLISH, controller.mode)
+        type(controller, "ab")
+        assertEquals("!ab", connection.content())
+        controller.onKey(KeySpec(KeyType.LANGUAGE))
+        assertEquals(InputMode.CHINESE, controller.mode)
+        // 切九键种类走中文九键，不停英文
+        controller.applyKeyboardKind(KeyboardKind.T9)
+        assertEquals(InputMode.CHINESE, controller.mode)
     }
 
     // ---------------------------------------------------------- 3 pending @

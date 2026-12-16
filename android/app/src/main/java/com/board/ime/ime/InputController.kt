@@ -203,9 +203,14 @@ class InputController(
     /** 当前输入框声明禁止个性化学习：只关学习与注入候选，基本拼音候选照常 */
     private var noPersonalizedLearning = false
 
-    /** 本次会话强制英文层的编辑器：密码 / 邮箱 / 网址 / 验证码（混合码切字母层也不能进拼音组词） */
+    /**
+     * 本次会话强制英文层的编辑器：密码 / 邮箱 / 验证码（混合码切字母层也不能进拼音组词）。
+     * 网址框不在内：浏览器地址栏兼搜索框，必须能切中文；其隐私门仍走 [emailOrUrlEditor]。
+     * 搜索 / 文件名 / 用户名等普通文本与 NO_SUGGESTIONS / 禁止个性化学习框同样不强制，
+     * 中文组词照常、英文逐字直输（联想门关时）。
+     */
     private val forceEnglishEditor: Boolean
-        get() = passwordEditor || emailOrUrlEditor || otpEditor
+        get() = passwordEditor || emailEditor || otpEditor
 
     /**
      * 本次会话实际可用的字母层：强制英文框恒英文（本次会话强制，
@@ -215,7 +220,7 @@ class InputController(
     val effectiveLetterMode: InputMode
         get() = if (forceEnglishEditor) InputMode.ENGLISH else letterMode
 
-    /** 语言键是否被当前编辑器锁定英文（密码 / 邮箱 / 网址 / 验证码）：View 置灰显示 EN */
+    /** 语言键是否被当前编辑器锁定英文（密码 / 邮箱 / 验证码）：View 置灰显示 EN */
     val languageLocked: Boolean
         get() = forceEnglishEditor
 
@@ -262,8 +267,15 @@ class InputController(
      */
     private var directDigitRun: String = ""
 
-    /** 当前输入框是否邮箱 / 网址类（关英文联想与全部注入候选，避免把地址当正文处理） */
-    private var emailOrUrlEditor = false
+    /** 当前输入框是否邮箱类（强制英文直输 + 域名补全） */
+    private var emailEditor = false
+
+    /** 当前输入框是否网址类（不强制英文，中文搜索词与英文域名都可打） */
+    private var urlEditor = false
+
+    /** 邮箱 / 网址共同隐私门：关英文联想与全部注入候选，避免把地址当正文处理 */
+    private val emailOrUrlEditor: Boolean
+        get() = emailEditor || urlEditor
 
     /** 当前输入框是否数字/电话类：符号页底行 123 回九宫格而非横排数字层 */
     private var numberLikeEditor = false
@@ -392,7 +404,8 @@ class InputController(
         val password: Boolean,
         val numericPassword: Boolean,
         val otp: Boolean,
-        val emailOrUrl: Boolean,
+        val email: Boolean,
+        val url: Boolean,
         val numberLike: Boolean,
     )
 
@@ -402,7 +415,8 @@ class InputController(
         password = EditorClassification.isPassword(info),
         numericPassword = EditorClassification.isNumericPassword(info),
         otp = EditorClassification.isOtp(info),
-        emailOrUrl = EditorClassification.isEmailOrUrl(info),
+        email = EditorClassification.isEmail(info),
+        url = EditorClassification.isUrl(info),
         numberLike = info != null && (EditorClassification.isNumberLike(info) ||
             EditorClassification.isNumericPassword(info) || EditorClassification.isOtp(info)),
     )
@@ -411,7 +425,8 @@ class InputController(
         passwordEditor = category.password
         numericPasswordEditor = category.numericPassword
         otpEditor = category.otp
-        emailOrUrlEditor = category.emailOrUrl
+        emailEditor = category.email
+        urlEditor = category.url
         numberLikeEditor = category.numberLike
     }
 
@@ -665,9 +680,10 @@ class InputController(
         if (passwordEditor && !numericPasswordEditor && !otpEditor && mode.isLetterMode) {
             mode = InputMode.ENGLISH
         }
-        // 邮箱 / 网址框本次会话强制英文层（同密码框，不写回偏好）：
+        // 邮箱框本次会话强制英文层（同密码框，不写回偏好）：
         // 中文偏好进邮箱不再拼音组词。只动字母层，重启保留的 123 / 符号层不拽走。
-        if (emailOrUrlEditor && !numericPasswordEditor && !otpEditor && mode.isLetterMode) {
+        // 网址框不强制：按用户偏好字母层开局（中文打搜索词，切 EN 直输域名）。
+        if (emailEditor && !numericPasswordEditor && !otpEditor && mode.isLetterMode) {
             mode = InputMode.ENGLISH
         }
         // 数字 / 电话 / 数字密码 / 验证码输入框：自动给九宫格数字盘，
@@ -756,8 +772,8 @@ class InputController(
                 mode = InputMode.NUMBER_PAD
                 engine.mode = InputMode.NUMBER_PAD
             }
-        } else if (passwordEditor || emailOrUrlEditor) {
-            // 变成密码 / 邮箱 / 网址框：字母层切英文（组词按原样提交），
+        } else if (passwordEditor || emailEditor) {
+            // 变成密码 / 邮箱框：字母层切英文（组词按原样提交），
             // 停在 123 / 符号层不拽走
             if (mode.isLetterMode && mode != InputMode.ENGLISH) {
                 commitCompositionForDeploy()
@@ -772,7 +788,7 @@ class InputController(
                     mode = effectiveLetterMode
                     engine.mode = mode
                 }
-                (previous.password || previous.emailOrUrl || previous.otp) &&
+                (previous.password || previous.email || previous.otp) &&
                     mode == InputMode.ENGLISH && letterMode != InputMode.ENGLISH -> {
                     mode = letterMode
                     engine.mode = mode
@@ -888,7 +904,7 @@ class InputController(
 
     /** 由候选栏的模式标签调用：切换底层语言并回到字母层 */
     fun toggleLanguage() {
-        // 密码 / 邮箱 / 网址 / 验证码框本次会话恒英文，中/EN 键不切（也不改偏好）；
+        // 密码 / 邮箱 / 验证码框本次会话恒英文，中/EN 键不切（也不改偏好）；
         // 给一句提示而不是点了没反应（键面同时置灰显示 EN）
         if (forceEnglishEditor) {
             onHint?.invoke("当前输入框固定英文")
@@ -953,7 +969,7 @@ class InputController(
             mode = InputMode.NUMBER_PAD
             engine.mode = InputMode.NUMBER_PAD
         } else if (forceEnglishEditor) {
-            // 密码 / 邮箱 / 网址框切种类仍停英文层（letterMode 已更新为新种类
+            // 密码 / 邮箱框切种类仍停英文层（letterMode 已更新为新种类
             // 的偏好，下一个普通框按新种类开局，本框不被带进中文）
             mode = InputMode.ENGLISH
             engine.mode = InputMode.ENGLISH

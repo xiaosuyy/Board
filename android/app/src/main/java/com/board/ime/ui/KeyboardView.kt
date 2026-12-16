@@ -1294,7 +1294,7 @@ class KeyboardView @JvmOverloads constructor(
         val strong = contentColor(base)
         val weak = contentColor(dimmedColor(base, LANGUAGE_WEAK_ALPHA))
         if (languageLocked) {
-            // 密码 / 邮箱 / 网址 / 验证码框固定英文：只画置灰 EN，不暗示可切中/日
+            // 密码 / 邮箱 / 验证码框固定英文：只画置灰 EN，不暗示可切中/日
             drawLabel(canvas, rect, "EN", weak, size)
             return
         }
