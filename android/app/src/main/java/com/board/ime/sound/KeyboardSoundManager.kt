@@ -86,6 +86,16 @@ object KeyboardSoundManager {
         p.play(id, volume, volume, 1, 0, 1f)
     }
 
+    /** 按键音是否开启且音量大于 0（拟物琴键合成音共用同一开关/音量） */
+    val soundOn: Boolean get() = enabled && volume > 0f
+
+    /** 拟物琴键：按音高弹合成音，受按键音开关与音量控制，静音不响 */
+    fun playPianoNote(midi: Int) {
+        if (!soundOn) return
+        appContext?.let { PianoSynth.init(it) }
+        PianoSynth.play(midi, volume)
+    }
+
     /** 试听（设置页拖动音量 / 切换音效时实时播放普通键音效） */
     fun preview() {
         play(SoundType.KEY)

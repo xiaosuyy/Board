@@ -572,6 +572,9 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
 
     private var translateMode = false
 
+    /** 删除滑轨上次预览字数（字数变化才给反馈，避免连续震动） */
+    private var lastDeleteSlideCount = 0
+
     /** 当前编辑器是密码 / NO_SUGGESTIONS / 禁止个性化学习：翻译永不读取或外发其中文本 */
     private var sensitiveEditor = false
 
@@ -1652,6 +1655,10 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         // 收起只暂停重放（队列保留）；真正切框才丢弃并提示
         if (!collapseOnly) { editorGeneration++; discardQueuedKeysForEditorSwitch() }
         Log.d(TAG, "onFinishInputView finishing=$finishingInput collapse=$collapseOnly")
+        // 键盘隐藏时删除滑轨预览先恢复，一字不删、预览不残留
+        // （视图取消会经监听通知控制器，这里再兜底一次，幂等）
+        binding?.keyboardView?.cancelActiveTouch()
+        controller.cancelSlideDelete()
         // 键盘收起 / 结束输入时，若语音正在录音，立即取消并释放录音资源（不提交）
         voiceSession?.pressCancel()
         if (!collapseOnly) {
@@ -2303,6 +2310,47 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         controller.moveCursor(direction, steps)
     }
 
+    /**
+     * 长按删除键开启删除滑轨。以下情形不启用、回落原长按连删：
+     * 搜索态（删除应作用于搜索框）、语音录制中、译模式（预览会改动
+     * 原文触发重译）、方案门控期（瞬时手势不排队重放）。
+     * 密码 / OTP / 数字敏感框由控制器判定。
+     */
+    override fun onDeleteSlideBegin(): Int {
+        if (panelController?.isSearching == true ||
+            panelController?.isEmojiSearching == true
+        ) {
+            return -1
+        }
+        if (translateMode || schemaGatePending || replayScheduled) return -1
+        if (voiceTypingBlocked()) return -1
+        panelController?.yieldMoreOrToolboxForTyping()
+        yieldKeyboardSwitchBarForTyping()
+        lastDeleteSlideCount = 0
+        return controller.beginSlideDelete()
+    }
+
+    /** 滑块移动：更新待删预览；字数变化给一记删除反馈（音 / 震动随设置） */
+    override fun onDeleteSlideUpdate(count: Int) {
+        val applied = controller.updateSlideDelete(count)
+        if (applied != lastDeleteSlideCount) {
+            lastDeleteSlideCount = applied
+            playKeyFeedback(KeySpec(KeyType.BACKSPACE))
+        }
+    }
+
+    /** 滑块松手：真正删除预览字数 */
+    override fun onDeleteSlideCommit(count: Int) {
+        lastDeleteSlideCount = 0
+        controller.commitSlideDelete(count)
+    }
+
+    /** 滑删取消：恢复预览，一字不删 */
+    override fun onDeleteSlideCancel() {
+        lastDeleteSlideCount = 0
+        controller.cancelSlideDelete()
+    }
+
     /** 长按空格后手指移出空格键：取消语音，不提交 */
     override fun onSpaceVoiceCancel() {
         voiceSession?.pressCancel()
@@ -2918,7 +2966,9 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
      */
     private fun applyPanelLayout(mode: PanelLayoutMode) {
         val binding = binding ?: return
-        val keyboardHeight = metrics?.keyboardHeightPx(binding.keyboardView.keyboardLayout.rowCount) ?: 0
+        // 拟物琴键多两行（显示屏+旋钮/走带），内容区同步补齐，总高度不跳
+        val keyboardHeight = (metrics?.keyboardHeightPx(binding.keyboardView.keyboardLayout.rowCount) ?: 0) +
+            binding.keyboardView.pianoExtraHeightPx
         val theme = KeyboardTheme.from(
             this,
             preferences.themeMode,
@@ -3922,7 +3972,14 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         val voiceState = voiceSession?.currentState
         val recording = voiceState == VoiceState.LISTENING || voiceState == VoiceState.PROCESSING
         if (recording) return
-        KeyboardSoundManager.play(soundTypeFor(key))
+        if (settingsRepository.pianoKeys) {
+            // 拟物琴键：按键发合成器音（不同键不同音高），替代普通按键音
+            KeyboardSoundManager.playPianoNote(
+                com.board.ime.sound.PianoNotes.midiFor(key),
+            )
+        } else {
+            KeyboardSoundManager.play(soundTypeFor(key))
+        }
         if (preferences.vibrateEnabled) {
             binding?.keyboardView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }

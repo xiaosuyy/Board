@@ -2,6 +2,10 @@ package com.board.ime.ime
 
 import android.os.SystemClock
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StrikethroughSpan
 import android.util.Log
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
@@ -11,6 +15,7 @@ import com.board.ime.engine.EngineKey
 import com.board.ime.engine.EngineResult
 import com.board.ime.engine.InputEngine
 import com.board.ime.engine.InputMode
+import com.board.ime.keyboard.DeleteSlideMath
 import com.board.ime.keyboard.KeySpec
 import com.board.ime.keyboard.KeyType
 import com.board.ime.keyboard.KeyboardLayout
@@ -648,6 +653,8 @@ class InputController(
      *   避免输数字 / 切到符号层后被弹回字母层。新进入输入框（restarting=false）仍回到字母层。
      */
     fun onStartInput(connection: InputConnection?, info: EditorInfo?, keepLayer: Boolean = false) {
+        // 滑删预览未收尾就切编辑器：先在旧连接上恢复文本，预览不残留不误删
+        cancelSlideDelete(notify = false)
         inputConnection = connection
         editorInfo = info
         engine.reset()
@@ -731,6 +738,7 @@ class InputController(
      * 保留组词/分段/表达式/层，不重置引擎。
      */
     fun onRestartInput(connection: InputConnection?, info: EditorInfo?) {
+        cancelSlideDelete(notify = false)
         inputConnection = connection
         editorInfo = info
         val previous = lastEditorCategory
@@ -802,6 +810,8 @@ class InputController(
     // OTP 词边界 / 翻译自动外发门 / 语音门都在那一份里）。
 
     fun onFinishInput() {
+        // 键盘隐藏 / 结束输入：滑删预览先恢复，不带走任何文字
+        cancelSlideDelete(notify = false)
         directDigitRun = ""
         lastEditorCategory = null
         searchRestoreLetterMode = null
@@ -836,6 +846,18 @@ class InputController(
         newSelStart: Int = -1,
         newSelEnd: Int = -1,
     ) {
+        // 删除滑轨预览期间：渲染触发的选区回调全部忽略（宽限内）；
+        // 宽限外宿主把预览区取消（点到别处）说明预览文字已作为普通文本
+        // 留在原地，会话作废——绝不能再「恢复」吸收的文字造成重复
+        val slideSession = slideDeleteSession
+        if (slideSession != null) {
+            if (clock() < suppressSelectionResetUntil) return
+            if (composingStart < 0 && composingEnd < 0 && slideSession.regionTouched) {
+                slideDeleteSession = null
+            } else {
+                return
+            }
+        }
         // 逐字选词上屏后由我们自己 setComposingText 留下未选完的拼音；
         // 紧随其后的 commit 选区回调不应把它清掉。
         // 宽限只护住仍有组词的逐字选词回调；组词已空说明是真实移走，不吞
@@ -1027,6 +1049,8 @@ class InputController(
     // ------------------------------------------------------------ 按键
 
     fun onKey(key: KeySpec) {
+        // 滑删预览未收尾时任何按键先取消预览恢复文本，再处理按键
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         // 一开始打下一个词，联想展示立即让位给引擎候选
         if (key.type == KeyType.CHARACTER || key.type == KeyType.T9_DIGIT ||
             key.type == KeyType.LANGUAGE
@@ -1081,6 +1105,249 @@ class InputController(
         if (key.type == KeyType.BACKSPACE) onBackspace()
     }
 
+    // ------------------------------------------------------------ 删除滑轨
+
+    /**
+     * 一次删除滑轨会话（长按删除键出滑轨、左拖预览、松手删除）。
+     *
+     * 预览原理：待删文字被放进 composing 区并标红 + 删除线，
+     * 光标停在预览区起点（即删除点），与参考帧一致：
+     * - 待删部分在组词内：预览区 = 保留组词 + 红字组词尾；
+     * - 待删超出组词：已上屏尾巴先被「吸收」进预览区
+     *   （[absorbed] 记录吸收的原文，取消时原样恢复）；
+     * - 松手提交 = 清空预览区（吸收部分随之真正删除），
+     *   组词内删除则恢复原组词后逐字退格让引擎同步；
+     * - 取消 / 切层 / 键盘隐藏 = 渲染回 0 字，文本一字不差恢复。
+     *
+     * [committedBefore] 为 null 表示宿主取不到光标前文本（降级）：
+     * 不做预览，只按字数在松手时删除。
+     */
+    private class SlideDeleteSession(
+        val composingText: String,
+        val committedBefore: String?,
+        val maxCount: Int,
+    ) {
+        var currentCount: Int = 0
+        var absorbed: String = ""
+        var regionTouched: Boolean = false
+        val degraded: Boolean get() = committedBefore == null
+    }
+
+    private var slideDeleteSession: SlideDeleteSession? = null
+
+    /** 删除滑轨会话是否进行中（服务 / 视图据此防串扰） */
+    val slideDeleteActive: Boolean get() = slideDeleteSession != null
+
+    /**
+     * 预览文字样式（红字 + 删除线）。单测 JVM 里 SpannableString 是桩、
+     * 构造后文本丢失，故做成可注入（与 [clock] 同套路），测试注入恒等函数。
+     */
+    internal var slidePreviewStyler: (String, Int) -> CharSequence = { text, deleteStart ->
+        if (deleteStart >= text.length) {
+            text
+        } else {
+            SpannableString(text).apply {
+                // SPAN_COMPOSING：宿主结束组词时自动摘掉样式，不残留红字删除线
+                val flags = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or Spanned.SPAN_COMPOSING
+                setSpan(ForegroundColorSpan(SLIDE_PREVIEW_RED), deleteStart, text.length, flags)
+                setSpan(StrikethroughSpan(), deleteStart, text.length, flags)
+            }
+        }
+    }
+
+    /**
+     * 长按删除键时开启滑轨会话。
+     *
+     * @return 拖满滑轨可删的字数（已按光标前实际文本封顶）；
+     *   -1 = 不启用滑删（密码 / OTP / 数字敏感框、拆解 / 表达式组词、
+     *   有选中文本、光标前无字可删等），调用方回落原长按连删。
+     */
+    fun beginSlideDelete(): Int {
+        slideDeleteSession?.let { return it.maxCount }
+        // 密码 / OTP / 数字敏感框不启用：预览会把敏感文本标红展示，
+        // 且数字框的逐格回跳语义与整段删除冲突，保留原长按连删
+        if (passwordEditor || otpEditor || numberLikeEditor || numericPasswordEditor) return -1
+        // 拆解选词 / 表达式 / pending @ 的组词结构复杂，滑删不接管
+        if (segmentSelection != null || expression != null || hasPendingAtSign()) return -1
+        val connection = inputConnection ?: return -1
+        val selected = runCatching { connection.getSelectedText(0) }.getOrNull()
+        if (!selected.isNullOrEmpty()) return -1
+        val composingText = engine.composing.toString()
+        val before = runCatching {
+            connection.getTextBeforeCursor(SLIDE_CAPTURE_CHARS, 0)?.toString()
+        }.getOrNull()
+        associationWords = emptyList()
+        invalidateDoubleSpace()
+        if (before == null) {
+            // 宿主取不到文本：降级按字数删、不预览
+            slideDeleteSession = SlideDeleteSession(
+                composingText,
+                null,
+                DeleteSlideMath.MAX_SLIDE_DELETE_COUNT,
+            )
+            return DeleteSlideMath.MAX_SLIDE_DELETE_COUNT
+        }
+        // 光标前文本通常包含组词尾巴；不包含时（个别宿主光标在组词起点）
+        // 把整段当已上屏，组词单独算，两边尾巴仍是待删序列的后缀
+        val committed = if (composingText.isNotEmpty() && before.endsWith(composingText)) {
+            before.dropLast(composingText.length)
+        } else {
+            before
+        }
+        val available = graphemeCountCapped(committed, DeleteSlideMath.MAX_SLIDE_DELETE_COUNT) +
+            graphemeCountCapped(composingText, DeleteSlideMath.MAX_SLIDE_DELETE_COUNT)
+        if (available <= 0) return -1
+        val maxCount = minOf(DeleteSlideMath.MAX_SLIDE_DELETE_COUNT, available)
+        slideDeleteSession = SlideDeleteSession(composingText, committed, maxCount)
+        return maxCount
+    }
+
+    /**
+     * 滑块移动时更新待删字数预览（右滑回即减少，渲染回更短的红字区）。
+     *
+     * @return 实际生效的待删字数（已按会话上限封顶）
+     */
+    fun updateSlideDelete(count: Int): Int {
+        val session = slideDeleteSession ?: return 0
+        val applied = count.coerceIn(0, session.maxCount)
+        if (!session.degraded) renderSlidePreview(session, applied)
+        session.currentCount = applied
+        return applied
+    }
+
+    /** 松手：真正删除预览的 [count] 个字（0 = 等同取消，一字不删） */
+    fun commitSlideDelete(count: Int) {
+        val session = slideDeleteSession ?: return
+        val applied = count.coerceIn(0, session.maxCount)
+        if (applied <= 0) {
+            cancelSlideDelete()
+            return
+        }
+        val connection = inputConnection
+        val composingGraphemes =
+            graphemeCountCapped(session.composingText, DeleteSlideMath.MAX_SLIDE_DELETE_COUNT)
+        if (session.degraded) {
+            slideDeleteSession = null
+            if (applied <= composingGraphemes) {
+                repeat(applied) { dispatch(EngineKey.Backspace) }
+            } else {
+                if (session.composingText.isNotEmpty()) {
+                    engine.reset()
+                    connection?.setComposingText("", CURSOR_AT_END)
+                    connection?.finishComposingText()
+                }
+                repeat(applied - composingGraphemes) { deleteBackward() }
+            }
+        } else {
+            renderSlidePreview(session, applied)
+            slideDeleteSession = null
+            if (applied <= composingGraphemes) {
+                // 预览区是「保留组词 + 红字组词尾」：恢复原组词后逐字退格，
+                // 引擎状态与宿主文本同步推进，不留残影
+                connection?.setComposingText(session.composingText, CURSOR_AT_END)
+                repeat(applied) { dispatch(EngineKey.Backspace) }
+                if (engine.composing.isEmpty()) connection?.finishComposingText()
+            } else {
+                // 红字区 = 已吸收的已上屏尾 + 全部组词：清空预览区即完成删除
+                connection?.setComposingText("", CURSOR_AT_END)
+                connection?.finishComposingText()
+                engine.reset()
+            }
+        }
+        directDigitRun = ""
+        associationWords = emptyList()
+        invalidateDoubleSpace()
+        suppressSelectionResetUntil = clock() + SLIDE_SELECTION_GRACE_MS
+        notifyStateChanged()
+    }
+
+    /**
+     * 取消滑删（手势取消 / 切层 / 键盘隐藏 / 滑回原点松手）：
+     * 预览渲染回 0 字，吸收的已上屏尾与组词一字不差恢复，不误删。
+     */
+    fun cancelSlideDelete(notify: Boolean = true) {
+        val session = slideDeleteSession ?: return
+        slideDeleteSession = null
+        if (!session.degraded && session.regionTouched) {
+            renderSlidePreview(session, 0)
+        }
+        suppressSelectionResetUntil = clock() + SLIDE_SELECTION_GRACE_MS
+        if (notify) notifyStateChanged()
+    }
+
+    /** 把宿主预览区渲染成「待删 [count] 字」的状态（见 [SlideDeleteSession]） */
+    private fun renderSlidePreview(session: SlideDeleteSession, count: Int) {
+        val connection = inputConnection ?: return
+        val committed = session.committedBefore ?: return
+        if (count == session.currentCount) return
+        val composingGraphemes =
+            graphemeCountCapped(session.composingText, DeleteSlideMath.MAX_SLIDE_DELETE_COUNT)
+        val composingDelete = minOf(count, composingGraphemes)
+        val committedDelete = count - composingDelete
+        val keptComposing = session.composingText.dropLast(
+            graphemeTailLength(session.composingText, composingDelete),
+        )
+        val absorbedNew = committed.takeLast(graphemeTailLength(committed, committedDelete))
+        val deleteText = absorbedNew + session.composingText.takeLast(
+            graphemeTailLength(session.composingText, composingDelete),
+        )
+        val regionText = keptComposing + deleteText
+        // 本次渲染触发的选区回调（commitText 清区间的 -1 等）不能把会话打断
+        suppressSelectionResetUntil = clock() + SLIDE_SELECTION_GRACE_MS
+        connection.beginBatchEdit()
+        try {
+            if (absorbedNew != session.absorbed) {
+                // 先把上次吸收的已上屏尾恢复成普通文本（commitText 替换整个
+                // 预览区），再吸收新的尾巴。两者都是已上屏文本的后缀，
+                // 删掉新尾巴的长度即与目标状态精确对齐（变长变短都成立）
+                connection.commitText(session.absorbed, CURSOR_AT_END)
+                if (absorbedNew.isNotEmpty()) {
+                    connection.deleteSurroundingText(absorbedNew.length, 0)
+                }
+                session.absorbed = absorbedNew
+            }
+            if (regionText.isEmpty()) {
+                connection.setComposingText("", CURSOR_AT_END)
+                connection.finishComposingText()
+                session.regionTouched = false
+            } else {
+                connection.setComposingText(
+                    slidePreviewStyler(regionText, keptComposing.length),
+                    // 有红字时光标停在预览区起点（删除点），与参考帧一致；
+                    // 渲染回 0 字时光标回组词末尾
+                    if (deleteText.isEmpty()) CURSOR_AT_END else 0,
+                )
+                session.regionTouched = true
+            }
+        } finally {
+            connection.endBatchEdit()
+        }
+        session.currentCount = count
+    }
+
+    /** [text] 末尾 [count] 个字素簇的 UTF-16 长度（滑删按字素簇计字） */
+    private fun graphemeTailLength(text: String, count: Int): Int {
+        if (count <= 0 || text.isEmpty()) return 0
+        var end = text.length
+        var remaining = count
+        while (remaining > 0 && end > 0) {
+            end -= lastGraphemeLength(text.substring(0, end)).coerceAtLeast(1)
+            remaining--
+        }
+        return text.length - end
+    }
+
+    /** [text] 的字素簇数（最多数到 [cap]，滑删封顶后不必数全） */
+    private fun graphemeCountCapped(text: String, cap: Int): Int {
+        var end = text.length
+        var count = 0
+        while (end > 0 && count < cap) {
+            end -= lastGraphemeLength(text.substring(0, end)).coerceAtLeast(1)
+            count++
+        }
+        return count
+    }
+
     /**
      * 语音等**外部输入**写入前调用：丢弃当前组词（不把拼音当文本上屏）。
      *
@@ -1088,6 +1355,7 @@ class InputController(
      * 目的：避免“zhongguo + 你好”这类残留。
      */
     fun discardComposition() {
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         directDigitRun = ""
         val connection = inputConnection
         val hadComposition = segmentSelection != null || expression != null ||
@@ -1117,6 +1385,8 @@ class InputController(
     }
 
     fun pickCandidate(index: Int) {
+        // 另一根手指点候选时滑删预览先恢复，候选上屏不与预览区打架
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         // 按最近一次渲染的快照下标执行，不重建：用户点的是看到的第 N 个
         val actions = if (snapshotCandidates != null) snapshotActions
         else { candidates; snapshotActions }
@@ -1500,6 +1770,7 @@ class InputController(
 
     /** 光标左右移动（工具栏 / 空格键滑动），delta 为 -1 / +1，steps 为连续移动的字符数 */
     fun moveCursor(delta: Int, steps: Int = 1) {
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         directDigitRun = ""
         val connection = inputConnection ?: return
         if (delta == 0 || steps <= 0) return
@@ -1524,6 +1795,7 @@ class InputController(
      * 3. 前一个字符
      */
     fun onBackspace() {
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         // 联想词正显示时退格直接删字、同时收起联想，不吃首按
         // （旧行为先只收联想，用户以为删了其实没删）。
         associationWords = emptyList()
@@ -2449,6 +2721,8 @@ class InputController(
             requestedMode
         }
         if (mode == newMode) return
+        // 切层前滑删预览先恢复（正常手势下触摸锁定不会走到这里，防程序化切层）
+        cancelSlideDelete(notify = false)
         directDigitRun = ""
         invalidateDoubleSpace()
         if (segmentSelection != null) commitSegmentMixed()
@@ -2543,6 +2817,7 @@ class InputController(
      * @return 是否全部成功上屏（失败时会记日志，不抛异常）
      */
     fun commitText(text: CharSequence): Boolean {
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
         directDigitRun = ""
         val connection = inputConnection ?: return false
         val value = text.toString()
@@ -2856,6 +3131,15 @@ class InputController(
 
         /** 逐字选词后忽略「选区取消 composing」回调的时间窗 */
         const val SELECTION_RESET_GRACE_MS = 400L
+
+        /** 删除滑轨开启时抓取的光标前文本长度（48 字素簇的最长尾巴也够用） */
+        const val SLIDE_CAPTURE_CHARS = 1024
+
+        /** 删除滑轨预览红字色（深浅宿主背景上都可辨） */
+        const val SLIDE_PREVIEW_RED = 0xFFE5484D.toInt()
+
+        /** 滑轨渲染触发的选区回调宽限：期间的 -1 回调不打断会话 */
+        const val SLIDE_SELECTION_GRACE_MS = 200L
         const val TAG = "BoardIme"
 
         /** 常见印度系 virama / linker 码点（连字整簇删除用） */

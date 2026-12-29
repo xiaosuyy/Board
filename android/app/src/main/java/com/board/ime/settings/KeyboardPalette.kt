@@ -47,6 +47,12 @@ data class PaletteColors(
      * 点更多时圆形底座延展与主条融合为连续功能栏（分离⇄融合动画）。
      */
     val floatingModule: Boolean = false,
+    /** 字母键小写显示（雾灰）：Shift / 大写锁定时仍显示大写 */
+    val lowercaseLetters: Boolean = false,
+    /** 空格用中文「空格」标签（雾灰，含英文层）；回车仍用图标/动作名 */
+    val chineseSpaceLabel: Boolean = false,
+    /** 键帽柔和投影 + 弱玻璃高光边（雾灰扁平干净）；false 沿用默认投影/描边 */
+    val softKeyShadow: Boolean = false,
 )
 
 /**
@@ -71,6 +77,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
     INKGOLD("墨金", "炭灰 · 琥珀"),
     CAPSULE("粉白胶囊", "胶囊键帽 · 粉白"),
     WHITE_CAPSULE("白胶囊", "胶囊键帽 · 白蓝"),
+    MIST_GRAY("雾灰", "灰蓝底 · 白键帽"),
     // 旧条目仅作兼容解析：已映射为「标准 + 悬浮胶囊开关」，设置页不再展示
     FLOATING_MODULE("悬浮模块", "分离悬浮 · 融合展开"),
     ;
@@ -87,6 +94,7 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             INKGOLD -> if (isDark) DARK_INKGOLD else LIGHT_INKGOLD
             CAPSULE -> return if (isDark) DARK_CAPSULE else LIGHT_CAPSULE
             WHITE_CAPSULE -> return if (isDark) DARK_WHITE_CAPSULE else LIGHT_WHITE_CAPSULE
+            MIST_GRAY -> return if (isDark) DARK_MIST_GRAY else LIGHT_MIST_GRAY
             FLOATING_MODULE -> return if (isDark) DARK_FLOATING else LIGHT_FLOATING
         }
         return table.resolve(isDark)
@@ -226,6 +234,66 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             toolbarCapsuleBackground = c(0xFF53667F),
             useHandwrittenFont = false,
             useKittyMoreIcon = false,
+        )
+
+        // 雾灰：浅灰蓝底板 + 白色小圆角键帽 + 灰色功能键，小写字母、
+        // 空格中文标签、回车图标，扁平干净。空格走普通键
+        // 白色、123 / 符号 / 中EN / 回车走功能键灰，不设 bottomKey*；
+        // 候选栏 / 工具栏与底板同色，子面板用白色面，与键帽同质感。
+        // 与悬浮胶囊 / 拟物琴键正交：模块面由 panelSurface（白）派生。
+        private val LIGHT_MIST_GRAY = PaletteColors(
+            keyboardBackground = c(0xFFD6DAE0),
+            keyBackground = c(0xFFFFFFFF),
+            keyPressedBackground = c(0xFFE6EAF0),
+            functionKeyBackground = c(0xFFB9BFC9),
+            functionKeyPressedBackground = c(0xFFA7AEBB),
+            keyText = c(0xFF1F2328),
+            functionKeyText = c(0xFF22262D),
+            accent = c(0xFF1D6FF2),
+            accentText = c(0xFFFFFFFF),
+            divider = c(0xFFC0C6D0),
+            panelBackground = c(0xFFD6DAE0),
+            toolbarBackground = c(0xFFD6DAE0),
+            candidateText = c(0xFF1F2328),
+            candidateMutedText = c(0xFF4C545F),
+            candidateSelectedBackground = c(0xFFFFFFFF),
+            candidateSelectedText = c(0xFF1663D9),
+            panelSurface = c(0xFFFFFFFF),
+            panelSurfacePressed = c(0xFFE6EAF0),
+            iconColor = c(0xFF363D47),
+            keyCornerRadiusDp = 7f,
+            lowercaseLetters = true,
+            chineseSpaceLabel = true,
+            softKeyShadow = true,
+        )
+        // 深色雾灰：照用户截图——纯黑底板（候选栏同黑）、字母键中灰、
+        // 功能键更深灰、白字；空格走字母键中灰、123/符号/中EN/回车
+        // 走功能键深灰。强调蓝提亮配深字保对比度；
+        // 小写 / 中文空格标签 / 柔影与浅色一致。
+        private val DARK_MIST_GRAY = PaletteColors(
+            keyboardBackground = c(0xFF000000),
+            keyBackground = c(0xFF555555),
+            keyPressedBackground = c(0xFF666666),
+            functionKeyBackground = c(0xFF2C2C2C),
+            functionKeyPressedBackground = c(0xFF3A3A3A),
+            keyText = c(0xFFFFFFFF),
+            functionKeyText = c(0xFFF2F2F2),
+            accent = c(0xFF5B93FF),
+            accentText = c(0xFF0A1428),
+            divider = c(0xFF333333),
+            panelBackground = c(0xFF000000),
+            toolbarBackground = c(0xFF000000),
+            candidateText = c(0xFFFFFFFF),
+            candidateMutedText = c(0xFFB8B8B8),
+            candidateSelectedBackground = c(0xFF555555),
+            candidateSelectedText = c(0xFFD6E6FF),
+            panelSurface = c(0xFF2C2C2C),
+            panelSurfacePressed = c(0xFF3A3A3A),
+            iconColor = c(0xFFF2F2F2),
+            keyCornerRadiusDp = 7f,
+            lowercaseLetters = true,
+            chineseSpaceLabel = true,
+            softKeyShadow = true,
         )
 
         // 悬浮模块·液态玻璃：底/键帽/文字与正常默认键盘一致，

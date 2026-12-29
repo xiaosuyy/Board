@@ -372,7 +372,7 @@ class BoardSettingsActivity : AppCompatActivity() {
 
     /** 首页搜索别名：用户按功能词找设置（主题/头像/高亮都在外观里） */
     private fun searchAliases(section: SettingsSection): String = when (section) {
-        SettingsSection.APPEARANCE -> "主题配色粉白胶囊白胶囊深色浅色头像更多图标首个候选高亮颜色圆角字号"
+        SettingsSection.APPEARANCE -> "主题配色粉白胶囊白胶囊悬浮胶囊拟物琴键合成器深色浅色头像更多图标首个候选高亮颜色圆角字号"
         SettingsSection.ACCOUNT -> "头像登录同步WebDAV账号"
         SettingsSection.INPUT -> "拼音双拼模糊音联想简繁"
         SettingsSection.KEYBOARD -> "布局九键日语键盘切换"

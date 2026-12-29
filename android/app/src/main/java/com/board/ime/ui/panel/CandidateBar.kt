@@ -86,15 +86,46 @@ class CandidateBar @JvmOverloads constructor(
         invalidate()
     }
 
-    /** 简洁模式：不显示拼音 pill、候选无选中色、候选之间无分割线 */
+    /** 简洁模式：不显示拼音 pill、候选无选中色、无分割线，悬浮更多圆钮完全消失 */
     var minimal: Boolean = false
         private set
 
     fun setMinimal(value: Boolean) {
         if (minimal == value) return
         minimal = value
+        moreTouching = false
+        updateRowPadding()
         lastRenderedKey = null
         renderInternal()
+        invalidate()
+    }
+
+    /** 悬浮主条满宽左缘：简洁模式无更多圆钮，主条收拢到面板左内缩 */
+    private fun fullMainLeftPx(): Float =
+        if (minimal) {
+            FloatingModuleGeometry.INSET_X_DP * resources.displayMetrics.density
+        } else {
+            FloatingModuleGeometry.mainBarLeftPx(
+                width.toFloat(), height.toFloat(), resources.displayMetrics.density,
+            )
+        }
+
+    /** 行首内边距：悬浮非简洁让出圆钮+间距，简洁不留空位 */
+    private fun updateRowPadding() {
+        val floatingReserve = if (theme.floatingModule && !minimal) {
+            kotlin.math.round(
+                FloatingModuleGeometry.circleDiameterPx(
+                    theme.topPanelHeight.toFloat(), resources.displayMetrics.density,
+                ) + FloatingModuleGeometry.GAP_DP * resources.displayMetrics.density,
+            ).toInt()
+        } else 0
+        row.setPadding(
+            theme.panelHorizontalPadding + floatingReserve,
+            0,
+            theme.panelHorizontalPadding + actionWidthPx +
+                (8f * resources.displayMetrics.density).toInt(),
+            0,
+        )
     }
 
     /**
@@ -197,16 +228,10 @@ class CandidateBar @JvmOverloads constructor(
     // ---- 悬浮模块主条窄⇄宽（待机窄胶囊 → 输入展开候选栏）----
     private val barAnimator = FloatingBarAnimator(
         owner = this,
-        fullLeftPx = {
-            FloatingModuleGeometry.mainBarLeftPx(
-                width.toFloat(), height.toFloat(), resources.displayMetrics.density,
-            )
-        },
+        fullLeftPx = { fullMainLeftPx() },
         onProgress = { progress, narrowLeft ->
             if (theme.floatingModule && narrowLeft.isFinite()) {
-                val fullLeft = FloatingModuleGeometry.mainBarLeftPx(
-                    width.toFloat(), height.toFloat(), resources.displayMetrics.density,
-                )
+                val fullLeft = fullMainLeftPx()
                 // 候选随胶囊展开从右侧滑入落位，与表面左缘同一进度
                 row.translationX = (narrowLeft - fullLeft) * (1f - progress)
                 row.alpha = 0.35f + 0.65f * progress
@@ -530,23 +555,9 @@ class CandidateBar @JvmOverloads constructor(
         painter.kittyMoreIcon = theme.useKittyMoreIcon
         painter.darkMode = theme.isDark
         setBackgroundColor(Color.TRANSPARENT)
-        // 悬浮模块：行首让出圆形更多钮+间距，首个候选不被圆钮遮挡；
+        // 悬浮模块：行首让出圆形更多钮+间距（简洁模式无圆钮不让）；
         // 横滚裁剪在主条内（见 drawFloating），候选不会滑到圆钮下
-        val floatingReserve = if (theme.floatingModule) {
-            kotlin.math.round(
-                FloatingModuleGeometry.circleDiameterPx(
-                    theme.topPanelHeight.toFloat(), resources.displayMetrics.density,
-                ) + FloatingModuleGeometry.GAP_DP * resources.displayMetrics.density,
-            ).toInt()
-        } else 0
-        row.setPadding(
-            theme.panelHorizontalPadding + floatingReserve,
-            0,
-            // 末候选尾 padding 额外 8dp，滑到尾不贴展开箭头/渐隐区
-            theme.panelHorizontalPadding + actionWidthPx +
-                (8f * resources.displayMetrics.density).toInt(),
-            0,
-        )
+        updateRowPadding()
 
         selectedBackground = GradientDrawable().apply {
             setColor(theme.candidateSelectedBackground)
@@ -943,9 +954,13 @@ class CandidateBar @JvmOverloads constructor(
         val surface = theme.floatingModuleSurface
         // 展开/收窄动画中主条左缘由进度驱动：待机窄胶囊靠右，
         // 输入时向左展开为候选栏宽，结束输入反向收窄
-        val mainLeft = FloatingModuleGeometry.separatedMainLeftPx(
-            currentMainLeftPx(), width.toFloat(), height.toFloat(), density,
-        )
+        val mainLeft = if (minimal) {
+            FloatingModuleGeometry.INSET_X_DP * density
+        } else {
+            FloatingModuleGeometry.separatedMainLeftPx(
+                currentMainLeftPx(), width.toFloat(), height.toFloat(), density,
+            )
+        }
         val mainRight = FloatingModuleGeometry.mainBarRightPx(
             width.toFloat(), height.toFloat(), density,
         )
@@ -960,23 +975,25 @@ class CandidateBar @JvmOverloads constructor(
             surface, theme.isDark, density, glass = theme.floatingModule,
             faceOut = capsuleFaceRect,
         )
-        // 圆形更多钮（按下缩放反馈）
+        // 圆形更多钮（按下缩放反馈）；简洁模式完全不画
         val circleLeft = FloatingModuleGeometry.circleLeftPx(
             width.toFloat(), height.toFloat(), density,
         )
         val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
         val scale = if (moreTouching) 0.92f else 1f
         val shrink = circleD * (1f - scale) / 2f
-        capsuleRect.set(
-            scrollX + circleLeft + shrink,
-            FloatingModuleGeometry.INSET_Y_DP * density + shrink,
-            scrollX + circleLeft + circleD - shrink,
-            height - FloatingModuleGeometry.INSET_Y_DP * density - shrink,
-        )
-        com.board.ime.ui.CapsuleSurface.draw(
-            canvas, capsuleRect, capsuleRect.height() / 2f,
-            surface, theme.isDark, density, glass = theme.floatingModule,
-        )
+        if (!minimal) {
+            capsuleRect.set(
+                scrollX + circleLeft + shrink,
+                FloatingModuleGeometry.INSET_Y_DP * density + shrink,
+                scrollX + circleLeft + circleD - shrink,
+                height - FloatingModuleGeometry.INSET_Y_DP * density - shrink,
+            )
+            com.board.ime.ui.CapsuleSurface.draw(
+                canvas, capsuleRect, capsuleRect.height() / 2f,
+                surface, theme.isDark, density, glass = theme.floatingModule,
+            )
+        }
 
         val showChevron = candidates.isNotEmpty() || expanded
         val stripRight = scrollX + mainRight
@@ -1024,7 +1041,8 @@ class CandidateBar @JvmOverloads constructor(
                 theme.toolIconSize, icon, chevronColor,
             )
         }
-        // 更多图标居圆钮中心，按下随底座缩；头像开关开时与工具栏一致显示头像
+        // 更多图标居圆钮中心；简洁模式图标/头像完全不画
+        if (minimal) return
         val moreSize = theme.toolIconSize * if (moreTouching) 0.88f else 1f
         val bmp = avatar
         if (avatarAsMoreIcon && bmp != null) {
@@ -1075,7 +1093,7 @@ class CandidateBar @JvmOverloads constructor(
             val insetY = FloatingModuleGeometry.INSET_Y_DP * density
             // 圆形更多钮（含与主条间距带左半）：按下/松手都必须落在钮内，
             // 滑出即取消，滑到键盘区松手不误触发
-            val inCircle = ev.x >= 0f &&
+            val inCircle = !minimal && ev.x >= 0f &&
                 ev.x <= circleLeft + circleD + FloatingModuleGeometry.GAP_DP * density / 2f &&
                 ev.y >= insetY && ev.y <= height - insetY
             val wasMoreTouching = moreTouching

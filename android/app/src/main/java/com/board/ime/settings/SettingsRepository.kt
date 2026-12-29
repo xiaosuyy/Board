@@ -168,6 +168,11 @@ class SettingsRepository(context: Context) {
         }.getOrDefault(false)
         set(value) = prefs.edit().putBoolean(KEY_FLOATING_CAPSULE, value).apply()
 
+    /** 拟物琴键开关（与配色主题、悬浮胶囊正交，任意皮肤可开） */
+    var pianoKeys: Boolean
+        get() = runCatching { prefs.getBoolean(KEY_PIANO_KEYS, false) }.getOrDefault(false)
+        set(value) = prefs.edit().putBoolean(KEY_PIANO_KEYS, value).apply()
+
     fun appearance(): AppearanceConfig {
         val colors = HashMap<AppearanceColor, Int>()
         AppearanceColor.entries.forEach { target ->
@@ -201,6 +206,7 @@ class SettingsRepository(context: Context) {
             radii,
             keyboardBackgroundAlpha = backgroundAlpha,
             floatingCapsule = floatingCapsule,
+            pianoKeys = pianoKeys,
         )
     }
 
@@ -248,6 +254,7 @@ class SettingsRepository(context: Context) {
             remove(KEY_KEYBOARD_BLUR_STRENGTH)
             remove(KEY_PALETTE)
             remove(KEY_FLOATING_CAPSULE)
+            remove(KEY_PIANO_KEYS)
         }.apply()
     }
 
@@ -270,6 +277,7 @@ class SettingsRepository(context: Context) {
 
         private const val KEY_PALETTE = "palette"
         private const val KEY_FLOATING_CAPSULE = "floating_capsule"
+        private const val KEY_PIANO_KEYS = "piano_keys"
         private const val KEY_KEYBOARD_BACKGROUND_ALPHA = "keyboard_background_alpha"
         private const val KEY_KEYBOARD_BLUR_STRENGTH = "keyboard_blur_strength"
         private const val KEY_LEVEL = "height_level"

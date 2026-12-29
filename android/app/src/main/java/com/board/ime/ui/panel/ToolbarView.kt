@@ -99,9 +99,8 @@ class ToolbarView @JvmOverloads constructor(
     }
 
     /**
-     * 简洁模式：待机时只显示低调「更多」出口 + 最右「收起键盘」，隐藏工具。
-     * 更多必须保留：日语 / 九键 / 密码英文下没有 v+空格工具箱，
-     * 隐藏更多等于简洁模式自锁、键盘内无路退出。
+     * 简洁模式：待机时只显示最右「收起键盘」，「更多」与工具完全隐藏
+     * （不画图标、不留热区、不占位）。退出简洁模式走 v+空格工具箱或设置。
      */
     private var minimal = false
 
@@ -177,12 +176,12 @@ class ToolbarView @JvmOverloads constructor(
         invalidate()
     }
 
-    /** 简洁模式：true 时待机只显示低调「更多」+「收起键盘」 */
+    /** 简洁模式：true 时待机只显示「收起键盘」，更多完全消失 */
     fun setMinimal(value: Boolean) {
         if (minimal == value) return
         minimal = value
         contentDescription = if (value) {
-            "更多（简洁模式出口），收起键盘"
+            "收起键盘"
         } else {
             "更多，工具栏，收起键盘"
         }
@@ -335,8 +334,10 @@ class ToolbarView @JvmOverloads constructor(
             )
             val circleD = FloatingModuleGeometry.circleDiameterPx(height.toFloat(), density)
             val insetY = FloatingModuleGeometry.INSET_Y_DP * density
-            fixedActions += Action.OPEN_MORE
-            fixedBounds += RectF(circleLeft, insetY, circleLeft + circleD, height - insetY)
+            if (!minimal) {
+                fixedActions += Action.OPEN_MORE
+                fixedBounds += RectF(circleLeft, insetY, circleLeft + circleD, height - insetY)
+            }
             val mainRight = FloatingModuleGeometry.mainBarRightPx(
                 width.toFloat(), height.toFloat(), density,
             )
@@ -369,10 +370,8 @@ class ToolbarView @JvmOverloads constructor(
             return
         }
 
-        // 简洁模式：保留低调「更多」出口（左）+「收起键盘」（右），只隐藏工具
+        // 简洁模式：只留「收起键盘」（右），更多不画、不留热区、不占位
         if (minimal) {
-            fixedActions += Action.OPEN_MORE
-            fixedBounds += RectF(side, top, side + hit, bottom)
             val right = width - side - hit
             fixedActions += Action.COLLAPSE_KEYBOARD
             fixedBounds += RectF(right, top, right + hit, bottom)
@@ -453,17 +452,7 @@ class ToolbarView @JvmOverloads constructor(
                     // 悬浮圆钮按下：图标随底座一起缩到 88%
                     if (theme.floatingModule && pressed == action) base * 0.88f else base
                 } else theme.toolIconSize
-                // 简洁模式的更多出口低调显示（降透明度），但热区不变、随时可退
-                val iconColor = if (minimal && action == Action.OPEN_MORE) {
-                    android.graphics.Color.argb(
-                        (android.graphics.Color.alpha(theme.iconColor) * 0.45f).toInt(),
-                        android.graphics.Color.red(theme.iconColor),
-                        android.graphics.Color.green(theme.iconColor),
-                        android.graphics.Color.blue(theme.iconColor),
-                    )
-                } else {
-                    theme.iconColor
-                }
+                val iconColor = theme.iconColor
                 drawToolIcon(canvas, rect.centerX(), rect.centerY(), iconSize, icon, iconColor, pressed = pressed == action)
             }
         }
@@ -538,6 +527,8 @@ class ToolbarView @JvmOverloads constructor(
                 canvas, capsuleRect, capsuleRect.height() / 2f,
                 capsuleColor, theme.isDark, density, glass = theme.floatingModule,
             )
+            // 简洁模式：左侧更多圆钮完全不画，主条窄胶囊靠右只包收起
+            if (minimal) return
             val circleLeft = FloatingModuleGeometry.circleLeftPx(
                 width.toFloat(), height.toFloat(), density,
             )

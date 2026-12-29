@@ -124,6 +124,12 @@ data class KeyboardTheme(
     val useHandwrittenFont: Boolean = false,
     /** 「更多」入口专属形象（仅粉白胶囊） */
     val useKittyMoreIcon: Boolean = false,
+    /** 字母键小写显示（雾灰）；Shift / 大写锁定时仍大写 */
+    val lowercaseLetters: Boolean = false,
+    /** 空格用中文「空格」标签（雾灰，含英文层） */
+    val chineseSpaceLabel: Boolean = false,
+    /** 键帽柔和投影 + 弱高光边（雾灰扁平） */
+    val softKeyShadow: Boolean = false,
     /**
      * 悬浮胶囊形态（设置开关，与皮肤正交）：主条与圆形更多钮分离，
      * 展开时融合。旧「悬浮模块」皮肤已映射为标准皮肤 + 此开关。
@@ -135,6 +141,12 @@ data class KeyboardTheme(
      * 80% 只透模块本身；不借其它皮肤颜色，避免串色。
      */
     @param:ColorInt val floatingModuleSurface: Int = 0,
+    /**
+     * 拟物琴键形态（设置开关，与皮肤/悬浮胶囊正交）：键盘区换合成器
+     * 面板渲染，皮肤配色让位给拟物银白（深色为深灰铝）；顶栏候选/
+     * 工具逻辑不变，材质随本主题的面板色走。
+     */
+    val pianoKeys: Boolean = false,
 ) {
     /**
      * 键盘背景板（tray）圆角：粉白胶囊皮肤背景板方角铺满（半径 0，
@@ -201,6 +213,7 @@ data class KeyboardTheme(
             // 悬浮胶囊开关与皮肤正交；旧悬浮模块条目直传时仍按开处理（兼容）
             val floatingModule = appearance.floatingCapsule ||
                 palette == KeyboardPalette.FLOATING_MODULE
+            val pianoKeys = appearance.pianoKeys
 
             val base = KeyboardTheme(
                 isDark = isDark,
@@ -361,7 +374,11 @@ data class KeyboardTheme(
                 paletteKeyCornerRadiusPx = paletteColors?.keyCornerRadiusDp?.times(density),
                 useHandwrittenFont = paletteColors?.useHandwrittenFont ?: false,
                 useKittyMoreIcon = paletteColors?.useKittyMoreIcon ?: false,
+                lowercaseLetters = paletteColors?.lowercaseLetters ?: false,
+                chineseSpaceLabel = paletteColors?.chineseSpaceLabel ?: false,
+                softKeyShadow = paletteColors?.softKeyShadow ?: false,
                 floatingModule = floatingModule,
+                pianoKeys = pianoKeys,
                 floatingModuleSurface = moduleSurface(
                     paletteColors?.toolbarCapsuleBackground
                         ?: color(
@@ -466,6 +483,55 @@ data class KeyboardTheme(
             //   改为只缩放模块面色 alpha（圆钮/主条玻璃面及其同族的
             //   panelSurface 面），默认 0.97 时几乎无变化，拖低模块变透、
             //   托盘与按键保持实心。
+            if (pianoKeys) {
+                // 拟物琴键：皮肤与自定义颜色全部让位给合成器面板配色
+                // （银白铝 / 深灰铝），只保留几何高度/间距；手写字体与
+                // 胶囊面关闭，键帽由 KeyboardView 拟物分支绘制。
+                val panel = if (isDark) 0xFF3A3D42.toInt() else 0xFFE8E9EB.toInt()
+                val panelText = if (isDark) 0xFFF0F1F3.toInt() else 0xFF232527.toInt()
+                return copy(
+                    keyboardBackground = panel,
+                    keyBackground = if (isDark) 0xFF4A4D52.toInt() else 0xFFF7F7F5.toInt(),
+                    keyPressedBackground = if (isDark) 0xFF5A5D62.toInt() else 0xFFE2E3E5.toInt(),
+                    functionKeyBackground = if (isDark) 0xFF43464B.toInt() else 0xFFECECEE.toInt(),
+                    functionKeyPressedBackground = if (isDark) 0xFF54575C.toInt() else 0xFFDCDDDF.toInt(),
+                    keyText = panelText,
+                    functionKeyText = panelText,
+                    accent = 0xFFD8402E.toInt(),
+                    accentText = 0xFFFFFFFF.toInt(),
+                    divider = if (isDark) 0xFF26282C.toInt() else 0xFFC9CACD.toInt(),
+                    panelBackground = panel,
+                    toolbarBackground = panel,
+                    candidateText = panelText,
+                    candidateMutedText = if (isDark) 0xFFB9BCC1.toInt() else 0xFF6E7073.toInt(),
+                    candidateSelectedBackground = if (isDark) 0xFF26282C.toInt() else 0xFF232527.toInt(),
+                    candidateSelectedText = 0xFFFFFFFF.toInt(),
+                    panelSurface = if (isDark) 0xFF2E3034.toInt() else 0xFFF2F2F0.toInt(),
+                    panelSurfacePressed = if (isDark) 0xFF3E4045.toInt() else 0xFFE0E1E3.toInt(),
+                    iconColor = panelText,
+                    bottomKeyBackground = null,
+                    bottomKeyPressedBackground = null,
+                    bottomKeyText = null,
+                    toolbarCapsuleBackground = null,
+                    useHandwrittenFont = false,
+                    // 琴键键面是自己的拟物语言：小写 / 中文空格标签 / 雾灰柔影不带入
+                    lowercaseLetters = false,
+                    chineseSpaceLabel = false,
+                    softKeyShadow = false,
+                    floatingModuleSurface = moduleSurface(panel),
+                    keyHeight = keyHeight * geometry.heightFactor,
+                    keyGapHorizontal = if (geometry.hasCustomGap && safeGapDp != null) {
+                        safeGapDp * density
+                    } else {
+                        keyGapHorizontal
+                    },
+                    keyGapVertical = if (geometry.hasCustomGap && safeGapDp != null) {
+                        safeGapDp * density
+                    } else {
+                        keyGapVertical
+                    },
+                )
+            }
             val backgroundAlpha = if (appearance.keyboardBackgroundAlpha.isFinite()) {
                 appearance.keyboardBackgroundAlpha.coerceIn(0f, 1f)
             } else {

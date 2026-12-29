@@ -14,6 +14,7 @@ import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import com.board.ime.engine.InputMode
+import com.board.ime.keyboard.DeleteSlideMath
 import com.board.ime.keyboard.KeyRow
 import com.board.ime.keyboard.KeySpec
 import com.board.ime.keyboard.KeyType
@@ -70,6 +71,23 @@ class KeyboardView @JvmOverloads constructor(
 
         /** 长按空格后松开：停止录音并提交识别结果 */
         fun onSpaceVoiceRelease()
+
+        /**
+         * 长按删除键开启删除滑轨。
+         *
+         * @return 拖满滑轨可删的字数；-1 = 当前不启用滑删
+         *   （密码 / OTP / 数字框、搜索态等），视图回落原长按连删
+         */
+        fun onDeleteSlideBegin(): Int = -1
+
+        /** 滑块移动：待删字数预览更新（右滑回即减少） */
+        fun onDeleteSlideUpdate(count: Int) {}
+
+        /** 滑块松手：真正删除预览的 [count] 个字（0 = 不删） */
+        fun onDeleteSlideCommit(count: Int) {}
+
+        /** 滑删取消（手势取消 / 切层 / 键盘隐藏）：恢复预览，一字不删 */
+        fun onDeleteSlideCancel() {}
     }
 
     var listener: OnKeyboardActionListener? = null
@@ -83,6 +101,16 @@ class KeyboardView @JvmOverloads constructor(
     var keyboardLayout: KeyboardLayout = KeyboardLayouts.letters
         set(value) {
             if (field === value) return
+            // 切层时滑删预览先恢复（回弹阶段已提交，只收视觉不打断）。
+            // 数字 / 符号层布局每次刷新都重建新实例：同构布局不算切层，
+            // 否则状态刷新会把进行中的滑轨误取消
+            if ((deleteSlidePhase == DeleteSlidePhase.ARMED ||
+                    deleteSlidePhase == DeleteSlidePhase.SLIDING) &&
+                !sameLayoutShape(field, value)
+            ) {
+                cancelDeleteSlide()
+                deleteSlideTouchDone = true
+            }
             field = value
             clearKeyPressAnims()
             requestLayout()
@@ -161,6 +189,10 @@ class KeyboardView @JvmOverloads constructor(
 
     private val keys = ArrayList<KeySpec>()
     private val bounds = ArrayList<RectF>()
+    /** 每键所在行（拟物琴键黑/白键判定用） */
+    private val keyRows = ArrayList<Int>()
+    /** 拟物琴键网格格子（与 keys 同序，面板分隔线用） */
+    private val pianoCells = ArrayList<RectF>()
 
     /** 合并块的外接矩形：stackId → 整块范围（数字盘左侧 - * # / 九键左侧 ，。？ 连成一块） */
     private val stackRects = HashMap<Int, RectF>()
@@ -178,6 +210,66 @@ class KeyboardView @JvmOverloads constructor(
     /** 按下时绑定的键：布局中途变化下标错位时仍提交按下键 */
     private var pressedKey: KeySpec? = null
     private var longPressFired = false
+
+    // ---- 删除滑轨 ----
+    /**
+     * 删除滑轨阶段：
+     * - ARMED：长按删除键已触发、滑轨已出现、滑块在原位，宽限期内
+     *   左拖进滑删；宽限期满仍未拖则取消会话、回落长按连删；
+     * - SLIDING：已越过拖动阈值，滑块跟手、待删预览实时更新；
+     * - REBOUND：松手后滑块回弹到原位，随后整行恢复。
+     */
+    private enum class DeleteSlidePhase { NONE, ARMED, SLIDING, REBOUND }
+
+    private var deleteSlidePhase = DeleteSlidePhase.NONE
+    /** 滑轨所在行（删除键所在行整行变形） */
+    private var deleteSlideRow = -1
+    private var deleteSlideKeyIndex = -1
+    /** 拖满滑轨可删字数（宿主按可删文本封顶后回传） */
+    private var deleteSlideMaxCount = 0
+    private var deleteSlideCount = 0
+    /** 本次是否真的拖过（拖回原点松手 = 不删；从未拖过松手 = 删一字） */
+    private var deleteSlideDragged = false
+    /** 滑块中心 x（跟手位置，已夹在滑轨行程内） */
+    private var deleteSlideSliderCenterX = 0f
+    /** 拖动原点 x（按下点左移一个阈值，滑块激活时不跳位） */
+    private var deleteSlideDragOriginX = 0f
+    /** 滑块原位中心 x（删除键中心）与可走行程 */
+    private var deleteSlideHomeCenterX = 0f
+    private var deleteSlideTravelPx = 0f
+    /** 滑轨出现动画进度 0..1（淡入 + 滑块轻微放大） */
+    private var deleteSlideAppear = 0f
+    private var deleteSlideAppearStartMs = 0L
+    /** 回弹动画起点（松手时滑块中心）与开始时间 */
+    private var deleteSlideReboundFromX = 0f
+    private var deleteSlideReboundStartMs = 0L
+    private var deleteSlideFramePosted = false
+    /**
+     * 滑删已提交 / 取消后闩锁整段触摸（rollover 剩下的手指抬起前
+     * 不换键、不提交），与 [spaceVoiceCancelled] 同套路。
+     */
+    private var deleteSlideTouchDone = false
+    private val deleteSlideTrackRect = RectF()
+    private val deleteSlideSliderRect = RectF()
+    private val deleteSlideClipPath = Path()
+
+    /** 宽限期满未拖：取消滑轨会话、回落长按连删 */
+    private val deleteSlideGraceRunnable = Runnable {
+        if (deleteSlidePhase != DeleteSlidePhase.ARMED) return@Runnable
+        val index = deleteSlideKeyIndex
+        val key = keys.getOrNull(index)
+        endDeleteSlideVisual()
+        listener?.onDeleteSlideCancel()
+        if (key != null && key.type == KeyType.BACKSPACE && pressedIndex == index) {
+            startBackspaceRepeat(key)
+        }
+        invalidate()
+    }
+
+    private val deleteSlideFrame = Runnable {
+        deleteSlideFramePosted = false
+        stepDeleteSlideAnim()
+    }
 
     /**
      * 粉白胶囊皮肤的按键动画：按下 70ms 缩到 0.96 + 粉色过渡，松手 150ms
@@ -203,7 +295,30 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     /** 胶囊皮肤判定：带底行专属色的皮肤（粉白胶囊） */
-    private val capsuleSkin: Boolean get() = theme.toolbarCapsuleBackground != null
+    private val capsuleSkin: Boolean get() = theme.toolbarCapsuleBackground != null && !theme.pianoKeys
+
+    // ---- 拟物琴键 ----
+    /** 拟物顶部两行（显示屏+旋钮 / 走带行）额外高度，面板内容区需同步补齐防跳高 */
+    val pianoExtraHeightPx: Int
+        get() = if (theme.pianoKeys) dp(PIANO_HEADER_DP + PIANO_TRANSPORT_DP).toInt() else 0
+
+    private var pianoContentOverride: Int? = null
+    private val pianoNotes = ArrayDeque<Pair<Int, Long>>()
+    private var pianoParamShown: com.board.ime.sound.PianoSynth.Param? = null
+    private var pianoParamShownAt = 0L
+    private var pianoKnobIndex = -1
+    private var pianoKnobStartY = 0f
+    private var pianoKnobStartValue = 0
+    private var pianoTransportPressed = -1
+    private var speakerPoints: FloatArray? = null
+    private var speakerPointsKey = 0L
+    private val pianoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pianoStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val pianoRect = RectF()
+    private val pianoRect2 = RectF()
 
     private fun startKeyPressAnim(index: Int, pressed: Boolean) {
         if (!capsuleSkin || index < 0) return
@@ -469,7 +584,12 @@ class KeyboardView @JvmOverloads constructor(
         if (!hasLongPressAction(key)) return@Runnable
         longPressFired = true
         if (key.type == KeyType.BACKSPACE) {
-            startBackspaceRepeat(key)
+            // 先问宿主能不能滑删：能则整行变滑轨（滑块在原位），
+            // 宽限期内左拖进滑删、期满未拖回落连删；不能（密码 / OTP /
+            // 数字框 / 搜索态等）保持原长按连删，一点不变
+            if (!beginDeleteSlide(pressedIndex)) {
+                startBackspaceRepeat(key)
+            }
         } else {
             if (key.type == KeyType.SPACE) spaceVoiceActive = true
             listener?.onKeyLongPress(key)
@@ -484,7 +604,15 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     fun applyTheme(theme: KeyboardTheme) {
+        // 主题切换时滑删预览先恢复（回弹阶段已提交，不打断）
+        if (deleteSlidePhase == DeleteSlidePhase.ARMED ||
+            deleteSlidePhase == DeleteSlidePhase.SLIDING
+        ) {
+            cancelDeleteSlide()
+            deleteSlideTouchDone = true
+        }
         clearKeyPressAnims()
+        if (theme.pianoKeys) com.board.ime.sound.PianoSynth.init(context)
         this.theme = theme
         // 粉白胶囊手写字体：未就绪先系统字体画首帧，就绪后刷新（不卡首帧）
         textPaint.typeface = CapsuleFont.resolve(
@@ -542,7 +670,7 @@ class KeyboardView @JvmOverloads constructor(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val rowCount = keyboardLayout.rowCount.coerceAtLeast(0)
         val metrics = resolvedMetrics()
-        val desiredHeight = metrics.keyboardHeightPx(rowCount)
+        val desiredHeight = metrics.keyboardHeightPx(rowCount) + pianoExtraHeightPx
 
         setMeasuredDimension(
             resolveSize(suggestedMinimumWidth, widthMeasureSpec),
@@ -552,12 +680,22 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        // 旋转 / 分屏改变尺寸时滑轨几何失效：取消滑删恢复预览
+        if ((w != oldw || h != oldh) &&
+            (deleteSlidePhase == DeleteSlidePhase.ARMED ||
+                deleteSlidePhase == DeleteSlidePhase.SLIDING)
+        ) {
+            cancelDeleteSlide()
+            deleteSlideTouchDone = true
+        }
         rebuildKeyBounds()
     }
 
     private fun rebuildKeyBounds() {
         keys.clear()
         bounds.clear()
+        keyRows.clear()
+        pianoCells.clear()
         hitBounds.clear()
         stackRects.clear()
 
@@ -577,7 +715,7 @@ class KeyboardView @JvmOverloads constructor(
             val unit = contentWidth / row.unitsWith()
             if (unit <= 0f) return@forEachIndexed
 
-            val top = metrics.paddingVerticalPx +
+            val top = pianoExtraHeightPx + metrics.paddingVerticalPx +
                 rowIndex * (metrics.keyHeightPx + metrics.keyGapVerticalPx)
             var cursor = padH + row.leadingPadUnits * unit
 
@@ -588,6 +726,11 @@ class KeyboardView @JvmOverloads constructor(
                 val rect = RectF(left, top, right, top + metrics.keyHeightPx)
                 keys += key
                 bounds += rect
+                keyRows += rowIndex
+                pianoCells += RectF(
+                    cursor, top - metrics.keyGapVerticalPx / 2f,
+                    cursor + width, top + metrics.keyHeightPx + metrics.keyGapVerticalPx / 2f,
+                )
                 hitBounds += RectF(
                     rect.left - expandX,
                     rect.top - expandY,
@@ -628,14 +771,21 @@ class KeyboardView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val radius = resolvedMetrics().cornerRadiusPx
+        if (theme.pianoKeys) drawPianoPanel(canvas)
 
         // 合并块先画整块底色 / 分隔线，再按普通流程画每格的文字
-        if (stackRects.isNotEmpty()) drawStackBackgrounds(canvas, radius)
+        if (stackRects.isNotEmpty() && !theme.pianoKeys) drawStackBackgrounds(canvas, radius)
 
         for (index in keys.indices) {
             val key = keys[index]
             val rect = bounds[index]
             if (rect.width() <= 0f) continue
+            // 删除滑轨期间整行变形：该行原键不画，滑轨在循环后统一画
+            if (deleteSlidePhase != DeleteSlidePhase.NONE &&
+                keyRows.getOrNull(index) == deleteSlideRow
+            ) {
+                continue
+            }
 
             // 按下反馈：普通主题瞬时放大 1.05；粉白胶囊走动画 amount
             // （按下缩到 0.96 + 粉色过渡，松手回弹过冲），动画中的键即使
@@ -644,6 +794,7 @@ class KeyboardView @JvmOverloads constructor(
             val animAmount = if (capsuleSkin) keyPressAnims[index]?.amount else null
             val scale = when {
                 animAmount != null -> 1f - (1f - CAPSULE_PRESSED_SCALE) * animAmount
+                pressed && theme.pianoKeys -> 0.94f
                 pressed -> PRESSED_SCALE
                 else -> 1f
             }
@@ -659,7 +810,10 @@ class KeyboardView @JvmOverloads constructor(
                 0f
             }
             var contentRect = rect
-            if (key.stackId == 0) {
+            if (theme.pianoKeys) {
+                drawPianoKeyCap(canvas, index, key, rect, pressed)
+                pianoContentOverride = pianoContentColorFor(index, key, pressed)
+            } else if (key.stackId == 0) {
                 if (capsuleSkin) {
                     val faceColor = if (animAmount != null) {
                         blendColor(
@@ -675,21 +829,47 @@ class KeyboardView @JvmOverloads constructor(
                 } else {
                     // 先画一层向下偏移的柔和投影，再画键面（按下时不画投影，模拟键被压下去）
                     if (!pressed) {
-                        keyShadowPaint.color = if (theme.isDark) {
-                            Color.argb(70, 0, 0, 0)
+                        if (theme.softKeyShadow) {
+                            // 雾灰：两层柔影（远淡近实），白键帽浮在灰蓝底板上
+                            keyShadowPaint.color = if (theme.isDark) {
+                                Color.argb(52, 0, 0, 0)
+                            } else {
+                                Color.argb(26, 40, 52, 72)
+                            }
+                            keyShadowRect.set(
+                                rect.left, rect.top + dp(2.5f),
+                                rect.right, rect.bottom + dp(2.5f),
+                            )
+                            canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
+                            keyShadowPaint.color = if (theme.isDark) {
+                                Color.argb(64, 0, 0, 0)
+                            } else {
+                                Color.argb(34, 40, 52, 72)
+                            }
+                            keyShadowRect.set(
+                                rect.left, rect.top + dp(1f),
+                                rect.right, rect.bottom + dp(1f),
+                            )
+                            canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
                         } else {
-                            Color.argb(36, 30, 40, 60)
+                            keyShadowPaint.color = if (theme.isDark) {
+                                Color.argb(70, 0, 0, 0)
+                            } else {
+                                Color.argb(36, 30, 40, 60)
+                            }
+                            keyShadowRect.set(rect.left, rect.top + radius * 0.10f, rect.right, rect.bottom + radius * 0.10f)
+                            canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
                         }
-                        keyShadowRect.set(rect.left, rect.top + radius * 0.10f, rect.right, rect.bottom + radius * 0.10f)
-                        canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
                     }
                     keyPaint.color = backgroundColorFor(key, pressed = pressed)
                     canvas.drawRoundRect(rect, radius, radius, keyPaint)
-                    // Liquid Glass 边缘高光：键帽描一圈极淡的高光边，模拟玻璃 rim
-                    rimPaint.color = if (theme.isDark) {
-                        Color.argb(46, 255, 255, 255)
-                    } else {
-                        Color.argb(120, 255, 255, 255)
+                    // Liquid Glass 边缘高光：键帽描一圈极淡的高光边，模拟玻璃 rim；
+                    // 雾灰扁平干净，高光边减弱
+                    rimPaint.color = when {
+                        theme.softKeyShadow && theme.isDark -> Color.argb(28, 255, 255, 255)
+                        theme.softKeyShadow -> Color.argb(64, 255, 255, 255)
+                        theme.isDark -> Color.argb(46, 255, 255, 255)
+                        else -> Color.argb(120, 255, 255, 255)
                     }
                     canvas.drawRoundRect(rect, radius, radius, rimPaint)
                 }
@@ -721,12 +901,356 @@ class KeyboardView @JvmOverloads constructor(
                 }
             }
             drawKeyContent(canvas, key, contentRect)
+            pianoContentOverride = null
             if (scale != 1f) canvas.restore()
         }
 
+        drawDeleteSlideTrack(canvas, radius)
         drawKeyPreviewPopup(canvas, radius)
     }
 
+
+    // ---------------------------------------------------------------- 拟物琴键绘制
+
+    /** 黑键判定：字母层第二行（ASDFGHJKL）/ 123 与符号层第二行符号，像钢琴黑键 */
+    private fun isPianoBlackKey(index: Int, key: KeySpec): Boolean {
+        if (keyRows.getOrNull(index) != 1) return false
+        // 九键/数字九宫格整排白键，不套黑键行（列宽不同，黑白会乱）
+        if (keyboardLayout.ignoresFunctionKeyRatio) return false
+        return key.type == KeyType.CHARACTER || key.type == KeyType.SYMBOL
+    }
+
+    private fun pianoContentColorFor(index: Int, key: KeySpec, pressed: Boolean): Int = when {
+        key.type == KeyType.SHIFT && (shiftActive || capsLock) -> Color.WHITE
+        key.type == KeyType.ENTER && enterLabel != null -> Color.WHITE
+        isPianoBlackKey(index, key) -> Color.WHITE
+        else -> if (theme.isDark) Color.rgb(0x1E, 0x20, 0x22) else Color.rgb(0x2A, 0x2A, 0x2C)
+    }
+
+    private fun pianoPanelColor(): Int =
+        if (theme.isDark) Color.rgb(0x3A, 0x3D, 0x42) else Color.rgb(0xE9, 0xEA, 0xEC)
+
+    private fun pianoGridColor(): Int =
+        if (theme.isDark) Color.argb(120, 0x1E, 0x20, 0x24) else Color.argb(110, 0x9A, 0x9C, 0xA0)
+
+    /**
+     * 拟物面板：银白铝外框 + 网格分隔线 + 显示屏/旋钮行 + 走带行。
+     * 扬声器孔点阵缓存坐标，不逐帧重算；其余为少量圆/线绘制。
+     */
+    private fun drawPianoPanel(canvas: Canvas) {
+        val inset = dp(4f)
+        pianoRect.set(inset, dp(2f), width - inset, height - dp(4f))
+        pianoPaint.color = pianoPanelColor()
+        canvas.drawRoundRect(pianoRect, dp(14f), dp(14f), pianoPaint)
+        pianoStroke.color = pianoGridColor()
+        pianoStroke.strokeWidth = dp(1f)
+        canvas.drawRoundRect(pianoRect, dp(14f), dp(14f), pianoStroke)
+
+        // 按键网格分隔线：横线贯通整幅（第二行左右留白也有格子），
+        // 竖线按第一行列位贯通按键区，像合成器面板的整幅网格
+        pianoStroke.color = pianoGridColor()
+        val rowTops = sortedSetOf<Float>()
+        var keysTop = Float.MAX_VALUE
+        var keysBottom = 0f
+        for (cell in pianoCells) {
+            rowTops += cell.top
+            keysTop = minOf(keysTop, cell.top)
+            keysBottom = maxOf(keysBottom, cell.bottom)
+            canvas.drawLine(cell.left, cell.top, cell.left, cell.bottom, pianoStroke)
+        }
+        for (top in rowTops) {
+            canvas.drawLine(pianoRect.left, top, pianoRect.right, top, pianoStroke)
+        }
+        if (keysBottom > keysTop) {
+            canvas.drawLine(pianoRect.left, keysBottom, pianoRect.right, keysBottom, pianoStroke)
+            val firstRow = pianoCells.filter { it.top == keysTop }
+            for (cell in firstRow) {
+                canvas.drawLine(cell.left, keysTop, cell.left, keysBottom, pianoStroke)
+            }
+            firstRow.lastOrNull()?.let {
+                canvas.drawLine(it.right, keysTop, it.right, keysBottom, pianoStroke)
+            }
+        }
+
+        drawPianoHeader(canvas)
+        drawPianoTransport(canvas)
+    }
+
+    private fun pianoHeaderRect(): RectF {
+        val inset = dp(4f)
+        return RectF(inset, dp(2f), width - inset, dp(2f) + dp(PIANO_HEADER_DP))
+    }
+
+    private fun pianoTransportRect(): RectF {
+        val inset = dp(4f)
+        val top = dp(2f) + dp(PIANO_HEADER_DP)
+        return RectF(inset, top, width - inset, top + dp(PIANO_TRANSPORT_DP))
+    }
+
+    private fun drawPianoHeader(canvas: Canvas) {
+        val header = pianoHeaderRect()
+        val displayW = header.width() * 0.40f
+        // 显示屏：黑底 + 五线谱 + 音符 / 参数数字
+        pianoRect.set(header.left + dp(6f), header.top + dp(6f), header.left + displayW, header.bottom - dp(6f))
+        pianoPaint.color = Color.rgb(0x0B, 0x0B, 0x0D)
+        canvas.drawRoundRect(pianoRect, dp(4f), dp(4f), pianoPaint)
+        val now = android.os.SystemClock.uptimeMillis()
+        val param = pianoParamShown?.takeIf { now - pianoParamShownAt < 1800 }
+        if (param != null) {
+            val value = com.board.ime.sound.PianoSynth.value(param)
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = pianoParamColor(param)
+            textPaint.textSize = dp(9f)
+            canvas.drawText(param.label, pianoRect.left + dp(8f), pianoRect.top + dp(14f), textPaint)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = dp(26f)
+            canvas.drawText(
+                value.toString(), pianoRect.right - dp(10f),
+                pianoRect.centerY() + dp(10f), textPaint,
+            )
+            textPaint.textAlign = Paint.Align.CENTER
+            // 参数条
+            val fraction = (value - param.min).toFloat() / (param.max - param.min)
+            pianoPaint.color = Color.argb(70, 255, 255, 255)
+            canvas.drawRoundRect(
+                pianoRect.left + dp(8f), pianoRect.bottom - dp(10f),
+                pianoRect.right - dp(10f), pianoRect.bottom - dp(7f), dp(2f), dp(2f), pianoPaint,
+            )
+            pianoPaint.color = pianoParamColor(param)
+            canvas.drawRoundRect(
+                pianoRect.left + dp(8f), pianoRect.bottom - dp(10f),
+                pianoRect.left + dp(8f) + (pianoRect.width() - dp(18f)) * fraction,
+                pianoRect.bottom - dp(7f), dp(2f), dp(2f), pianoPaint,
+            )
+        } else {
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = Color.argb(200, 255, 255, 255)
+            textPaint.textSize = dp(8f)
+            canvas.drawText("KEYS", pianoRect.left + dp(8f), pianoRect.top + dp(12f), textPaint)
+            textPaint.textAlign = Paint.Align.CENTER
+            // 五线谱横线
+            pianoStroke.color = Color.argb(90, 255, 255, 255)
+            pianoStroke.strokeWidth = dp(0.8f)
+            val staffTop = pianoRect.top + dp(16f)
+            val staffGap = (pianoRect.height() - dp(24f)) / 4f
+            for (i in 0..4) {
+                val y = staffTop + i * staffGap
+                canvas.drawLine(pianoRect.left + dp(6f), y, pianoRect.right - dp(6f), y, pianoStroke)
+            }
+            // 最近弹过的音符（白描边音符涂鸦，随按键跳动，旧的淡出）
+            while (pianoNotes.isNotEmpty() && now - pianoNotes.first().second > 4000) {
+                pianoNotes.removeFirst()
+            }
+            pianoNotes.forEachIndexed { i, (midi, at) ->
+                val age = (now - at) / 4000f
+                val alpha = ((1f - age) * 235).toInt().coerceIn(40, 235)
+                val x = pianoRect.left + dp(18f) + i * dp(22f)
+                if (x > pianoRect.right - dp(12f)) return@forEachIndexed
+                val frac = com.board.ime.sound.PianoNotes.staffFraction(midi)
+                val y = staffTop + (1f - frac) * staffGap * 4f
+                pianoStroke.color = Color.argb(alpha, 255, 255, 255)
+                pianoStroke.strokeWidth = dp(1.4f)
+                pianoRect2.set(x - dp(4.5f), y - dp(3.2f), x + dp(4.5f), y + dp(3.2f))
+                canvas.save()
+                canvas.rotate(-18f, x, y)
+                canvas.drawOval(pianoRect2, pianoStroke)
+                canvas.restore()
+                canvas.drawLine(x + dp(4.2f), y - dp(1f), x + dp(4.2f), y - dp(13f), pianoStroke)
+                canvas.drawLine(x + dp(4.2f), y - dp(13f), x + dp(8.5f), y - dp(9.5f), pianoStroke)
+            }
+        }
+
+        // 4 个旋钮格：深蓝/棕黄/灰/红，同心圆凹槽 + 指示点
+        val knobAreaLeft = header.left + displayW + dp(4f)
+        val cellW = (header.right - knobAreaLeft) / 4f
+        val params = com.board.ime.sound.PianoSynth.Param.entries
+        for (i in 0..3) {
+            val cellLeft = knobAreaLeft + i * cellW
+            pianoStroke.color = pianoGridColor()
+            pianoStroke.strokeWidth = dp(1f)
+            canvas.drawLine(cellLeft, header.top, cellLeft, header.bottom, pianoStroke)
+            val cx = cellLeft + cellW / 2f
+            val cy = header.centerY()
+            val outerR = min(cellW, header.height()) * 0.40f
+            // 凹槽同心圆
+            pianoPaint.color = if (theme.isDark) Color.rgb(0x2E, 0x30, 0x34) else Color.rgb(0xDD, 0xDE, 0xE0)
+            canvas.drawCircle(cx, cy, outerR, pianoPaint)
+            pianoStroke.color = pianoGridColor()
+            canvas.drawCircle(cx, cy, outerR, pianoStroke)
+            canvas.drawCircle(cx, cy, outerR * 0.78f, pianoStroke)
+            // 彩色旋钮
+            val pressed = pianoKnobIndex == i
+            val knobR = outerR * if (pressed) 0.52f else 0.56f
+            pianoPaint.color = Color.argb(60, 0, 0, 0)
+            canvas.drawCircle(cx, cy + dp(1.6f), knobR, pianoPaint)
+            pianoPaint.color = pianoKnobColor(i)
+            canvas.drawCircle(cx, cy, knobR, pianoPaint)
+            pianoStroke.color = Color.argb(70, 0, 0, 0)
+            canvas.drawCircle(cx, cy, knobR, pianoStroke)
+            // 指示点（按参数值转角）
+            val param = params[i]
+            val fraction = (com.board.ime.sound.PianoSynth.value(param) - param.min).toFloat() /
+                (param.max - param.min)
+            val angle = Math.toRadians(-225.0 + fraction * 270.0)
+            val dotR = knobR * 0.68f
+            pianoPaint.color = Color.WHITE
+            canvas.drawCircle(
+                cx + (kotlin.math.cos(angle) * dotR).toFloat(),
+                cy + (kotlin.math.sin(angle) * dotR).toFloat(),
+                dp(2f), pianoPaint,
+            )
+        }
+    }
+
+    private fun pianoKnobColor(index: Int): Int = when (index) {
+        0 -> Color.rgb(0x2B, 0x3A, 0x8F)
+        1 -> Color.rgb(0xB9, 0x8A, 0x4A)
+        2 -> Color.rgb(0x8A, 0x8D, 0x90)
+        else -> Color.rgb(0xD8, 0x40, 0x2E)
+    }
+
+    private fun pianoParamColor(param: com.board.ime.sound.PianoSynth.Param): Int = when (param) {
+        com.board.ime.sound.PianoSynth.Param.TONE -> Color.rgb(0x5B, 0x8C, 0xFF)
+        com.board.ime.sound.PianoSynth.Param.PITCH -> Color.rgb(0xE0, 0xB0, 0x60)
+        com.board.ime.sound.PianoSynth.Param.VOLUME -> Color.rgb(0xE8, 0xE9, 0xEB)
+        com.board.ime.sound.PianoSynth.Param.TEMPO -> Color.rgb(0xFF, 0x3B, 0x30)
+    }
+
+    /** 走带行：● ▶ ■ 1 2 3 4 白圆键 + 扬声器孔阵 */
+    private fun drawPianoTransport(canvas: Canvas) {
+        val row = pianoTransportRect()
+        pianoStroke.color = pianoGridColor()
+        pianoStroke.strokeWidth = dp(1f)
+        canvas.drawLine(row.left, row.top, row.right, row.top, pianoStroke)
+        canvas.drawLine(row.left, row.bottom, row.right, row.bottom, pianoStroke)
+        val cellW = row.width() / 10f
+        val labels = listOf("", "", "", "1", "2", "3", "4")
+        for (i in 0..6) {
+            val cellLeft = row.left + i * cellW
+            canvas.drawLine(cellLeft, row.top, cellLeft, row.bottom, pianoStroke)
+            val cx = cellLeft + cellW / 2f
+            val cy = row.centerY()
+            val r = min(cellW, row.height()) * 0.38f
+            drawPianoRoundCap(canvas, cx, cy, r, black = false, pressed = pianoTransportPressed == i)
+            when (i) {
+                0 -> {
+                    pianoPaint.color = Color.rgb(0xD8, 0x40, 0x2E)
+                    val dotR = if (com.board.ime.sound.PianoSynth.recording) r * 0.42f else r * 0.30f
+                    canvas.drawCircle(cx, cy, dotR, pianoPaint)
+                }
+                1 -> {
+                    pianoPaint.color = if (com.board.ime.sound.PianoSynth.playing) {
+                        Color.rgb(0xD8, 0x40, 0x2E)
+                    } else {
+                        Color.rgb(0x2A, 0x2A, 0x2C)
+                    }
+                    glyphPath.reset()
+                    glyphPath.moveTo(cx - r * 0.28f, cy - r * 0.42f)
+                    glyphPath.lineTo(cx + r * 0.48f, cy)
+                    glyphPath.lineTo(cx - r * 0.28f, cy + r * 0.42f)
+                    glyphPath.close()
+                    canvas.drawPath(glyphPath, pianoPaint)
+                }
+                2 -> {
+                    pianoPaint.color = Color.rgb(0x2A, 0x2A, 0x2C)
+                    canvas.drawRect(cx - r * 0.32f, cy - r * 0.32f, cx + r * 0.32f, cy + r * 0.32f, pianoPaint)
+                }
+                else -> drawLabel(
+                    canvas, RectF(cx - r, cy - r, cx + r, cy + r), labels[i],
+                    Color.rgb(0x2A, 0x2A, 0x2C), theme.keyTextSize * 0.9f,
+                )
+            }
+        }
+        // 扬声器孔阵（右侧 3 格，点阵坐标缓存）
+        val spkLeft = row.left + 7 * cellW
+        canvas.drawLine(spkLeft, row.top, spkLeft, row.bottom, pianoStroke)
+        val key = (width.toLong() shl 32) or row.height().toInt().toLong()
+        if (speakerPoints == null || speakerPointsKey != key) {
+            speakerPointsKey = key
+            val points = ArrayList<Float>()
+            val gap = dp(5.2f)
+            var y = row.top + dp(7f)
+            while (y < row.bottom - dp(5f)) {
+                var x = spkLeft + dp(9f)
+                while (x < row.right - dp(7f)) {
+                    points += x; points += y
+                    x += gap
+                }
+                y += gap
+            }
+            speakerPoints = points.toFloatArray()
+        }
+        pianoStroke.color = if (theme.isDark) Color.rgb(0x1E, 0x20, 0x24) else Color.rgb(0x3A, 0x3A, 0x3C)
+        pianoStroke.strokeWidth = dp(2.2f)
+        speakerPoints?.let { canvas.drawPoints(it, pianoStroke) }
+    }
+
+    /** 凸起圆形键帽：投影 + 键面 + 细描边 + 顶部高光 */
+    private fun drawPianoRoundCap(canvas: Canvas, cx: Float, cy: Float, r: Float, black: Boolean, pressed: Boolean) {
+        val sink = if (pressed) dp(1.2f) else 0f
+        pianoPaint.color = Color.argb(if (pressed) 40 else 70, 0, 0, 0)
+        canvas.drawCircle(cx, cy + dp(2f), r, pianoPaint)
+        pianoPaint.color = when {
+            black && pressed -> Color.rgb(0x33, 0x33, 0x36)
+            black -> Color.rgb(0x1C, 0x1C, 0x1E)
+            pressed -> Color.rgb(0xE0, 0xE1, 0xE3)
+            theme.isDark -> Color.rgb(0xE8, 0xE9, 0xEB)
+            else -> Color.rgb(0xF7, 0xF7, 0xF5)
+        }
+        canvas.drawCircle(cx, cy + sink, r, pianoPaint)
+        pianoStroke.color = Color.argb(90, 0x60, 0x62, 0x66)
+        pianoStroke.strokeWidth = dp(0.9f)
+        canvas.drawCircle(cx, cy + sink, r, pianoStroke)
+        // 顶部高光弧
+        pianoStroke.color = Color.argb(if (black) 90 else 160, 255, 255, 255)
+        pianoStroke.strokeWidth = dp(1.4f)
+        pianoRect.set(cx - r * 0.72f, cy + sink - r * 0.72f, cx + r * 0.72f, cy + sink + r * 0.72f)
+        canvas.drawArc(pianoRect, 200f, 110f, false, pianoStroke)
+    }
+
+    /** 拟物键帽：单字键圆形、功能/空格/回车横向胶囊，黑白按行 */
+    private fun drawPianoKeyCap(canvas: Canvas, index: Int, key: KeySpec, rect: RectF, pressed: Boolean) {
+        val black = isPianoBlackKey(index, key)
+        val capsule = key.units > 1.05f || key.type == KeyType.SPACE ||
+            key.type == KeyType.SHIFT || key.type == KeyType.BACKSPACE ||
+            key.type == KeyType.ENTER || key.type == KeyType.LANGUAGE ||
+            key.stackId != 0
+        if (!capsule) {
+            val r = min(rect.width(), rect.height()) * 0.44f
+            drawPianoRoundCap(canvas, rect.centerX(), rect.centerY(), r, black, pressed)
+            return
+        }
+        val sink = if (pressed) dp(1.2f) else 0f
+        val capH = rect.height() * 0.82f
+        pianoRect.set(
+            rect.left + dp(2f), rect.centerY() - capH / 2f + sink,
+            rect.right - dp(2f), rect.centerY() + capH / 2f + sink,
+        )
+        pianoPaint.color = Color.argb(if (pressed) 40 else 70, 0, 0, 0)
+        pianoRect2.set(pianoRect.left, pianoRect.top + dp(2f), pianoRect.right, pianoRect.bottom + dp(2f))
+        canvas.drawRoundRect(pianoRect2, capH / 2f, capH / 2f, pianoPaint)
+        pianoPaint.color = when {
+            key.type == KeyType.SHIFT && (shiftActive || capsLock) -> theme.accent
+            key.type == KeyType.ENTER && enterLabel != null -> theme.accent
+            black -> Color.rgb(0x1C, 0x1C, 0x1E)
+            pressed -> Color.rgb(0xE0, 0xE1, 0xE3)
+            theme.isDark -> Color.rgb(0xE8, 0xE9, 0xEB)
+            else -> Color.rgb(0xF7, 0xF7, 0xF5)
+        }
+        canvas.drawRoundRect(pianoRect, capH / 2f, capH / 2f, pianoPaint)
+        pianoStroke.color = Color.argb(90, 0x60, 0x62, 0x66)
+        pianoStroke.strokeWidth = dp(0.9f)
+        canvas.drawRoundRect(pianoRect, capH / 2f, capH / 2f, pianoStroke)
+    }
+
+    /** 按键落下时显示屏记一个音符 */
+    private fun pianoNoteOn(key: KeySpec) {
+        if (!theme.pianoKeys) return
+        val midi = com.board.ime.sound.PianoNotes.midiFor(key)
+        pianoNotes.addLast(midi to android.os.SystemClock.uptimeMillis())
+        while (pianoNotes.size > 9) pianoNotes.removeFirst()
+        invalidate()
+    }
 
     /** 粉白胶囊静止厚度（px）：约 3dp，键高太矮时按比例收，避免键面被吃掉 */
     private fun capsuleRestDepth(rect: RectF): Float =
@@ -760,6 +1284,14 @@ class KeyboardView @JvmOverloads constructor(
 
     /** 投影/高光遍时把内容色统一换色，其余时候原样 */
     private fun contentColor(color: Int): Int = when {
+        pianoContentOverride != null -> {
+            val override = pianoContentOverride!!
+            if (Color.alpha(color) < 255) {
+                Color.argb(Color.alpha(color), Color.red(override), Color.green(override), Color.blue(override))
+            } else {
+                override
+            }
+        }
         capsuleContentShadowPass -> capsuleContentShadowColor()
         glassContentHighlightPass ->
             Color.argb(if (theme.isDark) 110 else 140, 255, 255, 255)
@@ -862,7 +1394,11 @@ class KeyboardView @JvmOverloads constructor(
         if (top < 0f) top = 0f
         popupRect.set(left, top, left + popupW, top + popupH)
 
-        keyPaint.color = theme.keyBackground
+        keyPaint.color = if (theme.pianoKeys && isPianoBlackKey(pressedIndex, key)) {
+            Color.rgb(0x1C, 0x1C, 0x1E)
+        } else {
+            theme.keyBackground
+        }
         canvas.drawRoundRect(popupRect, radius * 1.4f, radius * 1.4f, keyPaint)
         rimPaint.color = if (theme.isDark) {
             Color.argb(90, 255, 255, 255)
@@ -870,7 +1406,11 @@ class KeyboardView @JvmOverloads constructor(
             Color.argb(170, 255, 255, 255)
         }
         canvas.drawRoundRect(popupRect, radius * 1.4f, radius * 1.4f, rimPaint)
-        drawLabel(canvas, popupRect, label, theme.keyText, theme.keyTextSize * 1.7f)
+        drawLabel(
+            canvas, popupRect, label,
+            if (theme.pianoKeys && isPianoBlackKey(pressedIndex, key)) Color.WHITE else theme.keyText,
+            theme.keyTextSize * 1.7f,
+        )
     }
 
     /**
@@ -1025,7 +1565,8 @@ class KeyboardView @JvmOverloads constructor(
                 )
                 // 键面副标签（第一行数字 / 第二行标点）：右上角小字、主文字色降透明度；
                 // 显示与上屏共用映射：英文半角、日语 ，→、 / 、→・、中文全角
-                key.subLabel?.let { rawSub ->
+                // 拟物琴键键面干净不画副标签（上滑数字/标点功能保留）
+                if (!theme.pianoKeys) key.subLabel?.let { rawSub ->
                     val sub = rawSub.map { ch ->
                         com.board.ime.keyboard.KeyboardLayouts.secondRowPunctFor(
                             ch,
@@ -1114,15 +1655,19 @@ class KeyboardView @JvmOverloads constructor(
                     drawLabel(
                         canvas = canvas,
                         rect = rect,
-                        text = when (keyboardMode) {
+                        text = when {
+                            // 雾灰字母层空格用中文「空格」；123 / 符号层仍显示
+                            // 背后语言名作模式指示，不丢功能信息
+                            theme.chineseSpaceLabel && keyboardMode.isLetterMode -> "空格"
                             // 中文显示「空格」、英文显示「Space」、日文显示「空白」；
                             // 123 / 符号层空格显示背后语言名作模式指示（中文 / English / 日本語），
                             // 数字盘空格是窄侧键，留空
-                            InputMode.CHINESE -> "空格"
-                            InputMode.ENGLISH -> "Space"
-                            InputMode.JAPANESE -> "空白"
-                            InputMode.NUMBER, InputMode.SYMBOL -> letterLanguage.displayName
-                            InputMode.NUMBER_PAD -> ""
+                            keyboardMode == InputMode.CHINESE -> "空格"
+                            keyboardMode == InputMode.ENGLISH -> "Space"
+                            keyboardMode == InputMode.JAPANESE -> "空白"
+                            keyboardMode == InputMode.NUMBER ||
+                                keyboardMode == InputMode.SYMBOL -> letterLanguage.displayName
+                            else -> ""
                         },
                         color = if (capsuleSkin) bottomTextColor() else theme.functionKeyText,
                         size = theme.functionKeyTextSize,
@@ -1130,7 +1675,11 @@ class KeyboardView @JvmOverloads constructor(
                 }
             }
 
-            KeyType.SHIFT -> drawShiftGlyph(canvas, rect, onAccentColor)
+            KeyType.SHIFT -> if (theme.pianoKeys) {
+                drawLabel(canvas, rect, "shift", onAccentColor, theme.functionKeyTextSize)
+            } else {
+                drawShiftGlyph(canvas, rect, onAccentColor)
+            }
             KeyType.BACKSPACE -> drawBackspaceGlyph(canvas, rect, theme.functionKeyText)
             KeyType.ENTER -> {
                 val label = enterLabel
@@ -1143,6 +1692,7 @@ class KeyboardView @JvmOverloads constructor(
                     }
                     drawLabel(canvas, rect, label, labelColor, theme.functionKeyTextSize)
                 } else {
+                    // 无动作标签时回车图标（雾灰同样）；有动作标签时上面已走动作名
                     drawEnterGlyph(canvas, rect, if (capsuleSkin) bottomTextColor() else theme.functionKeyText)
                 }
             }
@@ -1179,11 +1729,13 @@ class KeyboardView @JvmOverloads constructor(
 
     /** 九键数字键：只显示字母组 / 分词居中，不显示数字（不切数字面板就不显示数字） */
     private fun drawT9Digit(canvas: Canvas, key: KeySpec, rect: RectF) {
-        val sub = key.subLabel
-        if (sub.isNullOrEmpty()) {
+        val rawSub = key.subLabel
+        if (rawSub.isNullOrEmpty()) {
             drawLabel(canvas, rect, key.label ?: key.text ?: return, theme.keyText, theme.keyTextSize)
             return
         }
+        // 雾灰九键字母组同样小写（分词等中文标签 lowercase 无影响）
+        val sub = if (theme.lowercaseLetters) rawSub.lowercase() else rawSub
         // 字母组大字居中；4 个字母（PQRS / WXYZ）降一号避免溢出，「分词」两字也稍收一点
         val size = when (sub.length) {
             1 -> theme.keyTextSize
@@ -1218,7 +1770,13 @@ class KeyboardView @JvmOverloads constructor(
 
     private fun characterLabel(key: KeySpec): String {
         val text = key.text ?: return ""
-        return if (text.length == 1 && text[0].isLetter()) text.uppercase() else text
+        if (text.length != 1 || !text[0].isLetter()) return text
+        // 雾灰小写键面；Shift / 大写锁定时显示大写，与实际输入一致
+        return if (theme.lowercaseLetters && !shiftActive && !capsLock) {
+            text.lowercase()
+        } else {
+            text.uppercase()
+        }
     }
 
     private fun drawLabel(canvas: Canvas, rect: RectF, text: String, color: Int, size: Float) {
@@ -1502,6 +2060,7 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!touchEnabled) return false
+        if (theme.pianoKeys && handlePianoTouch(event)) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activePointerId = event.getPointerId(0)
@@ -1513,6 +2072,11 @@ class KeyboardView @JvmOverloads constructor(
                 punctuationSwipeUp.reset()
                 spaceVoiceActive = false
                 spaceVoiceCancelled = false
+                deleteSlideTouchDone = false
+                // 回弹未完就按下新键：收掉回弹视觉，整行立即恢复
+                if (deleteSlidePhase == DeleteSlidePhase.REBOUND) {
+                    endDeleteSlideVisual()
+                }
                 val index = findKeyIndex(event.x, event.y)
                 if (index >= 0) {
                     longPressFired = false
@@ -1528,6 +2092,31 @@ class KeyboardView @JvmOverloads constructor(
                 val touchY = event.getY(moveIndex)
                 // 语音已因滑出取消：闩锁整段触摸，后续移动不再移光标 / 换键
                 if (spaceVoiceCancelled) return true
+                // 滑删已提交 / 取消：闩锁整段触摸，剩余手指不换键
+                if (deleteSlideTouchDone) return true
+                // 删除滑轨进行中：移动全归滑轨（宽限 / 阈值 / 跟手），不换键
+                if (deleteSlidePhase == DeleteSlidePhase.ARMED ||
+                    deleteSlidePhase == DeleteSlidePhase.SLIDING
+                ) {
+                    handleDeleteSlideMove(touchX, touchY)
+                    return true
+                }
+                // 长按删除连删中明显左拖（滑删未启用，如密码框）：停连删并
+                // 闩锁，不滑到字母键上误输入；右 / 下滑走仍走原换键行为
+                if (longPressFired &&
+                    keys.getOrNull(pressedIndex)?.type == KeyType.BACKSPACE
+                ) {
+                    val dragDx = touchX - downX
+                    val dragDy = touchY - downY
+                    if (dragDx < -dp(DELETE_SLIDE_THRESHOLD_DP) &&
+                        -dragDx > kotlin.math.abs(dragDy)
+                    ) {
+                        cancelPendingTouch()
+                        deleteSlideTouchDone = true
+                        setPressedIndex(-1)
+                        return true
+                    }
+                }
                 // 长按空格已进入语音：手指一旦移出空格键就取消，锁定本次触摸不再换键
                 if (spaceVoiceActive) {
                     val idx = findKeyIndex(touchX, touchY)
@@ -1624,7 +2213,8 @@ class KeyboardView @JvmOverloads constructor(
                 // 语音/滑动手势/长按已成立时不抢占，忽略额外手指。
                 val gestureActive = spaceVoiceActive || spaceVoiceCancelled || longPressFired ||
                     spaceCursorDrag.isActive || letterSwipeDown.isActive ||
-                    letterSwipeUp.isActive || punctuationSwipeUp.isActive
+                    letterSwipeUp.isActive || punctuationSwipeUp.isActive ||
+                    deleteSlidePhase != DeleteSlidePhase.NONE || deleteSlideTouchDone
                 if (!gestureActive) {
                     val pointerIndex = event.actionIndex
                     val previous = keys.getOrNull(pressedIndex)
@@ -1666,11 +2256,15 @@ class KeyboardView @JvmOverloads constructor(
                 handlePointerUp(event.x, event.y)
                 // 所有手指都抬起了，语音取消闩锁到此解除
                 spaceVoiceCancelled = false
+                deleteSlideTouchDone = false
             }
 
             MotionEvent.ACTION_CANCEL -> {
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 spaceVoiceCancelled = false
+                deleteSlideTouchDone = false
+                // 手势被系统取消：滑删恢复预览、一字不删
+                cancelDeleteSlide()
                 if (spaceVoiceActive) {
                     spaceVoiceActive = false
                     listener?.onSpaceVoiceCancel()
@@ -1686,8 +2280,132 @@ class KeyboardView @JvmOverloads constructor(
         return true
     }
 
+
+    /**
+     * 拟物顶部两行触摸：旋钮竖拖调参（显示屏实时显示），走带键点按
+     * （● 录音开关 / ▶ 回放 / ■ 停止 / 1-4 输入数字），扬声器区吞触摸。
+     * 返回 true 表示已消费，不落到按键判定。
+     */
+    private fun handlePianoTouch(event: MotionEvent): Boolean {
+        val header = pianoHeaderRect()
+        val transport = pianoTransportRect()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (event.y < header.bottom) {
+                    val displayW = header.width() * 0.40f
+                    val knobLeft = header.left + displayW + dp(4f)
+                    if (event.x >= knobLeft) {
+                        val cellW = (header.right - knobLeft) / 4f
+                        pianoKnobIndex = ((event.x - knobLeft) / cellW).toInt().coerceIn(0, 3)
+                        pianoKnobStartY = event.y
+                        val param = com.board.ime.sound.PianoSynth.Param.entries[pianoKnobIndex]
+                        pianoKnobStartValue = com.board.ime.sound.PianoSynth.value(param)
+                        pianoParamShown = param
+                        pianoParamShownAt = android.os.SystemClock.uptimeMillis()
+                        invalidate()
+                    }
+                    return true
+                }
+                if (event.y < transport.bottom) {
+                    val cellW = transport.width() / 10f
+                    val cell = ((event.x - transport.left) / cellW).toInt()
+                    pianoTransportPressed = if (cell in 0..6) cell else -1
+                    invalidate()
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pianoKnobIndex >= 0) {
+                    val param = com.board.ime.sound.PianoSynth.Param.entries[pianoKnobIndex]
+                    val range = param.max - param.min
+                    val delta = ((pianoKnobStartY - event.y) / dp(170f) * range).toInt()
+                    com.board.ime.sound.PianoSynth.setValue(param, pianoKnobStartValue + delta)
+                    pianoParamShown = param
+                    pianoParamShownAt = android.os.SystemClock.uptimeMillis()
+                    invalidate()
+                    return true
+                }
+                return pianoTransportPressed >= 0
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pianoKnobIndex >= 0) {
+                    pianoKnobIndex = -1
+                    pianoParamShownAt = android.os.SystemClock.uptimeMillis()
+                    invalidate()
+                    // 松手后显示屏参数停留片刻再回五线谱
+                    handler.postDelayed({ invalidate() }, 1900)
+                    return true
+                }
+                if (pianoTransportPressed >= 0) {
+                    val cell = pianoTransportPressed
+                    pianoTransportPressed = -1
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        when (cell) {
+                            0 -> com.board.ime.sound.PianoSynth.toggleRecording()
+                            1 -> com.board.ime.sound.PianoSynth.playSequence(
+                                if (com.board.ime.sound.KeyboardSoundManager.soundOn) 0.8f else 0f,
+                            )
+                            2 -> com.board.ime.sound.PianoSynth.stopSequence()
+                            in 3..6 -> {
+                                val digit = (cell - 2).toString()
+                                val key = KeySpec(KeyType.CHARACTER, text = digit)
+                                pianoNoteOn(key)
+                                listener?.onKey(key)
+                            }
+                        }
+                    }
+                    invalidate()
+                    return true
+                }
+                return false
+            }
+            else -> return pianoKnobIndex >= 0 || pianoTransportPressed >= 0
+        }
+    }
+
     /** 主触摸点抬手：提交当前键（布局中途变化时下标越界也不崩） */
     private fun handlePointerUp(upX: Float, upY: Float) {
+        // 删除滑轨松手：拖过则提交删除并回弹；长按出滑轨未拖则取消
+        // 会话并删一字（与点按一致，这次长按不被滑轨吞掉）
+        if (deleteSlidePhase == DeleteSlidePhase.ARMED ||
+            deleteSlidePhase == DeleteSlidePhase.SLIDING
+        ) {
+            val sliding = deleteSlidePhase == DeleteSlidePhase.SLIDING
+            val count = deleteSlideCount
+            val key = keys.getOrNull(deleteSlideKeyIndex)
+            // rollover 剩余手指闩锁到全部抬起，不换键误触
+            deleteSlideTouchDone = true
+            cancelPendingTouch()
+            setPressedIndex(-1)
+            spaceCursorDrag.reset()
+            letterSwipeDown.reset()
+            letterSwipeUp.reset()
+            punctuationSwipeUp.reset()
+            if (sliding) {
+                listener?.onDeleteSlideCommit(count)
+                startDeleteSlideRebound()
+            } else {
+                endDeleteSlideVisual()
+                listener?.onDeleteSlideCancel()
+                key?.let { listener?.onKey(it) }
+            }
+            pressedKey = null
+            performClick()
+            return
+        }
+        // 滑删已取消 / 连删左拖闩锁：抬手什么都不提交
+        if (deleteSlideTouchDone) {
+            cancelPendingTouch()
+            setPressedIndex(-1)
+            spaceCursorDrag.reset()
+            letterSwipeDown.reset()
+            letterSwipeUp.reset()
+            punctuationSwipeUp.reset()
+            pressedKey = null
+            performClick()
+            return
+        }
         // 语音已滑出取消：抬手什么都不提交（不输入空格、不补移光标）。
         // 闩锁不在这里清——rollover 时还有手指没抬，留到 ACTION_UP / CANCEL 解除。
         if (spaceVoiceCancelled) {
@@ -1752,6 +2470,283 @@ class KeyboardView @JvmOverloads constructor(
         handler.post(runnable)
     }
 
+    // ---------------------------------------------------------------- 删除滑轨
+
+    /**
+     * 长按删除键：整行变滑轨。滑轨范围 = 删除键所在行全部键的外接范围
+     * （字母 / 九键 / 日语 / 123 / 符号层同理，行变形范围一致）。
+     *
+     * @return true = 滑轨已出现（宽限期内等拖动）；false = 宿主不启用
+     *   滑删或行太窄，调用方回落原长按连删
+     */
+    private fun beginDeleteSlide(index: Int): Boolean {
+        val key = keys.getOrNull(index) ?: return false
+        if (key.type != KeyType.BACKSPACE) return false
+        val row = keyRows.getOrNull(index) ?: return false
+        val keyRect = bounds.getOrNull(index) ?: return false
+        var left = Float.MAX_VALUE
+        var right = -Float.MAX_VALUE
+        for (i in keys.indices) {
+            if (keyRows[i] != row) continue
+            left = minOf(left, bounds[i].left)
+            right = maxOf(right, bounds[i].right)
+        }
+        // 行宽不足两个删除键宽时行程太短，不滑（现有布局都远宽于此）
+        if (right - left < keyRect.width() * 2f) return false
+        val maxCount = listener?.onDeleteSlideBegin() ?: -1
+        if (maxCount < 0) return false
+        deleteSlidePhase = DeleteSlidePhase.ARMED
+        deleteSlideRow = row
+        deleteSlideKeyIndex = index
+        deleteSlideMaxCount = maxCount
+        deleteSlideCount = 0
+        deleteSlideDragged = false
+        deleteSlideTrackRect.set(left, keyRect.top, right, keyRect.bottom)
+        deleteSlideHomeCenterX = keyRect.centerX()
+        deleteSlideSliderCenterX = deleteSlideHomeCenterX
+        deleteSlideTravelPx =
+            (deleteSlideHomeCenterX - (left + keyRect.width() / 2f)).coerceAtLeast(1f)
+        deleteSlideAppear = 0f
+        deleteSlideAppearStartMs = android.os.SystemClock.uptimeMillis()
+        handler.postDelayed(deleteSlideGraceRunnable, DELETE_SLIDE_GRACE_MS)
+        postDeleteSlideFrame()
+        invalidate()
+        return true
+    }
+
+    /** 滑轨出现 / 拖动中的移动处理（宽限、阈值、滑出取消都在这里判定） */
+    private fun handleDeleteSlideMove(touchX: Float, touchY: Float) {
+        val dx = touchX - downX
+        val dy = touchY - downY
+        if (deleteSlidePhase == DeleteSlidePhase.ARMED) {
+            when {
+                // 长按后左拖越过阈值且横向占优才进滑删：普通滑动输入
+                // （未长按）与下滑手势都不会走到这里，防误触
+                dx < -dp(DELETE_SLIDE_THRESHOLD_DP) &&
+                    -dx > kotlin.math.abs(dy) -> {
+                    deleteSlidePhase = DeleteSlidePhase.SLIDING
+                    deleteSlideDragged = true
+                    handler.removeCallbacks(deleteSlideGraceRunnable)
+                    deleteSlideDragOriginX = downX - dp(DELETE_SLIDE_THRESHOLD_DP)
+                    updateDeleteSlide(touchX)
+                }
+                // 宽限期内明显滑出（下 / 右）：取消滑删并闩锁整段触摸，
+                // 松手不删也不输入其它键
+                dy > dp(DELETE_SLIDE_CANCEL_DP) || dx > dp(DELETE_SLIDE_CANCEL_DP) -> {
+                    cancelDeleteSlide()
+                    deleteSlideTouchDone = true
+                    cancelPendingTouch()
+                    setPressedIndex(-1)
+                }
+                else -> Unit // 宽限期内小抖动忽略，等拖动或宽限期满连删
+            }
+            return
+        }
+        if (deleteSlidePhase == DeleteSlidePhase.SLIDING) {
+            updateDeleteSlide(touchX)
+        }
+    }
+
+    /** 滑块跟手 + 待删字数换算（字数变化才通知宿主更新预览） */
+    private fun updateDeleteSlide(touchX: Float) {
+        val sliderWidth = deleteSlideSliderWidth()
+        val minCenter = deleteSlideTrackRect.left + sliderWidth / 2f
+        val center = (deleteSlideHomeCenterX + (touchX - deleteSlideDragOriginX))
+            .coerceIn(minCenter, deleteSlideHomeCenterX)
+        deleteSlideSliderCenterX = center
+        val fraction = DeleteSlideMath.fractionForDrag(
+            deleteSlideHomeCenterX - center,
+            deleteSlideTravelPx,
+        )
+        val count = DeleteSlideMath.countForFraction(fraction, deleteSlideMaxCount)
+        if (count != deleteSlideCount) {
+            deleteSlideCount = count
+            listener?.onDeleteSlideUpdate(count)
+        }
+        invalidate()
+    }
+
+    /** 两套布局键位是否同构（行数 + 每行键型/文本序列一致） */
+    private fun sameLayoutShape(a: KeyboardLayout, b: KeyboardLayout): Boolean {
+        if (a.rows.size != b.rows.size) return false
+        for (r in a.rows.indices) {
+            val rowA = a.rows[r].keys
+            val rowB = b.rows[r].keys
+            if (rowA.size != rowB.size) return false
+            for (i in rowA.indices) {
+                if (rowA[i].type != rowB[i].type || rowA[i].text != rowB[i].text) return false
+            }
+        }
+        return true
+    }
+
+    private fun deleteSlideSliderWidth(): Float =
+        bounds.getOrNull(deleteSlideKeyIndex)?.width()
+            ?: (deleteSlideTrackRect.height() * 1.5f)
+
+    /** 松手后滑块回弹到原位，随后整行恢复 */
+    private fun startDeleteSlideRebound() {
+        handler.removeCallbacks(deleteSlideGraceRunnable)
+        deleteSlidePhase = DeleteSlidePhase.REBOUND
+        deleteSlideReboundFromX = deleteSlideSliderCenterX
+        deleteSlideReboundStartMs = android.os.SystemClock.uptimeMillis()
+        deleteSlideAppear = 1f
+        postDeleteSlideFrame()
+        invalidate()
+    }
+
+    /**
+     * 取消滑删并恢复整行（手势取消 / 切层 / 键盘隐藏 / 主题切换）。
+     * 回弹阶段已提交删除，只收视觉、不再通知取消。
+     */
+    private fun cancelDeleteSlide() {
+        if (deleteSlidePhase == DeleteSlidePhase.NONE) return
+        val wasRebound = deleteSlidePhase == DeleteSlidePhase.REBOUND
+        endDeleteSlideVisual()
+        if (!wasRebound) listener?.onDeleteSlideCancel()
+        invalidate()
+    }
+
+    private fun endDeleteSlideVisual() {
+        handler.removeCallbacks(deleteSlideGraceRunnable)
+        removeCallbacks(deleteSlideFrame)
+        deleteSlideFramePosted = false
+        deleteSlidePhase = DeleteSlidePhase.NONE
+        deleteSlideRow = -1
+        deleteSlideKeyIndex = -1
+        deleteSlideMaxCount = 0
+        deleteSlideCount = 0
+        deleteSlideDragged = false
+        deleteSlideAppear = 0f
+    }
+
+    private fun postDeleteSlideFrame() {
+        if (!deleteSlideFramePosted) {
+            deleteSlideFramePosted = true
+            postOnAnimation(deleteSlideFrame)
+        }
+    }
+
+    private fun stepDeleteSlideAnim() {
+        val now = android.os.SystemClock.uptimeMillis()
+        when (deleteSlidePhase) {
+            DeleteSlidePhase.ARMED, DeleteSlidePhase.SLIDING -> {
+                deleteSlideAppear = ((now - deleteSlideAppearStartMs).toFloat() /
+                    DELETE_SLIDE_APPEAR_MS).coerceIn(0f, 1f)
+                invalidate()
+                if (deleteSlideAppear < 1f) postDeleteSlideFrame()
+            }
+            DeleteSlidePhase.REBOUND -> {
+                val t = ((now - deleteSlideReboundStartMs).toFloat() /
+                    DELETE_SLIDE_REBOUND_MS).coerceIn(0f, 1f)
+                // easeOutBack：滑块回原位时轻微过冲再落定（行回弹感）
+                val c1 = 1.2f
+                val c3 = c1 + 1f
+                val u = t - 1f
+                val eased = 1f + c3 * u * u * u + c1 * u * u
+                deleteSlideSliderCenterX = deleteSlideReboundFromX +
+                    (deleteSlideHomeCenterX - deleteSlideReboundFromX) * eased
+                if (t >= 1f) {
+                    endDeleteSlideVisual()
+                } else {
+                    postDeleteSlideFrame()
+                }
+                invalidate()
+            }
+            DeleteSlidePhase.NONE -> Unit
+        }
+    }
+
+    /**
+     * 绘制删除滑轨：浅色填充（滑块右侧已划过区）+ 刻度竖线 +
+     * 强调色圆角滑块（白圈 + 删除字形）。材质全部由当前主题派生：
+     * 轨底 = 功能键色与底板色混合、填充 = 强调色向键面色冲淡、
+     * 滑块 = 强调色——所有皮肤 / 悬浮胶囊 / 拟物琴键自动适配。
+     */
+    private fun drawDeleteSlideTrack(canvas: Canvas, radius: Float) {
+        if (deleteSlidePhase == DeleteSlidePhase.NONE) return
+        val track = deleteSlideTrackRect
+        if (track.width() <= 0f || track.height() <= 0f) return
+        val appear = deleteSlideAppear.coerceIn(0f, 1f)
+        fun withAlpha(color: Int): Int = Color.argb(
+            (Color.alpha(color) * appear).toInt(),
+            Color.red(color), Color.green(color), Color.blue(color),
+        )
+        val trackRadius = minOf(maxOf(radius, dp(8f)), track.height() / 2f)
+        val baseColor = blendColor(theme.functionKeyBackground, theme.keyboardBackground, 0.45f)
+        val fillColor = blendColor(theme.accent, theme.keyBackground, 0.74f)
+        val sliderWidth = deleteSlideSliderWidth()
+        val sliderRight = deleteSlideSliderCenterX + sliderWidth / 2f
+
+        // 轨底柔影 + 轨底
+        keyShadowPaint.color = Color.argb(
+            ((if (theme.isDark) 70 else 36) * appear).toInt(), 0, 0, 0,
+        )
+        keyShadowRect.set(track.left, track.top + dp(1.5f), track.right, track.bottom + dp(1.5f))
+        canvas.drawRoundRect(keyShadowRect, trackRadius, trackRadius, keyShadowPaint)
+        keyPaint.color = withAlpha(baseColor)
+        canvas.drawRoundRect(track, trackRadius, trackRadius, keyPaint)
+
+        // 已划过区填充 + 刻度（裁剪到轨的圆角内）
+        canvas.save()
+        deleteSlideClipPath.reset()
+        deleteSlideClipPath.addRoundRect(track, trackRadius, trackRadius, Path.Direction.CW)
+        canvas.clipPath(deleteSlideClipPath)
+        if (sliderRight < track.right) {
+            keyPaint.color = withAlpha(fillColor)
+            canvas.drawRect(sliderRight, track.top, track.right, track.bottom, keyPaint)
+        }
+        glyphStroke.strokeWidth = dp(1.6f)
+        val tickSpacing = track.width() / DELETE_SLIDE_TICK_COUNT
+        for (i in 1 until DELETE_SLIDE_TICK_COUNT) {
+            val x = track.left + tickSpacing * i
+            val major = i % 3 == 0
+            val tickHeight = track.height() * if (major) 0.36f else 0.20f
+            glyphStroke.color = withAlpha(
+                if (x > sliderRight) {
+                    blendColor(theme.accent, fillColor, 0.45f)
+                } else {
+                    blendColor(theme.functionKeyText, baseColor, 0.55f)
+                },
+            )
+            canvas.drawLine(
+                x, track.centerY() - tickHeight / 2f,
+                x, track.centerY() + tickHeight / 2f,
+                glyphStroke,
+            )
+        }
+        canvas.restore()
+
+        // 滑块：强调色圆角块 + 白圈 + 删除字形，出现时轻微放大
+        val scale = 0.92f + 0.08f * appear
+        val sliderW = sliderWidth * scale
+        val sliderH = track.height() * scale
+        deleteSlideSliderRect.set(
+            deleteSlideSliderCenterX - sliderW / 2f,
+            track.centerY() - sliderH / 2f,
+            deleteSlideSliderCenterX + sliderW / 2f,
+            track.centerY() + sliderH / 2f,
+        )
+        val sliderRadius = minOf(maxOf(radius * 0.8f, dp(10f)), sliderH / 2f)
+        keyShadowPaint.color = Color.argb(
+            ((if (theme.isDark) 90 else 56) * appear).toInt(), 0, 0, 0,
+        )
+        keyShadowRect.set(
+            deleteSlideSliderRect.left, deleteSlideSliderRect.top + dp(2f),
+            deleteSlideSliderRect.right, deleteSlideSliderRect.bottom + dp(2f),
+        )
+        canvas.drawRoundRect(keyShadowRect, sliderRadius, sliderRadius, keyShadowPaint)
+        keyPaint.color = withAlpha(theme.accent)
+        canvas.drawRoundRect(deleteSlideSliderRect, sliderRadius, sliderRadius, keyPaint)
+        glyphStroke.color = withAlpha(theme.accentText)
+        glyphStroke.strokeWidth = dp(1.6f)
+        canvas.drawCircle(
+            deleteSlideSliderRect.centerX(), deleteSlideSliderRect.centerY(),
+            sliderH * 0.36f, glyphStroke,
+        )
+        drawBackspaceGlyph(canvas, deleteSlideSliderRect, theme.accentText)
+    }
+
     /** 把「本次要移动的字符数」转成回调（0 表示不用动） */
     private fun emitCursorMove(steps: Int) {
         if (steps == 0) return
@@ -1763,6 +2758,16 @@ class KeyboardView @JvmOverloads constructor(
      * 多指或长按退格不绕过覆盖层继续输入。语音激活则取消语音。
      */
     fun cancelActiveTouch() {
+        // 滑删进行中被外部取消（主题切换 / 键盘隐藏）：恢复预览不误删，
+        // 剩余触摸闩锁到全部抬起
+        if (deleteSlidePhase == DeleteSlidePhase.ARMED ||
+            deleteSlidePhase == DeleteSlidePhase.SLIDING
+        ) {
+            cancelDeleteSlide()
+            deleteSlideTouchDone = true
+        } else if (deleteSlidePhase == DeleteSlidePhase.REBOUND) {
+            endDeleteSlideVisual()
+        }
         cancelPendingTouch()
         if (spaceVoiceActive) {
             spaceVoiceActive = false
@@ -1771,6 +2776,8 @@ class KeyboardView @JvmOverloads constructor(
         }
         pressedIndex = -1
         pressedKey = null
+        pianoKnobIndex = -1
+        pianoTransportPressed = -1
         clearKeyPressAnims()
         activePointerId = MotionEvent.INVALID_POINTER_ID
         spaceCursorDrag.reset()
@@ -1788,6 +2795,7 @@ class KeyboardView @JvmOverloads constructor(
 
     private fun setPressedIndex(index: Int) {
         pressedKey = keys.getOrNull(index)
+        if (index >= 0 && index != pressedIndex) pressedKey?.let { pianoNoteOn(it) }
         if (pressedIndex == index) return
         val previous = pressedIndex
         pressedIndex = index
@@ -1832,6 +2840,9 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(voiceDelayListener)
+        // 键盘隐藏 / 视图摘除：滑删预览恢复，不残留不误删
+        cancelDeleteSlide()
+        deleteSlideTouchDone = false
         clearKeyPressAnims()
         cancelPendingTouch()
         super.onDetachedFromWindow()
@@ -1915,7 +2926,31 @@ class KeyboardView @JvmOverloads constructor(
         const val PRESS_RELEASE_MS = 150L
         const val RELEASE_OVERSHOOT = 1.6f
 
+        const val PIANO_HEADER_DP = 54f
+        const val PIANO_TRANSPORT_DP = 42f
+
         /** 键面副标签（数字提示）的透明度 */
         const val SUB_LABEL_ALPHA = 0.45f
+
+        /**
+         * 删除滑轨宽限期：长按出滑轨后等拖动的窗口，期满未拖回落连删。
+         * 太长拖慢连删起手、太短来不及拖，280ms 为两者折中。
+         */
+        const val DELETE_SLIDE_GRACE_MS = 280L
+
+        /** 长按后左拖进滑删的阈值（横向占优才算，防误触） */
+        const val DELETE_SLIDE_THRESHOLD_DP = 16f
+
+        /** 宽限期内滑出取消的距离（下 / 右） */
+        const val DELETE_SLIDE_CANCEL_DP = 36f
+
+        /** 滑轨出现动画时长 */
+        const val DELETE_SLIDE_APPEAR_MS = 140L
+
+        /** 松手后滑块回弹时长 */
+        const val DELETE_SLIDE_REBOUND_MS = 220L
+
+        /** 滑轨刻度段数（刻度线在段界上，每 3 段一根长刻度） */
+        const val DELETE_SLIDE_TICK_COUNT = 12
     }
 }

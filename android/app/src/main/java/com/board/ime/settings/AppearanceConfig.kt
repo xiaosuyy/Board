@@ -74,6 +74,13 @@ data class AppearanceConfig(
      * 配色、键帽、图标保留。关闭恢复该皮肤原顶栏。
      */
     val floatingCapsule: Boolean = false,
+    /**
+     * 拟物琴键开关：与配色主题、悬浮胶囊正交，任意皮肤都可开。
+     * 开启后键盘区换合成器拟物面板（银白/深灰铝面板、黑显示屏+
+     * 旋钮、走带行、白/黑圆形键帽），皮肤配色让位；顶栏候选/工具
+     * 逻辑不变只换材质。关闭完全恢复原样。
+     */
+    val pianoKeys: Boolean = false,
 ) {
     @ColorInt
     fun colorOr(target: AppearanceColor, fallback: Int): Int = colors[target] ?: fallback

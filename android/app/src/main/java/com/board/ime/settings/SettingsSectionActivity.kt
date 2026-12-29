@@ -893,6 +893,18 @@ class SettingsSectionActivity : AppCompatActivity() {
                 refreshAppearancePreview()
             },
         )
+        palettes.addView(
+            SettingsUi.switchRow(
+                this,
+                "拟物琴键",
+                settingsRepository.pianoKeys,
+                subtitle = "任意配色主题都可开启：键盘变成合成器面板，黑显示屏与旋钮、" +
+                    "白/黑圆形键帽，按键发出合成器音；可与悬浮胶囊同时开，关闭恢复原样",
+            ) { enabled ->
+                settingsRepository.pianoKeys = enabled
+                refreshAppearancePreview()
+            },
+        )
         val hasAvatar = com.board.ime.profile.AvatarStore.hasAvatar(this)
         palettes.addView(
             SettingsUi.switchRow(
