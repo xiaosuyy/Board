@@ -58,14 +58,17 @@ class KeyboardPaletteMistGrayTest {
     }
 
     @Test
-    fun `mist gray dark is pure black tray version`() {
+    fun `mist gray dark matches neutral dark gray reference`() {
         val light = KeyboardPalette.MIST_GRAY.colors(isDark = false)!!
         val dark = KeyboardPalette.MIST_GRAY.colors(isDark = true)!!
-        assertEquals(0xFF000000.toInt(), dark.keyboardBackground)
+        assertEquals(0xFF1B1B1D.toInt(), dark.keyboardBackground)
+        assertEquals(0xFF3A3A3C.toInt(), dark.keyBackground)
+        assertEquals(dark.keyBackground, dark.functionKeyBackground)
         assertEquals(dark.keyboardBackground, dark.panelBackground)
+        assertEquals(dark.keyboardBackground, dark.toolbarBackground)
+        assertTrue(luminance(dark.accent) > luminance(dark.keyBackground))
         assertTrue(luminance(dark.keyboardBackground) < luminance(light.keyboardBackground))
         assertTrue(luminance(dark.keyBackground) > luminance(dark.keyboardBackground))
-        assertTrue(luminance(dark.functionKeyBackground) < luminance(dark.keyBackground))
         assertTrue(luminance(dark.keyText) > luminance(dark.keyBackground))
     }
 

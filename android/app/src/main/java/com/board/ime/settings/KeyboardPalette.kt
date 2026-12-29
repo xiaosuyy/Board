@@ -266,29 +266,28 @@ enum class KeyboardPalette(val label: String, val caption: String) {
             chineseSpaceLabel = true,
             softKeyShadow = true,
         )
-        // 深色雾灰：照用户截图——纯黑底板（候选栏同黑）、字母键中灰、
-        // 功能键更深灰、白字；空格走字母键中灰、123/符号/中EN/回车
-        // 走功能键深灰。强调蓝提亮配深字保对比度；
-        // 小写 / 中文空格标签 / 柔影与浅色一致。
+        // 深色雾灰：照用户截图取色——底板深灰 #1B1B1D（非纯黑，候选栏
+        // 同底）、字母键 #3A3A3C、功能键与空格同字母键灰、回车（强调）
+        // 浅灰，整体中性深灰无蓝调；小写 / 中文空格标签 / 柔影与浅色一致。
         private val DARK_MIST_GRAY = PaletteColors(
-            keyboardBackground = c(0xFF000000),
-            keyBackground = c(0xFF555555),
-            keyPressedBackground = c(0xFF666666),
-            functionKeyBackground = c(0xFF2C2C2C),
-            functionKeyPressedBackground = c(0xFF3A3A3A),
+            keyboardBackground = c(0xFF1B1B1D),
+            keyBackground = c(0xFF3A3A3C),
+            keyPressedBackground = c(0xFF4A4A4C),
+            functionKeyBackground = c(0xFF3A3A3C),
+            functionKeyPressedBackground = c(0xFF4A4A4C),
             keyText = c(0xFFFFFFFF),
             functionKeyText = c(0xFFF2F2F2),
-            accent = c(0xFF5B93FF),
-            accentText = c(0xFF0A1428),
-            divider = c(0xFF333333),
-            panelBackground = c(0xFF000000),
-            toolbarBackground = c(0xFF000000),
+            accent = c(0xFF737375),
+            accentText = c(0xFFFFFFFF),
+            divider = c(0xFF2C2C2E),
+            panelBackground = c(0xFF1B1B1D),
+            toolbarBackground = c(0xFF1B1B1D),
             candidateText = c(0xFFFFFFFF),
             candidateMutedText = c(0xFFB8B8B8),
-            candidateSelectedBackground = c(0xFF555555),
-            candidateSelectedText = c(0xFFD6E6FF),
-            panelSurface = c(0xFF2C2C2C),
-            panelSurfacePressed = c(0xFF3A3A3A),
+            candidateSelectedBackground = c(0xFF3A3A3C),
+            candidateSelectedText = c(0xFFFFFFFF),
+            panelSurface = c(0xFF3A3A3C),
+            panelSurfacePressed = c(0xFF4A4A4C),
             iconColor = c(0xFFF2F2F2),
             keyCornerRadiusDp = 7f,
             lowercaseLetters = true,
