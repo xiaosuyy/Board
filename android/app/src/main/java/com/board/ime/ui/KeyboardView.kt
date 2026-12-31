@@ -88,6 +88,15 @@ class KeyboardView @JvmOverloads constructor(
 
         /** 滑删取消（手势取消 / 切层 / 键盘隐藏）：恢复预览，一字不删 */
         fun onDeleteSlideCancel() {}
+
+        /**
+         * 删除键上滑菜单开启询问：敏感框（密码 / OTP / 数字）/ 搜索态等
+         * 返回 false 禁用菜单（手势回落普通按键行为，一字不删）。
+         */
+        fun onDeleteMenuBegin(): Boolean = false
+
+        /** 上滑菜单松手命中项：执行对应清空（取消区松手不回调） */
+        fun onDeleteMenuAction(action: DeleteMenuAction) {}
     }
 
     var listener: OnKeyboardActionListener? = null
@@ -109,6 +118,10 @@ class KeyboardView @JvmOverloads constructor(
                 !sameLayoutShape(field, value)
             ) {
                 cancelDeleteSlide()
+                deleteSlideTouchDone = true
+            }
+            if (deleteMenuOpen && !sameLayoutShape(field, value)) {
+                cancelDeleteMenu()
                 deleteSlideTouchDone = true
             }
             field = value
@@ -173,6 +186,17 @@ class KeyboardView @JvmOverloads constructor(
      * 非 null 时回车键画成强调色胶囊 + 文字（iOS 行为）；null 时画普通回车字形。
      */
     var enterLabel: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
+    /**
+     * 简洁模式：隐藏键面右上角小符号（第一行数字 / 第二行标点副标签、
+     * 标点键上方句号提示），键面只留主字符；上滑输出符号功能不受影响。
+     */
+    var minimalMode: Boolean = false
         set(value) {
             if (field == value) return
             field = value
@@ -611,6 +635,7 @@ class KeyboardView @JvmOverloads constructor(
             cancelDeleteSlide()
             deleteSlideTouchDone = true
         }
+        cancelDeleteMenu()
         clearKeyPressAnims()
         if (theme.pianoKeys) com.board.ime.sound.PianoSynth.init(context)
         this.theme = theme
@@ -906,6 +931,7 @@ class KeyboardView @JvmOverloads constructor(
         }
 
         drawDeleteSlideTrack(canvas, radius)
+        drawDeleteMenu(canvas)
         drawKeyPreviewPopup(canvas, radius)
     }
 
@@ -1565,8 +1591,8 @@ class KeyboardView @JvmOverloads constructor(
                 )
                 // 键面副标签（第一行数字 / 第二行标点）：右上角小字、主文字色降透明度；
                 // 显示与上屏共用映射：英文半角、日语 ，→、 / 、→・、中文全角
-                // 拟物琴键键面干净不画副标签（上滑数字/标点功能保留）
-                if (!theme.pianoKeys) key.subLabel?.let { rawSub ->
+                // 拟物琴键 / 简洁模式键面干净不画副标签（上滑数字/标点功能保留）
+                if (!theme.pianoKeys && !minimalMode) key.subLabel?.let { rawSub ->
                     val sub = rawSub.map { ch ->
                         com.board.ime.keyboard.KeyboardLayouts.secondRowPunctFor(
                             ch,
@@ -1622,7 +1648,8 @@ class KeyboardView @JvmOverloads constructor(
             // 标点键「，。」（当前布局未使用）：主标点是逗号，上方小号浅色句号提示上滑输入
             KeyType.PUNCTUATION -> {
                 val cx = rect.centerX()
-                drawCenteredText(
+                // 简洁模式不画上方句号小提示（上滑句号功能保留），逗号居中
+                if (!minimalMode) drawCenteredText(
                     canvas = canvas,
                     cx = cx,
                     cy = rect.centerY() - rect.height() * 0.17f,
@@ -1633,7 +1660,7 @@ class KeyboardView @JvmOverloads constructor(
                 drawCenteredText(
                     canvas = canvas,
                     cx = cx,
-                    cy = rect.centerY() + rect.height() * 0.15f,
+                    cy = rect.centerY() + if (minimalMode) 0f else rect.height() * 0.15f,
                     text = commaLabel(),
                     color = if (capsuleSkin) bottomTextColor() else theme.keyText,
                     size = theme.keyTextSize,
@@ -1930,29 +1957,58 @@ class KeyboardView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * 删除图标：横向退格轮廓——左侧向左凸出的圆弧（钝尖）、上下水平边、
+     * 右侧竖边双圆角；较粗描边、圆头端点、不填充；内部中央粗 × 略偏右。
+     * 所有层统一此图标，颜色随主题功能键文字色（滑块上反白由调用方传色）。
+     */
     private fun drawBackspaceGlyph(canvas: Canvas, rect: RectF, color: Int) {
         val cx = rect.centerX()
         val cy = rect.centerY()
-        val halfHeight = rect.height() * 0.20f
-        val halfWidth = rect.width() * 0.22f
-        val notch = halfWidth * 0.62f
+        val halfHeight = rect.height() * 0.21f
+        val halfWidth = minOf(rect.width() * 0.27f, halfHeight * 1.6f)
+        val arcRx = halfHeight * 0.78f
+        val corner = halfHeight * 0.42f
+        val left = cx - halfWidth
+        val right = cx + halfWidth
+        val top = cy - halfHeight
+        val bottom = cy + halfHeight
 
         glyphStroke.color = contentColor(color)
-        glyphStroke.strokeWidth = dp(1.8f)
-
+        glyphStroke.strokeWidth = dp(2.1f)
         glyphPath.reset()
-        glyphPath.moveTo(cx - halfWidth + notch, cy - halfHeight)
-        glyphPath.lineTo(cx + halfWidth, cy - halfHeight)
-        glyphPath.lineTo(cx + halfWidth, cy + halfHeight)
-        glyphPath.lineTo(cx - halfWidth + notch, cy + halfHeight)
-        glyphPath.lineTo(cx - halfWidth, cy)
+        // 上边（左弧顶 → 右上圆角）
+        glyphPath.moveTo(left + arcRx, top)
+        glyphPath.lineTo(right - corner, top)
+        glyphPath.quadTo(right, top, right, top + corner)
+        // 右边 + 右下圆角
+        glyphPath.lineTo(right, bottom - corner)
+        glyphPath.quadTo(right, bottom, right - corner, bottom)
+        // 下边 → 左弧底，再沿凸弧回到弧顶
+        glyphPath.lineTo(left + arcRx, bottom)
+        glyphPath.arcTo(
+            RectF(left, top, left + arcRx * 2f, bottom),
+            90f,
+            180f,
+            false,
+        )
         glyphPath.close()
         canvas.drawPath(glyphPath, glyphStroke)
 
-        val crossX = halfWidth * 0.30f
-        val crossY = halfHeight * 0.42f
-        canvas.drawLine(cx - crossX, cy - crossY, cx + crossX, cy + crossY, glyphStroke)
-        canvas.drawLine(cx - crossX, cy + crossY, cx + crossX, cy - crossY, glyphStroke)
+        // 内部粗 ×，中心略偏右（避开左侧弧区）
+        val crossCx = cx + halfWidth * 0.16f
+        val crossArm = halfHeight * 0.40f
+        glyphStroke.strokeWidth = dp(2.3f)
+        canvas.drawLine(
+            crossCx - crossArm, cy - crossArm,
+            crossCx + crossArm, cy + crossArm,
+            glyphStroke,
+        )
+        canvas.drawLine(
+            crossCx - crossArm, cy + crossArm,
+            crossCx + crossArm, cy - crossArm,
+            glyphStroke,
+        )
     }
 
     private fun drawEnterGlyph(canvas: Canvas, rect: RectF, color: Int) {
@@ -2073,6 +2129,8 @@ class KeyboardView @JvmOverloads constructor(
                 spaceVoiceActive = false
                 spaceVoiceCancelled = false
                 deleteSlideTouchDone = false
+                deleteMenuDenied = false
+                if (deleteMenuClosing) cancelDeleteMenu()
                 // 回弹未完就按下新键：收掉回弹视觉，整行立即恢复
                 if (deleteSlidePhase == DeleteSlidePhase.REBOUND) {
                     endDeleteSlideVisual()
@@ -2100,6 +2158,35 @@ class KeyboardView @JvmOverloads constructor(
                 ) {
                     handleDeleteSlideMove(touchX, touchY)
                     return true
+                }
+                // 删除键上滑菜单进行中：移动全归菜单命中判定，不换键
+                if (deleteMenuOpen) {
+                    updateDeleteMenuSelection(touchX, touchY)
+                    return true
+                }
+                // 删除键上滑（长按成立前、纵向占优）：开上滑菜单；
+                // 与长按左拖滑删方向锁定区分，互不冲突
+                if (!longPressFired && !deleteMenuDenied &&
+                    keys.getOrNull(pressedIndex)?.type == KeyType.BACKSPACE
+                ) {
+                    val menuDx = touchX - downX
+                    val menuDy = touchY - downY
+                    if (menuDy < -dp(DELETE_MENU_OPEN_DP) &&
+                        -menuDy > kotlin.math.abs(menuDx) * 1.15f
+                    ) {
+                        if (tryOpenDeleteMenu(pressedIndex)) {
+                            cancelPendingTouch()
+                            updateDeleteMenuSelection(touchX, touchY)
+                            return true
+                        }
+                        deleteMenuDenied = true
+                    }
+                    // 上滑意图未达阈值前不换键：删除键上方的 l 键不抢走手势
+                    if (!deleteMenuDenied && menuDy < -touchSlop &&
+                        -menuDy > kotlin.math.abs(menuDx)
+                    ) {
+                        return true
+                    }
                 }
                 // 长按删除连删中明显左拖（滑删未启用，如密码框）：停连删并
                 // 闩锁，不滑到字母键上误输入；右 / 下滑走仍走原换键行为
@@ -2214,7 +2301,8 @@ class KeyboardView @JvmOverloads constructor(
                 val gestureActive = spaceVoiceActive || spaceVoiceCancelled || longPressFired ||
                     spaceCursorDrag.isActive || letterSwipeDown.isActive ||
                     letterSwipeUp.isActive || punctuationSwipeUp.isActive ||
-                    deleteSlidePhase != DeleteSlidePhase.NONE || deleteSlideTouchDone
+                    deleteSlidePhase != DeleteSlidePhase.NONE || deleteSlideTouchDone ||
+                    deleteMenuOpen
                 if (!gestureActive) {
                     val pointerIndex = event.actionIndex
                     val previous = keys.getOrNull(pressedIndex)
@@ -2263,8 +2351,9 @@ class KeyboardView @JvmOverloads constructor(
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 spaceVoiceCancelled = false
                 deleteSlideTouchDone = false
-                // 手势被系统取消：滑删恢复预览、一字不删
+                // 手势被系统取消：滑删恢复预览、一字不删；上滑菜单收起不执行
                 cancelDeleteSlide()
+                cancelDeleteMenu()
                 if (spaceVoiceActive) {
                     spaceVoiceActive = false
                     listener?.onSpaceVoiceCancel()
@@ -2366,6 +2455,17 @@ class KeyboardView @JvmOverloads constructor(
 
     /** 主触摸点抬手：提交当前键（布局中途变化时下标越界也不崩） */
     private fun handlePointerUp(upX: Float, upY: Float) {
+        // 上滑菜单松手：命中项执行、取消区不删；剩余手指闩锁不误触
+        if (deleteMenuOpen) {
+            updateDeleteMenuSelection(upX, upY)
+            finishDeleteMenu(execute = true)
+            deleteSlideTouchDone = true
+            cancelPendingTouch()
+            setPressedIndex(-1)
+            pressedKey = null
+            performClick()
+            return
+        }
         // 删除滑轨松手：拖过则提交删除并回弹；长按出滑轨未拖则取消
         // 会话并删一字（与点按一致，这次长按不被滑轨吞掉）
         if (deleteSlidePhase == DeleteSlidePhase.ARMED ||
@@ -2657,6 +2757,232 @@ class KeyboardView @JvmOverloads constructor(
         }
     }
 
+
+    // ---------------------------------------------------------------- 删除键上滑菜单
+
+    /**
+     * 删除键上滑菜单：删除键上方一行横向长条，三选项等宽
+     * （清空光标前 / 清空光标后 / 全部清空，全部清空在删除键正上方）。
+     * 手指不松开横滑选择、红色胶囊高亮跟手；滑回删除键下方或滑离菜单松手取消。
+     * 与长按左拖滑删靠方向锁定区分：上滑（纵向占优、长按成立前）开菜单，
+     * 长按成立后归滑轨 / 连删，不再开菜单。
+     */
+    private var deleteMenuOpen = false
+    private var deleteMenuClosing = false
+    private var deleteMenuDenied = false
+    private var deleteMenuKeyIndex = -1
+    private val deleteMenuRect = RectF()
+    private var deleteMenuOptionWidth = 0f
+    /** 当前命中项 0/1/2，-1 = 取消区（无高亮） */
+    private var deleteMenuSelection = -1
+    /** 高亮胶囊中心 x（动画跟随命中项中心，切换时滑动过渡） */
+    private var deleteMenuHighlightCenterX = 0f
+    private var deleteMenuHighlightAlpha = 0f
+    /** 菜单弹出进度 0..1（缩放 + 淡入）；关闭时反向收起 */
+    private var deleteMenuProgress = 0f
+    private var deleteMenuAnimStartMs = 0L
+    private var deleteMenuAnimFrom = 0f
+    private var deleteMenuFramePosted = false
+
+    private val deleteMenuFrame = Runnable {
+        deleteMenuFramePosted = false
+        stepDeleteMenuAnim()
+    }
+
+    private fun postDeleteMenuFrame() {
+        if (deleteMenuFramePosted) return
+        deleteMenuFramePosted = true
+        handler.postDelayed(deleteMenuFrame, 16L)
+    }
+
+    /** 尝试打开上滑菜单；宿主不允许（敏感框 / 搜索态等）返回 false 走原手势 */
+    private fun tryOpenDeleteMenu(index: Int): Boolean {
+        val key = keys.getOrNull(index) ?: return false
+        if (key.type != KeyType.BACKSPACE) return false
+        val keyRect = bounds.getOrNull(index) ?: return false
+        if (listener?.onDeleteMenuBegin() != true) return false
+        val optionWidth = keyRect.width().coerceAtLeast(dp(64f))
+        val menuWidth = optionWidth * 3f
+        val menuHeight = keyRect.height()
+        // 右端与删除键右缘（键盘右缘）齐平：全部清空正对删除键上方
+        val right = keyRect.right
+        val left = (right - menuWidth).coerceAtLeast(dp(4f))
+        var bottom = keyRect.top - dp(6f)
+        var top = bottom - menuHeight
+        if (top < dp(2f)) {
+            // 删除键在顶行：菜单改到删除键下方一行
+            top = keyRect.bottom + dp(6f)
+            bottom = top + menuHeight
+        }
+        deleteMenuRect.set(left, top, left + menuWidth, bottom)
+        deleteMenuOptionWidth = menuWidth / 3f
+        deleteMenuKeyIndex = index
+        deleteMenuOpen = true
+        deleteMenuClosing = false
+        deleteMenuSelection = -1
+        deleteMenuHighlightAlpha = 0f
+        deleteMenuAnimFrom = deleteMenuProgress
+        deleteMenuAnimStartMs = android.os.SystemClock.uptimeMillis()
+        postDeleteMenuFrame()
+        invalidate()
+        return true
+    }
+
+    /** 手指移动更新命中项（取消区 = -1） */
+    private fun updateDeleteMenuSelection(x: Float, y: Float) {
+        val selection = DeleteMenuLogic.selectionAt(
+            x = x,
+            y = y,
+            menuLeft = deleteMenuRect.left,
+            menuTop = deleteMenuRect.top,
+            menuRight = deleteMenuRect.right,
+            menuBottom = deleteMenuRect.bottom,
+            optionWidth = deleteMenuOptionWidth,
+            cancelMarginPx = dp(DELETE_MENU_CANCEL_MARGIN_DP),
+        )
+        if (selection != deleteMenuSelection) {
+            deleteMenuSelection = selection
+            if (selection >= 0 && deleteMenuHighlightAlpha <= 0f) {
+                // 首次命中直接落在该项，不从别处滑过来
+                deleteMenuHighlightCenterX = deleteMenuOptionCenterX(selection)
+            }
+            postDeleteMenuFrame()
+            invalidate()
+        }
+    }
+
+    private fun deleteMenuOptionCenterX(option: Int): Float =
+        deleteMenuRect.left + deleteMenuOptionWidth * (option + 0.5f)
+
+    /** 松手：命中项执行、取消区不删；菜单收起动画随后播放 */
+    private fun finishDeleteMenu(execute: Boolean) {
+        val selection = deleteMenuSelection
+        deleteMenuOpen = false
+        deleteMenuClosing = true
+        deleteMenuAnimFrom = deleteMenuProgress
+        deleteMenuAnimStartMs = android.os.SystemClock.uptimeMillis()
+        postDeleteMenuFrame()
+        if (execute && selection in 0..2) {
+            listener?.onDeleteMenuAction(DeleteMenuAction.entries[selection])
+        }
+        invalidate()
+    }
+
+    /** 外部取消（切层 / 主题 / 隐藏 / 手势取消）：立即收起、一字不删 */
+    private fun cancelDeleteMenu() {
+        if (!deleteMenuOpen && !deleteMenuClosing) return
+        deleteMenuOpen = false
+        deleteMenuClosing = false
+        deleteMenuProgress = 0f
+        deleteMenuSelection = -1
+        deleteMenuHighlightAlpha = 0f
+        invalidate()
+    }
+
+    private fun stepDeleteMenuAnim() {
+        val now = android.os.SystemClock.uptimeMillis()
+        val duration = if (deleteMenuClosing) DELETE_MENU_CLOSE_MS else DELETE_MENU_OPEN_MS
+        val fraction = ((now - deleteMenuAnimStartMs).toFloat() / duration).coerceIn(0f, 1f)
+        val eased = 1f - (1f - fraction) * (1f - fraction)
+        val target = if (deleteMenuClosing) 0f else 1f
+        deleteMenuProgress = deleteMenuAnimFrom + (target - deleteMenuAnimFrom) * eased
+        // 高亮胶囊滑动跟随命中项 + 取消区淡出
+        var highlightMoving = false
+        if (deleteMenuSelection >= 0) {
+            val targetX = deleteMenuOptionCenterX(deleteMenuSelection)
+            val delta = targetX - deleteMenuHighlightCenterX
+            if (kotlin.math.abs(delta) > 0.5f) {
+                deleteMenuHighlightCenterX += delta * 0.38f
+                highlightMoving = true
+            } else {
+                deleteMenuHighlightCenterX = targetX
+            }
+            if (deleteMenuHighlightAlpha < 1f) {
+                deleteMenuHighlightAlpha = (deleteMenuHighlightAlpha + 0.25f).coerceAtMost(1f)
+                highlightMoving = true
+            }
+        } else if (deleteMenuHighlightAlpha > 0f) {
+            deleteMenuHighlightAlpha = (deleteMenuHighlightAlpha - 0.25f).coerceAtLeast(0f)
+            highlightMoving = true
+        }
+        invalidate()
+        if (fraction < 1f || highlightMoving) {
+            postDeleteMenuFrame()
+        } else if (deleteMenuClosing) {
+            deleteMenuClosing = false
+            deleteMenuProgress = 0f
+            deleteMenuSelection = -1
+            deleteMenuHighlightAlpha = 0f
+            invalidate()
+        }
+    }
+
+    /** 绘制上滑菜单：白色（深色主题深色面）圆角长条 + 红色胶囊高亮 + 三选项文字 */
+    private fun drawDeleteMenu(canvas: Canvas) {
+        if (!deleteMenuOpen && !deleteMenuClosing) return
+        val progress = deleteMenuProgress.coerceIn(0f, 1f)
+        if (progress <= 0f) return
+        val rect = deleteMenuRect
+        if (rect.width() <= 0f) return
+        // 从删除键方向缩放弹出：锚点取菜单右下（删除键上方）
+        val scale = 0.82f + 0.18f * progress
+        canvas.save()
+        canvas.scale(scale, scale, rect.right, rect.bottom)
+        val radius = minOf(dp(14f), rect.height() / 2f)
+        fun withAlpha(color: Int, alphaScale: Float = progress): Int = Color.argb(
+            (Color.alpha(color) * alphaScale).toInt(),
+            Color.red(color), Color.green(color), Color.blue(color),
+        )
+        // 轻投影
+        keyShadowPaint.color = Color.argb(
+            ((if (theme.isDark) 110 else 48) * progress).toInt(), 0, 0, 0,
+        )
+        keyShadowRect.set(rect.left, rect.top + dp(3f), rect.right, rect.bottom + dp(3f))
+        canvas.drawRoundRect(keyShadowRect, radius, radius, keyShadowPaint)
+        // 菜单面：浅色白色、深色深色面
+        keyPaint.color = withAlpha(
+            if (theme.isDark) theme.panelSurface else Color.WHITE,
+        )
+        canvas.drawRoundRect(rect, radius, radius, keyPaint)
+        // 高亮胶囊（跟手滑动）
+        if (deleteMenuHighlightAlpha > 0f) {
+            val inset = dp(4f)
+            val pillHalf = deleteMenuOptionWidth / 2f - inset
+            keyPaint.color = withAlpha(DELETE_MENU_RED, progress * deleteMenuHighlightAlpha)
+            canvas.drawRoundRect(
+                deleteMenuHighlightCenterX - pillHalf,
+                rect.top + inset,
+                deleteMenuHighlightCenterX + pillHalf,
+                rect.bottom - inset,
+                radius,
+                radius,
+                keyPaint,
+            )
+        }
+        // 三选项文字等宽居中、无分隔线；命中项白字
+        val labels = DELETE_MENU_LABELS
+        val textSize = minOf(
+            theme.functionKeyTextSize,
+            deleteMenuOptionWidth / 5.9f,
+        )
+        textPaint.textSize = textSize
+        val metrics = textPaint.fontMetrics
+        val baseline = rect.centerY() - (metrics.ascent + metrics.descent) / 2f
+        for (option in labels.indices) {
+            val selected = option == deleteMenuSelection && deleteMenuHighlightAlpha > 0.5f
+            textPaint.color = withAlpha(
+                if (selected) Color.WHITE else theme.candidateText,
+            )
+            canvas.drawText(
+                labels[option],
+                deleteMenuOptionCenterX(option),
+                baseline,
+                textPaint,
+            )
+        }
+        canvas.restore()
+    }
+
     /**
      * 绘制删除滑轨：浅色填充（滑块右侧已划过区）+ 刻度竖线 +
      * 强调色圆角滑块（白圈 + 删除字形）。材质全部由当前主题派生：
@@ -2744,7 +3070,13 @@ class KeyboardView @JvmOverloads constructor(
             deleteSlideSliderRect.centerX(), deleteSlideSliderRect.centerY(),
             sliderH * 0.36f, glyphStroke,
         )
-        drawBackspaceGlyph(canvas, deleteSlideSliderRect, theme.accentText)
+        glyphRect.set(
+            deleteSlideSliderRect.centerX() - sliderH * 0.30f,
+            deleteSlideSliderRect.centerY() - sliderH * 0.30f,
+            deleteSlideSliderRect.centerX() + sliderH * 0.30f,
+            deleteSlideSliderRect.centerY() + sliderH * 0.30f,
+        )
+        drawBackspaceGlyph(canvas, glyphRect, theme.accentText)
     }
 
     /** 把「本次要移动的字符数」转成回调（0 表示不用动） */
@@ -2768,6 +3100,7 @@ class KeyboardView @JvmOverloads constructor(
         } else if (deleteSlidePhase == DeleteSlidePhase.REBOUND) {
             endDeleteSlideVisual()
         }
+        cancelDeleteMenu()
         cancelPendingTouch()
         if (spaceVoiceActive) {
             spaceVoiceActive = false
@@ -2840,8 +3173,9 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         preferences.unregisterListener(voiceDelayListener)
-        // 键盘隐藏 / 视图摘除：滑删预览恢复，不残留不误删
+        // 键盘隐藏 / 视图摘除：滑删预览恢复，不残留不误删；上滑菜单收起
         cancelDeleteSlide()
+        cancelDeleteMenu()
         deleteSlideTouchDone = false
         clearKeyPressAnims()
         cancelPendingTouch()
@@ -2952,5 +3286,54 @@ class KeyboardView @JvmOverloads constructor(
 
         /** 滑轨刻度段数（刻度线在段界上，每 3 段一根长刻度） */
         const val DELETE_SLIDE_TICK_COUNT = 12
+
+        /** 删除键上滑开菜单的纵向位移阈值（dp，纵向占优才开） */
+        const val DELETE_MENU_OPEN_DP = 20f
+
+        /** 菜单取消区边距（dp）：滑出菜单此距离外松手取消不删 */
+        const val DELETE_MENU_CANCEL_MARGIN_DP = 20f
+
+        const val DELETE_MENU_OPEN_MS = 180L
+        const val DELETE_MENU_CLOSE_MS = 140L
+
+        /** 菜单高亮红（与剪贴板右滑删除同红） */
+        const val DELETE_MENU_RED = 0xFFE5484D.toInt()
+
+        val DELETE_MENU_LABELS = arrayOf("清空光标前", "清空光标后", "全部清空")
+    }
+}
+
+/** 删除键上滑菜单三选项（顺序与菜单左→右一致） */
+enum class DeleteMenuAction {
+    CLEAR_BEFORE,
+    CLEAR_AFTER,
+    CLEAR_ALL,
+}
+
+/** 上滑菜单命中判定纯逻辑（JVM 单测覆盖） */
+internal object DeleteMenuLogic {
+
+    /**
+     * 手指位置 → 命中项 0/1/2；-1 = 取消区：
+     * 滑回菜单下方超过边距、滑到菜单左右边距之外、或滑得太高，
+     * 松手一律取消不删。菜单横向内（含边距内）按等宽分段命中。
+     */
+    fun selectionAt(
+        x: Float,
+        y: Float,
+        menuLeft: Float,
+        menuTop: Float,
+        menuRight: Float,
+        menuBottom: Float,
+        optionWidth: Float,
+        cancelMarginPx: Float,
+    ): Int {
+        if (optionWidth <= 0f) return -1
+        if (y > menuBottom + cancelMarginPx) return -1
+        if (y < menuTop - (menuBottom - menuTop)) return -1
+        if (x < menuLeft - cancelMarginPx) return -1
+        if (x > menuRight + cancelMarginPx) return -1
+        val index = ((x - menuLeft) / optionWidth).toInt()
+        return index.coerceIn(0, 2)
     }
 }

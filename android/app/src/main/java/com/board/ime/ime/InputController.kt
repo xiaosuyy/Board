@@ -1871,6 +1871,87 @@ class InputController(
         notifyStateChanged()
     }
 
+    // ------------------------------------------------------------ 删除键上滑菜单
+
+    /** 上滑菜单可用判定：敏感框（密码 / OTP / 数字）禁用，防整段误删 */
+    fun canClearAroundCursor(): Boolean =
+        !(passwordEditor || otpEditor || numberLikeEditor || numericPasswordEditor)
+
+    /**
+     * 上滑菜单执行：清空光标前 / 光标后 / 全部。
+     * - 选区：先删选区，再按范围删两侧（全部 = 选区 + 两侧全清）；
+     * - 组词（拼音 / 拆解 / 表达式 / pending @）：属光标前内容，
+     *   清光标前 / 全部时连组词一起清；只清光标后不惊动组词；
+     * - 敏感框直接拒绝（双保险，菜单本不应打开）。
+     */
+    fun clearAroundCursor(action: com.board.ime.ui.DeleteMenuAction) {
+        if (!canClearAroundCursor()) return
+        val connection = inputConnection ?: return
+        if (slideDeleteSession != null) cancelSlideDelete(notify = false)
+        associationWords = emptyList()
+        invalidateDoubleSpace()
+        directDigitRun = ""
+        val clearBefore = action != com.board.ime.ui.DeleteMenuAction.CLEAR_AFTER
+        val clearAfter = action != com.board.ime.ui.DeleteMenuAction.CLEAR_BEFORE
+        connection.beginBatchEdit()
+        try {
+            val selected = runCatching { connection.getSelectedText(0) }.getOrNull()
+            if (!selected.isNullOrEmpty()) {
+                connection.commitText("", CURSOR_AT_END)
+            }
+            if (clearBefore) {
+                // 组词区清空（拆解 / 表达式 / pending @ 一并复位）
+                segmentSelection = null
+                segmentCandidates = emptyList()
+                lastPickedSegment = null
+                reopenedSegmentRestore = null
+                expression = null
+                engine.reset()
+                connection.setComposingText("", CURSOR_AT_END)
+                connection.finishComposingText()
+                clearSide(before = true)
+            }
+            if (clearAfter) {
+                clearSide(before = false)
+            }
+        } finally {
+            connection.endBatchEdit()
+        }
+        clearModifiers()
+        suppressSelectionResetUntil = clock() + SLIDE_SELECTION_GRACE_MS
+        notifyStateChanged()
+    }
+
+    /** 整侧清空：分块 deleteSurroundingText 直到该侧取不到字（宿主钳制也兜底） */
+    private fun clearSide(before: Boolean) {
+        val connection = inputConnection ?: return
+        repeat(CLEAR_SIDE_MAX_ROUNDS) {
+            val probe = runCatching {
+                if (before) {
+                    connection.getTextBeforeCursor(1, 0)
+                } else {
+                    connection.getTextAfterCursor(1, 0)
+                }
+            }.getOrNull()
+            // 取不到文本（null）时盲删一大块后结束，不无限循环
+            if (probe == null) {
+                if (before) {
+                    connection.deleteSurroundingText(CLEAR_SIDE_CHUNK, 0)
+                } else {
+                    connection.deleteSurroundingText(0, CLEAR_SIDE_CHUNK)
+                }
+                return
+            }
+            if (probe.isEmpty()) return
+            val deleted = if (before) {
+                connection.deleteSurroundingText(CLEAR_SIDE_CHUNK, 0)
+            } else {
+                connection.deleteSurroundingText(0, CLEAR_SIDE_CHUNK)
+            }
+            if (!deleted) return
+        }
+    }
+
     /**
      * 展开面板返回图标：
      * - 已选中拆解段（拆解态）：重新选该段的候选——刚选过字的段恢复为
@@ -3134,6 +3215,10 @@ class InputController(
 
         /** 删除滑轨开启时抓取的光标前文本长度（48 字素簇的最长尾巴也够用） */
         const val SLIDE_CAPTURE_CHARS = 1024
+
+        /** 上滑菜单整侧清空：单块删除字数与最大轮数（防宿主钳制死循环） */
+        const val CLEAR_SIDE_CHUNK = 10_000
+        const val CLEAR_SIDE_MAX_ROUNDS = 20
 
         /** 删除滑轨预览红字色（深浅宿主背景上都可辨） */
         const val SLIDE_PREVIEW_RED = 0xFFE5484D.toInt()

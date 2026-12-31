@@ -219,6 +219,7 @@ class KeyboardPreviewView(context: Context) : FrameLayout(context) {
 
         toolbar.setMinimal(minimal)
         candidateBar.setMinimal(minimal)
+        keyboard.minimalMode = minimal
         toolbar.applyTheme(theme)
         toolbar.setTools(tools)
         candidateBar.applyTheme(theme)

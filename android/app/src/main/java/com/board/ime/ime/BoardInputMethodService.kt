@@ -2351,6 +2351,30 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
         controller.cancelSlideDelete()
     }
 
+    /**
+     * 删除键上滑菜单开启询问：搜索态（删除作用于搜索框）/ 译模式 /
+     * 方案门控 / 语音中 / 敏感框（控制器判定）一律禁用。
+     */
+    override fun onDeleteMenuBegin(): Boolean {
+        if (panelController?.isSearching == true ||
+            panelController?.isEmojiSearching == true
+        ) {
+            return false
+        }
+        if (translateMode || schemaGatePending || replayScheduled) return false
+        if (voiceTypingBlocked()) return false
+        if (!controller.canClearAroundCursor()) return false
+        panelController?.yieldMoreOrToolboxForTyping()
+        yieldKeyboardSwitchBarForTyping()
+        return true
+    }
+
+    /** 上滑菜单命中执行：清空光标前 / 后 / 全部 + 删除反馈 */
+    override fun onDeleteMenuAction(action: com.board.ime.ui.DeleteMenuAction) {
+        playKeyFeedback(KeySpec(KeyType.BACKSPACE))
+        controller.clearAroundCursor(action)
+    }
+
     /** 长按空格后手指移出空格键：取消语音，不提交 */
     override fun onSpaceVoiceCancel() {
         voiceSession?.pressCancel()
@@ -3608,6 +3632,7 @@ class BoardInputMethodService : InputMethodService(), com.board.ime.ui.KeyboardV
             height = resolved.topPanelHeight
         }
         binding.keyboardView.applyTheme(resolved)
+        binding.keyboardView.minimalMode = preferences.minimalMode
         panelController?.minimalMode = preferences.minimalMode
         panelController?.applyTheme(resolved)
 

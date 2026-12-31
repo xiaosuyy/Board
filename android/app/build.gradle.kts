@@ -67,8 +67,8 @@ android {
         targetSdk = 36
         // v1.3.0：语音输入交互重构 + 按键音效系统（开关 / 音量 / 双音效风格），移除斗图。
         // versionCode 保持单调递增（1 → 2 → … → 10 → 11），不破坏已有升级链。
-        versionCode = 78
-        versionName = "2.1.7"
+        versionCode = 80
+        versionName = "2.1.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

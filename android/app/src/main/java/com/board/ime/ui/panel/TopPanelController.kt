@@ -269,7 +269,6 @@ class TopPanelController(
 
     /** 打开快捷面板（剪贴板 / 常用语 / 符号 / 表情），键盘仍留在下方可继续输入 */
     fun showToolbox() {
-        setClipboardEditing(false)
         stopSearch(notify = false)
         state = TopPanelState.TOOLBOX
         applyState()
@@ -662,7 +661,6 @@ class TopPanelController(
         }
 
         clipboardHeader.onBack = { handleClipboardBack() }
-        clipboardPanel.onEditModeChanged = { editing -> clipboardHeader.setEditing(editing) }
         voiceHeader.onBack = { onVoiceCancel?.invoke() }
         voiceHeader.onPrimary = { onVoiceStop?.invoke() }
 
@@ -692,7 +690,6 @@ class TopPanelController(
             }
         }
         emojiPanel.onPick = { emoji -> dispatchEmojiInsert(emoji) }
-        clipboardHeader.onToggleEdit = { toggleClipboardEdit() }
         clipboardHeader.onToggleSearch = { toggleSearch() }
         clipboardHeader.onClearSearch = { stopSearch() }
         // 云朵图标：直接进入「云端资料库」（不再作为剪贴板 remote-only 过滤开关）
@@ -700,7 +697,6 @@ class TopPanelController(
 
         clipboardPanel.onInsert = { item -> onClipboardInsert?.invoke(item) }
         clipboardPanel.onTogglePin = { item -> onClipboardTogglePin?.invoke(item) }
-        clipboardPanel.onToggleFavorite = { item -> onClipboardToggleFavorite?.invoke(item) }
         clipboardPanel.onDelete = { item -> onClipboardDelete?.invoke(item) }
         clipboardPanel.onLoadContent = { id, onLoaded -> onClipboardLoadContent?.invoke(id, onLoaded) }
         clipboardPanel.onLoadThumbnail = { item, maxPx, onLoaded ->
@@ -859,7 +855,6 @@ class TopPanelController(
 
     fun showClipboard() {
         if (state == TopPanelState.CLIPBOARD) return
-        setClipboardEditing(false)
         stopSearch(notify = false)
         // 每次打开都回列表，不停留在上次的详情 / 动作条 / 预览页
         // （stopSearch 只在搜索中才清面板 mode，必须显式 resetToList）
@@ -882,7 +877,6 @@ class TopPanelController(
 
     fun closeClipboard() {
         if (state != TopPanelState.CLIPBOARD) return
-        setClipboardEditing(false)
         stopSearch(notify = false)
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
@@ -918,7 +912,6 @@ class TopPanelController(
         composing = ""
         hasCandidates = false
         candidateBar.clear()
-        setClipboardEditing(false)
         stopSearch(notify = false)
         remoteOnly = false
         clipboardHeader.setRemoteFilter(false)
@@ -1019,7 +1012,6 @@ class TopPanelController(
 
     private fun startSearch() {
         if (searching) return
-        setClipboardEditing(false)
         searching = true
         onSearchStarted?.invoke()
         query = ""
@@ -1053,8 +1045,7 @@ class TopPanelController(
 
     private fun setRemoteOnly(value: Boolean) {
         if (remoteOnly == value) return
-        if (value) setClipboardEditing(false)
-        remoteOnly = value
+        if (value)        remoteOnly = value
         clipboardHeader.setRemoteFilter(value)
         clipboardPanel.setRemoteOnly(value)
         onClipboardFilterChanged?.invoke(value)
@@ -1129,16 +1120,6 @@ class TopPanelController(
     }
 
     // ---------------------------------------------------------------- 内部
-
-    private fun toggleClipboardEdit() {
-        if (searching || remoteOnly) return
-        setClipboardEditing(!clipboardPanel.isEditing())
-    }
-
-    private fun setClipboardEditing(editing: Boolean) {
-        clipboardPanel.setEditMode(editing)
-        clipboardHeader.setEditing(editing)
-    }
 
     private fun derivedState(): TopPanelState =
         if (composing.isNotEmpty() || hasCandidates) TopPanelState.CANDIDATES

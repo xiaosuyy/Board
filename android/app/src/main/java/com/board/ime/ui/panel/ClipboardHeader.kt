@@ -14,9 +14,9 @@ import com.board.ime.ui.KeyboardTheme
  * 剪贴板的顶部条（CLIPBOARD 状态），占用与 TOOLBAR 完全相同的 TopPanel 区域。
  *
  * ```
- * ←        剪贴板                    ☁   🔍   ✎
+ * ←        剪贴板                    ☁   🔍
  * ```
- * - 返回 / 标题 / 云端筛选 / 搜索 / 编辑 全部垂直居中，图标同源同尺寸
+ * - 返回 / 标题 / 云端筛选 / 搜索 全部垂直居中，图标同源同尺寸（无编辑铅笔：条目操作只有左滑固定 / 右滑删除）
  * - 云端筛选：只看「其他设备同步过来」的剪贴板（[ClipboardOrigin.REMOTE]）；
  *   再次点击恢复全部。激活时云朵变成强调色，不额外加文字
  * 搜索状态（点 🔍 后，同一块 56dp 区域原地变成搜索框，**不新增 Activity、不增高**）：
@@ -32,7 +32,6 @@ class ClipboardHeader @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     var onBack: (() -> Unit)? = null
-    var onToggleEdit: (() -> Unit)? = null
     var onToggleSearch: (() -> Unit)? = null
     var onClearSearch: (() -> Unit)? = null
 
@@ -45,16 +44,14 @@ class ClipboardHeader @JvmOverloads constructor(
     )
 
     private val painter = PanelIconPainter(resources)
-    private var editing = false
     private var searching = false
     private var remoteFilter = false
     private var query: String = ""
     private var pressed: Slot = Slot.NONE
 
-    private enum class Slot { NONE, BACK, EDIT, SEARCH, CLEAR, CLOUD }
+    private enum class Slot { NONE, BACK, SEARCH, CLEAR, CLOUD }
 
     private val backBounds = RectF()
-    private val editBounds = RectF()
     private val searchBounds = RectF()
     private val cloudBounds = RectF()
     private val clearBounds = RectF()
@@ -73,12 +70,6 @@ class ClipboardHeader @JvmOverloads constructor(
         // hit 尺寸随主题变而 View 尺寸未必变（onSizeChanged 不触发）：主动重算热区
         rebuildBounds()
         requestLayout()
-        invalidate()
-    }
-
-    fun setEditing(value: Boolean) {
-        if (editing == value) return
-        editing = value
         invalidate()
     }
 
@@ -151,9 +142,8 @@ class ClipboardHeader @JvmOverloads constructor(
         }
 
         val gap = theme.spaceXs.toFloat()
-        editBounds.set(right, top, right + hit, bottom)
-        val searchLeft = right - hit - gap
-        searchBounds.set(searchLeft, top, searchLeft + hit, bottom)
+        searchBounds.set(right, top, right + hit, bottom)
+        val searchLeft = right
         val cloudLeft = searchLeft - hit - gap
         cloudBounds.set(cloudLeft, top, cloudLeft + hit, bottom)
         clearBounds.set(right, top, right + hit, bottom)
@@ -205,8 +195,6 @@ class ClipboardHeader @JvmOverloads constructor(
             return
         }
 
-        val editColor = if (editing) theme.accent else theme.iconColor
-        drawSlot(canvas, editBounds, Slot.EDIT, if (editing) PanelIcon.CHECK else PanelIcon.EDIT, editColor)
         drawSlot(canvas, searchBounds, Slot.SEARCH, PanelIcon.SEARCH)
         val cloudColor = if (remoteFilter) theme.accent else theme.iconColor
         drawSlot(canvas, cloudBounds, Slot.CLOUD, PanelIcon.CLOUD, cloudColor)
@@ -352,7 +340,6 @@ class ClipboardHeader @JvmOverloads constructor(
                     performClick()
                     when (slot) {
                         Slot.BACK -> onBack?.invoke()
-                        Slot.EDIT -> onToggleEdit?.invoke()
                         Slot.SEARCH -> onToggleSearch?.invoke()
                         Slot.CLOUD -> onToggleRemoteFilter?.invoke()
                         Slot.CLEAR -> onClearSearch?.invoke()
@@ -390,7 +377,6 @@ class ClipboardHeader @JvmOverloads constructor(
     private fun findSlot(x: Float, y: Float): Slot = when {
         backBounds.contains(x, y) -> Slot.BACK
         searching -> if (clearBounds.contains(x, y)) Slot.CLEAR else Slot.NONE
-        editBounds.contains(x, y) -> Slot.EDIT
         searchBounds.contains(x, y) -> Slot.SEARCH
         cloudBounds.contains(x, y) -> Slot.CLOUD
         else -> Slot.NONE
